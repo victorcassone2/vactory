@@ -1,0 +1,125 @@
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { ViteDevServer } from 'vite';
+import { createApi } from './api';
+import type { ClaudeCodeAdapter } from './claude/adapter';
+import { StreamJsonAdapter } from './claude/streamJsonAdapter';
+import { JsonlEventSource } from './jsonlSource';
+import { Observations } from './observations';
+import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
+import { SessionManager } from './sessions';
+import { Store } from './store';
+import { attachWebSocket } from './ws';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+export interface FactoryOptions {
+  port: number;
+  home: string;
+  eventsDir: string;
+  dev: boolean;
+  adapter?: ClaudeCodeAdapter;
+  /** Serve no UI (used by tests that only exercise the API). */
+  apiOnly?: boolean;
+}
+
+export function claudeVersion(path = process.env.FACTORY_CLAUDE_PATH || 'claude'): Promise<string | null> {
+  return new Promise((resolve) => execFile(path, ['--version'], { timeout: 15_000 }, (err, out) => resolve(err ? null : out.trim())));
+}
+
+/** Only whether Claude Code is signed in and how; the account details are not kept. */
+export function claudeAuth(path = process.env.FACTORY_CLAUDE_PATH || 'claude'): Promise<{ loggedIn: boolean; method?: string } | null> {
+  return new Promise((resolve) =>
+    execFile(path, ['auth', 'status'], { timeout: 15_000 }, (err, out) => {
+      try {
+        const j = JSON.parse(out);
+        resolve({ loggedIn: j.loggedIn === true, method: typeof j.authMethod === 'string' ? j.authMethod : undefined });
+      } catch {
+        resolve(null);
+      }
+    }),
+  );
+}
+
+export async function createFactory(o: FactoryOptions) {
+  const token = randomBytes(32).toString('base64url');
+  const nonce = randomBytes(16).toString('base64url');
+  const store = new Store(o.home);
+  await store.load();
+  const observations = new Observations(o.home);
+  const manager: SessionManager = new SessionManager(o.adapter ?? new StreamJsonAdapter(), {
+    eventsDir: o.eventsDir,
+    factoryHome: o.home,
+    externalEvents: (id) => jsonl.eventsFor(id),
+    defaultPermissionMode: () => store.getPreferences().defaultPermissionMode ?? undefined,
+  });
+  const jsonl = new JsonlEventSource(
+    o.eventsDir,
+    (e) => manager.ingestExternal(e),
+    (m) => manager.ingestMalformed(m),
+  );
+  await jsonl.start();
+
+  const app = express();
+  app.disable('x-powered-by');
+  const server: Server = createServer(app);
+  app.use(hostGuard(o.port));
+  app.use('/api', apiGuard(token), express.json({ limit: '1mb' }), createApi({ store, manager, observations, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }));
+
+  let vite: ViteDevServer | undefined;
+  if (!o.apiOnly) {
+    if (o.dev) {
+      const { createServer: createVite } = await import('vite');
+      vite = await createVite({
+        configFile: join(ROOT, 'vite.config.ts'),
+        root: ROOT,
+        appType: 'custom',
+        server: { middlewareMode: true, hmr: { server } },
+        html: { cspNonce: nonce },
+      });
+      app.use(vite.middlewares);
+    } else {
+      app.use(express.static(join(ROOT, 'dist'), { index: false }));
+    }
+    app.get('/{*path}', async (req, res, next) => {
+      try {
+        let html = await readFile(join(ROOT, o.dev ? 'index.html' : 'dist/index.html'), 'utf8');
+        html = html.replace('__FACTORY_TOKEN__', token);
+        if (vite) html = await vite.transformIndexHtml(req.originalUrl, html);
+        res.setHeader('Content-Security-Policy', contentSecurityPolicy(o.port, nonce));
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('html').send(html);
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
+
+  const wss = attachWebSocket(server, { port: o.port, token, manager, store });
+
+  return {
+    server,
+    token,
+    manager,
+    store,
+    /**
+     * Shutdown must not depend on clients disconnecting: stop accepting
+     * connections first (so a reloading page cannot load from a dying server),
+     * drop open sockets so browsers learn immediately, then stop Claude Code.
+     */
+    async close() {
+      const closed = new Promise<void>((r) => server.close(() => r()));
+      for (const client of wss.clients) client.terminate();
+      server.closeAllConnections();
+      jsonl.stop();
+      await manager.shutdown();
+      await vite?.close();
+      await closed;
+    },
+  };
+}

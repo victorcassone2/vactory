@@ -1,0 +1,100 @@
+/**
+ * Factory's own (small) local state: registered projects and UI preferences,
+ * as JSON files in FACTORY_HOME. Conversations are never stored here —
+ * Claude Code owns those.
+ */
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { z } from 'zod';
+import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
+import { notFound } from './errors';
+import { validateProjectDir } from './paths';
+
+export const Project = z.object({ id: z.string(), name: z.string(), path: z.string(), addedAt: z.string() });
+export type Project = z.infer<typeof Project>;
+
+export const Preferences = z
+  .object({
+    lastProjectId: z.string().max(100).optional(),
+    inspectorOpen: z.boolean().optional(),
+    inspectorWidth: z.number().min(240).max(900).optional(),
+    inspectorTab: z.enum(['context', 'activity', 'changes', 'artifacts']).optional(),
+    /**
+     * Permission mode Factory starts Claude Code in, for sessions where none was
+     * chosen in the composer. null/absent: no flag, so Claude Code's own settings
+     * decide (as in a terminal). bypassPermissions is not a valid value.
+     */
+    defaultPermissionMode: z.enum(ALLOWED_PERMISSION_MODES).nullable().optional(),
+  })
+  .strict();
+export type Preferences = z.infer<typeof Preferences>;
+
+async function readJson<T>(path: string, schema: z.ZodType<T>, fallback: T): Promise<T> {
+  try {
+    const parsed = schema.safeParse(JSON.parse(await readFile(path, 'utf8')));
+    return parsed.success ? parsed.data : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJsonAtomic(path: string, value: unknown) {
+  const tmp = `${path}.${process.pid}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  await rename(tmp, path);
+}
+
+export class Store {
+  private projectsFile: string;
+  private prefsFile: string;
+  private projects: Project[] = [];
+  private prefs: Preferences = {};
+
+  constructor(private readonly home: string) {
+    this.projectsFile = join(home, 'projects.json');
+    this.prefsFile = join(home, 'preferences.json');
+  }
+
+  async load() {
+    await mkdir(this.home, { recursive: true, mode: 0o700 });
+    this.projects = (await readJson(this.projectsFile, z.object({ projects: z.array(Project) }), { projects: [] })).projects;
+    this.prefs = await readJson(this.prefsFile, Preferences, {});
+  }
+
+  listProjects(): Project[] {
+    return this.projects;
+  }
+
+  getProject(id: string): Project {
+    const p = this.projects.find((x) => x.id === id);
+    if (!p) throw notFound('Unknown project');
+    return p;
+  }
+
+  async addProject(input: string): Promise<Project> {
+    const path = await validateProjectDir(input);
+    const existing = this.projects.find((p) => p.path === path);
+    if (existing) return existing;
+    const project: Project = { id: randomUUID().slice(0, 8), name: basename(path), path, addedAt: new Date().toISOString() };
+    this.projects = [...this.projects, project].sort((a, b) => a.name.localeCompare(b.name));
+    await writeJsonAtomic(this.projectsFile, { projects: this.projects });
+    return project;
+  }
+
+  async removeProject(id: string) {
+    this.getProject(id);
+    this.projects = this.projects.filter((p) => p.id !== id);
+    await writeJsonAtomic(this.projectsFile, { projects: this.projects });
+  }
+
+  getPreferences(): Preferences {
+    return this.prefs;
+  }
+
+  async setPreferences(patch: Preferences): Promise<Preferences> {
+    this.prefs = { ...this.prefs, ...Preferences.parse(patch) };
+    await writeJsonAtomic(this.prefsFile, this.prefs);
+    return this.prefs;
+  }
+}

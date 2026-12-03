@@ -1,0 +1,151 @@
+#!/usr/bin/env node
+// A stand-in for `claude -p --input-format stream-json ...` that speaks the same
+// stdio protocol observed from Claude Code 2.1.333. Behaviour is chosen by
+// keywords in the user's message. Every launch is appended to $FAKE_CLAUDE_LOG.
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+const args = process.argv.slice(2);
+const flag = (name) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+};
+const sessionId = flag('--session-id') ?? flag('--resume') ?? 'unknown';
+if (process.env.FAKE_CLAUDE_LOG) {
+  appendFileSync(
+    process.env.FAKE_CLAUDE_LOG,
+    JSON.stringify({ pid: process.pid, args, cwd: process.cwd(), hasApiKey: 'ANTHROPIC_API_KEY' in process.env, hasParentMarker: 'CLAUDECODE' in process.env, eventsFile: process.env.FACTORY_EVENTS_FILE, stateEvents: process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS }) + '\n',
+  );
+}
+
+// Like Claude Code: the transcript lives in $CLAUDE_CONFIG_DIR/projects/<cwd>/<id>.jsonl,
+// and --session-id refuses an id that already has one.
+const transcriptDir = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-')) : null;
+const transcript = transcriptDir ? join(transcriptDir, `${sessionId}.jsonl`) : null;
+if (flag('--session-id') && transcript && existsSync(transcript)) {
+  process.stderr.write(`Error: Session ID ${sessionId} is already in use.\n`);
+  process.exit(1);
+}
+function record(text) {
+  if (!transcript) return;
+  mkdirSync(transcriptDir, { recursive: true });
+  appendFileSync(transcript, JSON.stringify({ parentUuid: null, isSidechain: false, type: 'user', message: { role: 'user', content: text }, uuid: `u${Date.now()}`, timestamp: new Date().toISOString() }) + '\n');
+}
+
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const sys = (subtype, extra = {}) => out({ type: 'system', subtype, session_id: sessionId, ...extra });
+let n = 0;
+const pending = new Map();
+let interrupted = false;
+let busy = false;
+const queue = [];
+
+function ask(request) {
+  const id = `req-${++n}`;
+  out({ type: 'control_request', request_id: id, request });
+  return new Promise((resolve) => pending.set(id, resolve));
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function streamText(messageId, text, delayMs = 0) {
+  out({ type: 'stream_event', event: { type: 'message_start', message: { id: messageId } }, parent_tool_use_id: null });
+  for (const word of text.split(/(?<= )/)) {
+    if (interrupted) return false;
+    out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: word } }, parent_tool_use_id: null });
+    if (delayMs) await sleep(delayMs);
+  }
+  out({ type: 'assistant', message: { id: messageId, content: [{ type: 'text', text }] }, parent_tool_use_id: null });
+  return true;
+}
+
+function finish(subtype = 'success') {
+  out({ type: 'result', subtype, is_error: subtype !== 'success', result: subtype === 'success' ? 'ok' : 'boom', session_id: sessionId });
+  sys('session_state_changed', { state: 'idle' });
+}
+
+async function turn(text) {
+  busy = true;
+  interrupted = false;
+  sys('session_state_changed', { state: 'running' });
+  if (text.includes('CRASH_EARLY')) process.exit(4); // dies before writing anything
+  record(text);
+  sys('init', { cwd: process.cwd(), model: 'fake-model', permissionMode: flag('--permission-mode') ?? 'default', claude_code_version: 'fake', apiKeySource: 'none', tools: ['Bash'], mcp_servers: [] });
+  const mid = `msg-${++n}`;
+  if (text.includes('CRASH')) {
+    process.stderr.write('fatal: simulated crash\n');
+    process.exit(3);
+  }
+  if (text.includes('PERMISSION')) {
+    out({ type: 'assistant', message: { id: mid, content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'touch x', description: 'Create x' } }] }, parent_tool_use_id: null });
+    const r = await ask({ subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input: { command: 'touch x', description: 'Create x' }, tool_use_id: 'toolu_1', permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'touch x' }], behavior: 'allow', destination: 'localSettings' }] });
+    const allowed = r.behavior === 'allow';
+    out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: allowed ? `ran with ${JSON.stringify(r.updatedPermissions ?? null)}` : r.message, is_error: !allowed }] }, parent_tool_use_id: null });
+    await streamText(`msg-${++n}`, allowed ? 'Allowed.' : 'Denied.');
+    return finish();
+  }
+  if (text.includes('QUESTION')) {
+    const questions = [
+      { question: 'Pick a color?', header: 'Color', options: [{ label: 'Red' }, { label: 'Blue' }], multiSelect: false },
+      { question: 'Pick toppings?', header: 'Toppings', options: [{ label: 'Cheese' }, { label: 'Olives' }], multiSelect: true },
+    ];
+    out({ type: 'assistant', message: { id: mid, content: [{ type: 'tool_use', id: 'toolu_q', name: 'AskUserQuestion', input: { questions } }] }, parent_tool_use_id: null });
+    const r = await ask({ subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions }, tool_use_id: 'toolu_q', requires_user_interaction: true });
+    out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_q', content: JSON.stringify(r.updatedInput?.answers ?? r.message) }] }, parent_tool_use_id: null });
+    await streamText(`msg-${++n}`, `Answers: ${JSON.stringify(r.updatedInput?.answers ?? null)}`);
+    return finish();
+  }
+  if (text.includes('TOOLFAIL')) {
+    out({ type: 'assistant', message: { id: mid, content: [{ type: 'tool_use', id: 'toolu_f', name: 'Bash', input: { command: 'npm test' } }] }, parent_tool_use_id: null });
+    out({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_f', content: 'Exit code 1\n1 failing', is_error: true }] }, parent_tool_use_id: null });
+    await streamText(`msg-${++n}`, 'Fixed it.');
+    return finish();
+  }
+  if (text.includes('ERROR')) {
+    return finish('error_during_execution');
+  }
+  if (text.includes('SLOW')) {
+    const completed = await streamText(mid, 'one two three four five six seven eight nine ten '.repeat(3), 100);
+    if (!completed) {
+      out({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: '[Request interrupted by user]' }] }, parent_tool_use_id: null });
+      return finish('error_during_execution');
+    }
+    return finish();
+  }
+  await streamText(mid, `Echo: ${text}`);
+  finish();
+}
+
+async function drain() {
+  while (queue.length) {
+    await turn(queue.shift());
+    busy = false;
+  }
+}
+
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.type === 'control_request' && m.request.subtype === 'initialize') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { commands: [{ name: 'hello', description: 'Probe skill (project)', argumentHint: '' }] } } });
+    } else if (m.type === 'control_request' && m.request.subtype === 'interrupt') {
+      interrupted = true;
+      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { still_queued: [] } } });
+    } else if (m.type === 'control_request' && m.request.subtype === 'set_permission_mode') {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { mode: m.request.mode } } });
+    } else if (m.type === 'control_response') {
+      pending.get(m.response.request_id)?.(m.response.response);
+      pending.delete(m.response.request_id);
+    } else if (m.type === 'user') {
+      queue.push(typeof m.message.content === 'string' ? m.message.content : '');
+      if (!busy) void drain();
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));

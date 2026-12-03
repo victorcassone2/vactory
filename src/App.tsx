@@ -1,0 +1,97 @@
+import { LoaderCircle, WifiOff } from 'lucide-react';
+import { useEffect, useState, type CSSProperties } from 'react';
+import { Header } from './components/Header';
+import { Inspector } from './components/Inspector';
+import { ObservationDialog } from './components/Observation';
+import { SessionView } from './components/SessionView';
+import { Sidebar } from './components/Sidebar';
+import { boot, newSession, setState, toast, useStore } from './lib/store';
+
+export function App() {
+  const ready = useStore((s) => s.ready);
+  const stale = useStore((s) => s.stale);
+  const connection = useStore((s) => s.connection);
+  const projectId = useStore((s) => s.projectId);
+  const sessionId = useStore((s) => s.activeSessionId);
+  const inspectorOpen = useStore((s) => s.inspectorOpen);
+  const inspectorWidth = useStore((s) => s.inspectorWidth);
+  const toastMsg = useStore((s) => s.toast);
+  const [bootError, setBootError] = useState<string | null>(null);
+
+  useEffect(() => {
+    boot().catch((e) => setBootError(e.message));
+  }, []);
+
+  if (bootError) {
+    return (
+      <div className="splash">
+        <p>Factory could not start: {bootError}</p>
+        <button className="primary" onClick={() => location.reload()}>
+          Reload
+        </button>
+      </div>
+    );
+  }
+  if (!ready) {
+    return (
+      <div className="splash">
+        <LoaderCircle size={20} className="spin" />
+      </div>
+    );
+  }
+
+  const showInspector = !!sessionId && inspectorOpen;
+  return (
+    <div className="app">
+      <Header />
+      <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
+        <Sidebar />
+        <main className="main">
+          {sessionId ? (
+            <SessionView key={sessionId} sessionId={sessionId} />
+          ) : (
+            <div className="empty">
+              {projectId ? (
+                <>
+                  <h2>Start a Claude Code session</h2>
+                  <p>Choose a session on the left, or start a new one.</p>
+                  <button className="primary" onClick={() => void newSession().catch((e) => toast(e.message, 'error'))}>
+                    New session
+                  </button>
+                </>
+              ) : (
+                <>
+                  <h2>Add a project to begin</h2>
+                  <p>Factory works with the Claude Code projects already on your Mac.</p>
+                  <button className="primary" onClick={() => setState({ addingProject: true })}>
+                    Add Project…
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </main>
+        {showInspector ? <Inspector sessionId={sessionId} /> : null}
+      </div>
+
+      {stale ? (
+        <div className="banner red">
+          Factory was restarted.
+          <button className="link" onClick={() => location.reload()}>
+            Reload
+          </button>
+        </div>
+      ) : connection === 'unreachable' ? (
+        <div className="banner red">
+          <WifiOff size={13} /> Factory is not running. Start it again with <code>npm start</code>; your sessions are kept by Claude Code.
+        </div>
+      ) : connection === 'reconnecting' ? (
+        <div className="banner">
+          <WifiOff size={13} /> Reconnecting to Factory…
+        </div>
+      ) : null}
+      {toastMsg ? <div className={`toast ${toastMsg.tone === 'error' ? 'error' : ''}`} role="status">{toastMsg.text}</div> : null}
+      <ObservationDialog />
+    </div>
+  );
+}
