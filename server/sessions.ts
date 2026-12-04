@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ServerMessage } from '../shared/api';
+import { attachmentMeta, type Attachment } from '../shared/attachments';
 import { applyVizEvent, type ComponentMap, type DecisionPayload, type VizEvent } from '../shared/protocol';
 import {
   attentionOf,
@@ -38,7 +39,7 @@ interface Entry {
   project: Project;
   state: SessionState;
   proc?: ClaudeCodeProcess;
-  /** Created by Factory and not yet seen on disk (listed in the sidebar before its transcript exists). */
+  /** Created by Vactory and not yet seen on disk (listed in the sidebar before its transcript exists). */
   isNew: boolean;
   native: NativeVisualizer;
   subscribers: Set<Listener>;
@@ -53,7 +54,7 @@ export interface ManagerOptions {
   factoryHome: string;
   externalEvents?: (sessionId: string) => VizEvent[];
   findForeign?: (sessionId: string, ownPids: Set<number>) => Promise<ForeignProcess | null>;
-  /** Factory's own starting permission mode (a preference); undefined leaves it to Claude Code's settings. */
+  /** Vactory's own starting permission mode (a preference); undefined leaves it to Claude Code's settings. */
   defaultPermissionMode?: () => PermissionMode | undefined;
 }
 
@@ -171,7 +172,7 @@ export class SessionManager {
           cwd: entry.project.path,
           sessionId,
           resume,
-          // A mode chosen for this session wins; otherwise Factory's preference; otherwise Claude Code decides.
+          // A mode chosen for this session wins; otherwise Vactory's preference; otherwise Claude Code decides.
           permissionMode: entry.permissionMode ?? this.opts.defaultPermissionMode?.(),
           env: { FACTORY_SESSION_ID: sessionId, FACTORY_EVENTS_FILE: join(this.opts.eventsDir, `${sessionId}.jsonl`) },
         },
@@ -238,7 +239,7 @@ export class SessionManager {
       evidence: 'observed',
       payload: {
         title: `Ignored malformed visualization events from ${m.file}`,
-        expected: 'Each line is a valid Factory visualization event (protocol v1)',
+        expected: 'Each line is a valid Vactory visualization event (protocol v1)',
         actual: `${evidence.length} invalid line${evidence.length > 1 ? 's' : ''}`,
         evidence,
         severity: 'warning',
@@ -264,16 +265,25 @@ export class SessionManager {
   }
 
   private statusOf(entry: Entry) {
-    return { status: deriveStatus(entry.state), attention: attentionOf(entry.state), live: isLive(entry.state) };
+    return { status: deriveStatus(entry.state), attention: attentionOf(entry.state), live: isLive(entry.state), turnEndedAt: entry.state.lastTurn?.ts, background: entry.state.background.length };
+  }
+
+  private statusMessage(entry: Entry): ServerMessage {
+    return { type: 'status', projectId: entry.project.id, sessionId: entry.state.sessionId, title: entry.state.title, ...this.statusOf(entry) };
   }
 
   private broadcastStatus(entry: Entry) {
     const s = this.statusOf(entry);
-    const key = `${s.status}|${s.attention}|${s.live}|${entry.state.title ?? ''}`;
+    const key = `${s.status}|${s.attention}|${s.live}|${entry.state.title ?? ''}|${s.turnEndedAt ?? ''}|${s.background}`;
     if (key === entry.lastStatusKey) return;
     entry.lastStatusKey = key;
-    const msg: ServerMessage = { type: 'status', projectId: entry.project.id, sessionId: entry.state.sessionId, title: entry.state.title, ...s };
+    const msg = this.statusMessage(entry);
     for (const l of this.global) l(msg);
+  }
+
+  /** Every session Vactory holds, for a browser that just connected (it missed earlier broadcasts). */
+  currentStatuses(): ServerMessage[] {
+    return [...this.entries.values()].map((e) => this.statusMessage(e));
   }
 
   /** For sessions not in memory: whether their recorded visualization events need the person. */
@@ -294,14 +304,15 @@ export class SessionManager {
 
   // ------------------------------------------------------------ actions
 
-  async send(sessionId: string, text: string) {
+  async send(sessionId: string, text: string, attachments: Attachment[] = []) {
     const entry = this.get(sessionId);
     const body = text.trim();
-    if (!body) throw badRequest('Message is empty');
+    if (!body && !attachments.length) throw badRequest('Message is empty');
     if (body.length > 200_000) throw badRequest('Message is too long');
     await this.ensureProcess(entry);
-    this.emit(entry, { t: 'user', id: `u-${randomUUID()}`, text: body, ts: new Date().toISOString(), origin: 'factory' });
-    entry.proc!.sendUserMessage(body);
+    const meta = attachments.length ? { attachments: attachments.map(attachmentMeta) } : {};
+    this.emit(entry, { t: 'user', id: `u-${randomUUID()}`, text: body, ts: new Date().toISOString(), origin: 'factory', ...meta });
+    entry.proc!.sendUserMessage(body, attachments);
   }
 
   interrupt(sessionId: string) {
@@ -405,6 +416,27 @@ export class SessionManager {
       payload: { resolution: { selected, custom, decidedAt: new Date().toISOString(), outcome: 'answered' } },
     });
     if (item.questions.every((qq) => qq.question in answers)) entry.proc.respondQuestion(requestId, answers);
+  }
+
+  /** A running Claude Code process in this project, if any (used for read-only configuration queries). */
+  liveProcess(projectId: string): { sessionId: string; proc: ClaudeCodeProcess } | null {
+    for (const e of this.entries.values()) {
+      if (e.project.id === projectId && e.proc && e.state.process.state === 'live') return { sessionId: e.state.sessionId, proc: e.proc };
+    }
+    return null;
+  }
+
+  /** Session states currently in memory for a project: the execution evidence Vactory has seen. */
+  projectStates(projectId: string): SessionState[] {
+    return [...this.entries.values()].filter((e) => e.project.id === projectId).map((e) => e.state);
+  }
+
+  /** Starts a new session with a first message, in a mode chosen for this session (e.g. plan). */
+  async startWith(project: Project, text: string, mode?: PermissionMode): Promise<string> {
+    const sessionId = this.create(project);
+    if (mode) this.setPermissionMode(sessionId, mode);
+    await this.send(sessionId, text);
+    return sessionId;
   }
 
   async shutdown() {

@@ -1,5 +1,5 @@
 /**
- * Filesystem containment. Every path Factory reads on the person's behalf is
+ * Filesystem containment. Every path Vactory reads on the person's behalf is
  * resolved (following symlinks) and must stay inside a registered project.
  */
 import { realpath, stat } from 'node:fs/promises';

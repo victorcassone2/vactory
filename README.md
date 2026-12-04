@@ -1,10 +1,20 @@
-# Factory
+# Vactory
 
 A local visual workspace for **your own Claude Code installation**.
 
-Claude Code is the execution engine. Factory is a visual management layer on top of it: it shows what is happening, surfaces what needs you, and lets you answer permission prompts and questions, interrupt, and record observations. It is not another agent and it does not call any model itself.
+Claude Code is the execution engine. Vactory is a visual management layer on top of it: it shows what is happening, surfaces what needs you, and lets you answer permission prompts and questions, interrupt, and record observations. It is not another agent and it does not call any model itself.
 
 Normal operation is quiet. When something needs you, a permission prompt, a question from Claude, or a real abnormality, it is unmistakable.
+
+Vactory has three workspaces per project, switched in the header:
+
+| Workspace | Question it answers |
+| --- | --- |
+| **Work** | What is Claude Code doing now, and what needs me? (sessions, permissions, questions, activity, changes) |
+| **System** | What shapes how Claude Code works here? (CLAUDE.md, rules, skills, hooks, permissions, MCP servers, specs, verification) |
+| **Improve** | What went wrong or felt wasteful, why, and did a change to the system actually help? |
+
+Switching workspaces never interrupts a session. Running sessions keep running, and the **Work** tab shows an amber dot when one needs you.
 
 ---
 
@@ -21,15 +31,32 @@ npm start          # builds the UI once, then serves it (recommended for daily u
 
 Open <http://127.0.0.1:4317>, add a project folder, and start or resume a session.
 
-Stopping Factory (Ctrl+C) stops its Claude Code processes gracefully. Conversations are kept by Claude Code, so you can continue in the terminal with `claude --resume <session-id>`. The session menu (`…`) copies that command.
+**Background work.** When Claude leaves commands or agents running in the background (a test suite, reviewers) and ends its turn, the conversation shows "In the background: …" with a spinner. With several, it reads "N tasks running in the background" and opens to list them. The sidebar shows *In the background*. This follows the list Claude Code itself reports. When the work finishes, Claude Code starts a new turn by itself to report back. Only then does the session count as unread.
+
+**Diagrams.** ```` ```mermaid ```` blocks in replies, such as the charts the statechart skill produces, are drawn in place, and so are `.mmd` files Claude writes. Click one to open it full-size, with *Actual size*, *Copy Mermaid* and Esc to close. A diagram is drawn once Claude has finished writing it. Drawing is local, using the `mermaid` package in strict mode, which strips HTML and scripts from diagram text; the library loads only when a diagram appears.
+
+**Tokens.** Under the message box: how many tokens the conversation holds, as of the latest reply, e.g. "37k tokens (4% of 1M)". This is everything sent to the model, new and cached, plus its reply, as Claude Code reports it for each call. Sub-agents have their own context and are not counted. The context window comes from Claude Code once a turn has run in Vactory; for a session only loaded from its history, the count shows without it. Hover for exact numbers.
+
+**Unread runs.** When a run finishes in a session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. This covers all projects. Opening the session marks it read; this browser remembers what you've seen across reloads.
+
+Times such as "4 min ago" stay current, and the list refreshes every minute while Vactory is visible, so sessions you run in a terminal appear too. The sidebar lists the 10 most recent sessions; **Show more** adds 10 at a time. A session Vactory has open, running or waiting for you is always listed, however old.
+
+Stopping Vactory (Ctrl+C) stops its Claude Code processes gracefully. Conversations are kept by Claude Code, so you can continue in the terminal with `claude --resume <session-id>`. The session menu (`…`) copies that command.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
 | `FACTORY_PORT` | `4317` | Port (always bound to 127.0.0.1) |
-| `FACTORY_HOME` | `~/.factory` | Factory's own data (see below) |
+| `FACTORY_HOME` | `~/.factory` | Vactory's own data (see below) |
 | `FACTORY_CLAUDE_PATH` | `claude` on `PATH` | Claude Code executable |
 
-**Factory settings** (gear icon in the header) has one setting: **Start sessions in**, the permission mode Factory starts or resumes Claude Code in, unless you choose a mode for that session in the composer. The default, *Claude Code’s own setting*, passes no flag, so your settings decide exactly as in a terminal. The setting is stored in `~/.factory/preferences.json` (`defaultPermissionMode`) and never changes Claude Code's settings. `bypassPermissions` is not accepted.
+**Vactory settings** (gear icon in the header):
+
+**Start sessions in**: the permission mode Vactory starts or resumes Claude Code in, unless you choose a mode for that session in the composer. The default, *Claude Code’s own setting*, passes no flag, so your settings decide exactly as in a terminal. The setting is stored in `~/.factory/preferences.json` (`defaultPermissionMode`) and never changes Claude Code's settings. `bypassPermissions` is not accepted.
+
+**Linear issue links**: issue keys such as `ENG-1368` in replies and in your own messages link to the issue in Linear, opening in your browser.
+- **Automatic (default):** Vactory finds your workspace and team keys in the Linear issue URLs that already appear in your recent Claude Code sessions. It reads those files locally and never contacts Linear.
+- **Your own:** you can set the workspace and team keys yourself, or turn links off.
+- **What is linked:** only keys of those teams, so text like `UTF-8` stays plain. Code and existing links are left alone. The setting is stored as `linear` in `preferences.json`.
 
 `npm install` uses `legacy-peer-deps` (see `.npmrc`). npm 10.9 crashes while resolving vitest's optional peer dependencies, and every peer this project needs is a direct dependency anyway.
 
@@ -38,45 +65,57 @@ Stopping Factory (Ctrl+C) stops its Claude Code processes gracefully. Conversati
 ## Architecture
 
 ```
-┌──────────────────────────── Layer 3: Factory (this repo) ────────────────────────────┐
+┌──────────────────────────── Layer 3: Vactory (this repo) ────────────────────────────┐
 │  Browser UI (React)  ⇄  WebSocket + HTTP (127.0.0.1)  ⇄  Node server                 │
 │                                                          ├─ SessionManager            │
 │                                                          ├─ NativeVisualizer          │
 │                                                          ├─ JSONL event source        │
+│                                                          ├─ SystemService (read-only) │
+│                                                          ├─ ImproveStore              │
 │                                                          └─ ClaudeCodeAdapter ──┐     │
 └─────────────────────────────────────────────────────────────────────────────────│─────┘
                                                       stdin/stdout (stream-json)  │
 ┌──────────── Layer 1: Claude Code (your installed CLI, your login) ──────────────▼─────┐
 │  agent loop · tools · permissions · sessions/transcripts · hooks · skills · MCP        │
 └────────────────────────────────────────────────────────────────────────────────────────┘
-┌──────────── Layer 2: your production system (untouched by Factory) ────────────────────┐
+┌──────────── Layer 2: your production system (untouched by Vactory) ────────────────────┐
 │  CLAUDE.md · .claude/skills · hooks · permission rules · MCP servers · specs · tests    │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
+The System workspace reads Layer 2 and asks Layer 1 what is in effect. It never writes to either. Observations and improvement records are Vactory's own data (Layer 3), so your production system keeps working without Vactory.
+
 ```
 shared/      protocol.ts  visualization protocol v1 (Zod schemas, types, reducer); no React
              session.ts   normalized session events, state reducer, status derivation
+             system.ts    production-system categories, labels, observation vocabulary
              api.ts       WebSocket message types
 server/      claude/      adapter interface, stream-json adapter, transcript reader, live-session check
              sessions.ts  SessionManager: one Claude Code process per session, state, broadcast
              nativeViz.ts derives protocol components from real Claude Code events
-             jsonlSource.ts, git.ts, files.ts, skills.ts, observations.ts, store.ts
+             system/      discovery.ts (files → artifacts), effective.ts (what Claude Code reports),
+                          detail.ts (relationships, procedures, observed use), prompts.ts
+             systemApi.ts System and Improve endpoints
+             improve.ts   ImproveStore: observations, experiments, linked sessions per project
+             jsonlSource.ts, git.ts, files.ts, skills.ts, store.ts
              security.ts, paths.ts, api.ts, ws.ts, app.ts, index.ts
-src/         React UI (sidebar, conversation, composer, inspector, visual primitives)
+src/         React UI: Work (sidebar, conversation, composer, inspector, visual primitives),
+             components/system/ (map, artifact inspector), components/improve/ (inbox, records)
 scripts/     emit-sample-events.mjs
-test/        unit, adapter/manager (fake CLI), security, shutdown, integration (real CLI)
+test/        unit, adapter/manager (fake CLI), security, shutdown, system/improve, integration (real CLI)
 ```
 
 The server and browser share one reducer (`shared/session.ts`). The server keeps the authoritative state; a browser gets a snapshot, then the same events. Status is always derived from events, never set by hand.
 
+The URL names what is on screen (`#work/<project>/<session>`, `#system/<project>/<category>/<artifact>`, `#improve/<project>/<observation>`), so a refresh or a pasted link returns to the same place.
+
 ---
 
-## How Factory talks to Claude Code
+## How Vactory talks to Claude Code
 
 I inspected Claude Code 2.1.333 and verified everything below against it.
 
-Factory spawns your installed CLI in the project directory:
+Vactory spawns your installed CLI in the project directory:
 
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose \
@@ -89,26 +128,28 @@ These are the flags the official Agent SDK uses to drive the CLI. One long-lived
 | Interaction | Mechanism | Verified |
 | --- | --- | --- |
 | Streaming replies | `stream_event` text deltas, then final `assistant` messages | ✓ |
-| Permissions | CLI sends `control_request` `can_use_tool`; Factory replies `allow` (optionally with one of Claude Code's own `permission_suggestions`) or `deny` with your message | ✓ file created only after Allow; not after Deny |
+| Permissions | CLI sends `control_request` `can_use_tool`; Vactory replies `allow` (optionally with one of Claude Code's own `permission_suggestions`) or `deny` with your message | ✓ file created only after Allow; not after Deny |
 | Questions | `AskUserQuestion` arrives as `can_use_tool`; answers are returned in `updatedInput.answers` | ✓ |
 | Interrupt | `control_request` `interrupt` | ✓ |
 | Session state | `system/session_state_changed` (enabled with `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`) | ✓ |
-| Resume | `--resume <id>`; history is read from Claude Code's own transcript | ✓ including after a Factory restart |
+| Resume | `--resume <id>`; history is read from Claude Code's own transcript | ✓ including after a Vactory restart |
 | Skills | `/name args` sent as a user message; the full command list comes from `initialize` | ✓ |
 | Permission mode | `control_request` `set_permission_mode` (bypass is never offered) | ✓ |
+| Attachments | images, PDFs and text files as `image` / `document` content blocks in the user message; without attachments the message stays a plain string | ✓ Claude read all three; a `/skill` with attachments still ran |
+| Effective configuration (System) | read-only `control_request`s `get_settings`, `list_permission_rules`, `get_hooks_listing`, `mcp_status`; no other subtypes can be sent this way | ✓ |
 
-**Authentication and billing.** The child process uses your existing Claude Code login (`apiKeySource: none` was verified). In print mode Claude Code would use `ANTHROPIC_API_KEY` without asking if it were set, so Factory removes that variable from the child environment. Factory never introduces API billing. The inspector shows how the session is signed in.
+**Authentication and billing.** The child process uses your existing Claude Code login (`apiKeySource: none` was verified). In print mode Claude Code would use `ANTHROPIC_API_KEY` without asking if it were set, so Vactory removes that variable from the child environment. Vactory never introduces API billing. The inspector shows how the session is signed in.
 
-**Configuration.** Nothing is overridden. Your settings, hooks, CLAUDE.md, skills, plugins and MCP servers load exactly as they do in the terminal. If Factory itself was started from inside a Claude Code session, the parent's session markers are removed so Factory's sessions are independent.
+**Configuration.** Nothing is overridden. Your settings, hooks, CLAUDE.md, skills, plugins and MCP servers load exactly as they do in the terminal. If Vactory itself was started from inside a Claude Code session, the parent's session markers are removed so Vactory's sessions are independent.
 
 **Never bypasses permissions.** `bypassPermissions` and the `--dangerously-*` flags are not used and cannot be selected.
 
 **Why not the Agent SDK package?** Its defaults do not load filesystem settings or use the Claude Code system prompt, and it downloads its own ~410 MB native binary. Driving your installed CLI directly keeps behaviour identical to the terminal. Everything sits behind `ClaudeCodeAdapter` (`server/claude/adapter.ts`), so another mechanism (the SDK, or a PTY for some future interaction) can be added without touching the rest.
 
-**Sessions.** Factory uses Claude Code's session IDs and transcripts (`~/.claude/projects/<cwd>/<id>.jsonl`) and keeps no copy of conversations.
+**Sessions.** Vactory uses Claude Code's session IDs and transcripts (`~/.claude/projects/<cwd>/<id>.jsonl`) and keeps no copy of conversations.
 - **New vs. resume:** new sessions get `--session-id <uuid>`. Whether to create or resume is decided by whether the transcript exists on disk.
 - **No duplicate processes:** browsers only subscribe to sessions, so refreshing or reconnecting never starts another process. There is at most one process per session.
-- **Sessions open elsewhere:** before resuming, Factory checks `~/.claude/sessions/*.json`. If another live Claude Code process (for example a terminal) has that session open, Factory refuses to resume it and shows why.
+- **Sessions open elsewhere:** before resuming, Vactory checks `~/.claude/sessions/*.json`. If another live Claude Code process (for example a terminal) has that session open, Vactory refuses to resume it and shows why.
 
 ---
 
@@ -132,7 +173,7 @@ A session can be Running while Claude works through a failing test. That is not 
 
 ## Visualization protocol (v1)
 
-Any producer (a hook, a test-runner wrapper, a script) can describe components without knowing anything about Factory's UI. Factory renders by `type`, and `componentId` makes updates change the existing card rather than adding a new one.
+Any producer (a hook, a test-runner wrapper, a script) can describe components without knowing anything about Vactory's UI. Vactory renders by `type`, and `componentId` makes updates change the existing card rather than adding a new one.
 
 ```json
 {
@@ -157,17 +198,17 @@ Any producer (a hook, a test-runner wrapper, a script) can describe components w
 | `abnormality` | `title`, `expected?`, `actual?`, `evidence[]?`, `severity: info/warning/critical`, `requiresHuman`, `resolved`, `nextAction?` | shallow merge |
 | `artifact` | `path` (inside the project), `title?`, `kind: specification/report/test-output/other`, `description?` | shallow merge |
 
-`operation` is `create`, `update` or `remove`. Events are validated with Zod, and invalid ones are rejected and reported. Duplicate `eventId`s are ignored, so replays are idempotent. Answers to external decisions are recorded in `~/.factory/decisions.jsonl` and appended to the session's event log, so they survive restarts instead of being asked again. With `deliverToSession: true`, the answer is also sent to Claude as a message. Only Factory's native source can bind a decision to a real Claude Code request; external events cannot.
+`operation` is `create`, `update` or `remove`. Events are validated with Zod, and invalid ones are rejected and reported. Duplicate `eventId`s are ignored, so replays are idempotent. Answers to external decisions are recorded in `~/.factory/decisions.jsonl` and appended to the session's event log, so they survive restarts instead of being asked again. With `deliverToSession: true`, the answer is also sent to Claude as a message. Only Vactory's native source can bind a decision to a real Claude Code request; external events cannot.
 
 ### Sending events
 
-Append JSON lines to any `*.jsonl` file in `~/.factory/events/`. Files are the log: Factory tails them live and replays them at startup.
+Append JSON lines to any `*.jsonl` file in `~/.factory/events/`. Files are the log: Vactory tails them live and replays them at startup.
 
-Every Claude Code process started by Factory has two environment variables:
+Every Claude Code process started by Vactory has two environment variables:
 - `FACTORY_SESSION_ID`
 - `FACTORY_EVENTS_FILE`, the path to `~/.factory/events/<session>.jsonl`
 
-So a hook or script can emit events only when running under Factory, and no-op otherwise. Your skills never depend on Factory:
+So a hook or script can emit events only when running under Vactory, and no-op otherwise. Your skills never depend on Vactory:
 
 ```sh
 [ -n "$FACTORY_EVENTS_FILE" ] && echo '{"version":1,…}' >> "$FACTORY_EVENTS_FILE"
@@ -195,7 +236,7 @@ Every component shows **where its information came from** and **how much to trus
 | **Your decision** | Decided by you |
 | **Unverified** | The producer did not say how it knew |
 
-Factory never fabricates progress or verification. It does not impose development stages: the UI shows the process that is actually running.
+Vactory never fabricates progress or verification. It does not impose development stages: the UI shows the process that is actually running.
 
 ---
 
@@ -204,36 +245,111 @@ Factory never fabricates progress or verification. It does not impose developmen
 The inspector stays out of the way while a session runs normally. It opens by itself when something needs you, such as a permission prompt, a question from Claude, or an abnormality that requires you; the **Inspector** button toggles it at any time. Permission prompts and questions are answered there. The conversation shows where Claude is waiting and, afterwards, what you decided.
 
 - **Context**: only what is currently useful. The single most urgent item gets a prominent focus card; below it are other things that need you, what Claude is handling, live checklists and comparisons, recent decisions and a few session facts. While a session runs normally it says so; when nothing applies, it says so in one line.
+In the conversation, each run of tool calls is one quiet line. While Claude works, it is the live status ("Thinking…", "Running npm test"); afterwards it reads "4 steps". Click it to see each step, and a step to see its input and output. Waiting for permission and failed steps stay visible on the line.
+
 - **Activity**: every tool call (with input and raw output), hook result, background task, retry and process message, newest first. An "Errors only" filter is available.
 - **Changes**: the branch and working-tree changes (read-only diffs), shown separately from **files Claude edited in this session**. The latter is observed from Edit/Write/NotebookEdit tool calls; changes made by shell commands are not attributed.
 - **Artifacts**: files referenced through `artifact` events, plus documents Claude wrote in this session, with a read-only viewer.
 
-From the sidebar's **Workspace** section:
-- **Project files** lists the project's Claude Code configuration (CLAUDE.md, settings, skills, commands, agents, MCP config) read-only.
-- **Observations** lists everything you've flagged in the project.
+**Attachments.** Drop files anywhere in a session, paste a copied screenshot or file into the message box, or use the paperclip. You can attach images (PNG, JPEG, GIF, WebP), PDFs and text files of any kind (code, logs, CSV, JSON, Markdown). Limits: 10 files per message and 30 MB in total. Images are at most 5 MB; larger ones are scaled to 1568 px on the long edge (Claude scales them to that anyway). PDFs are at most 20 MB, and text files at most 500,000 characters. Sent messages show their attachments as chips, including after a resume, because Claude Code's transcript keeps them.
 
-**Flag observation** (in the inspector footer, the session's `…` menu, and on hover over messages, tool calls and abnormalities) appends `{timestamp, project, session, reference, note}` to `~/.factory/observations.jsonl`.
+**Flag observation** (in the inspector footer, the session's `…` menu, and on hover over messages, tool calls and abnormalities) adds an observation to the project's **Improve** inbox. It records the source as a Claude Code session, links the session and the item you flagged, and uses your note as the title (first line) and description.
+
+---
+
+## System workspace
+
+A read-only view of the production system: everything that shapes what Claude Code does in this project.
+
+**The map** is conceptual: intent and specs flow through Claude Code into verification and outcomes, shaped by instructions, procedures, constraints, capabilities and interventions, and Improve feeds changes back into the system. Numbers count discovered artifacts. Arrows show the role each kind plays, never dependencies found in your files. Select a node to list its artifacts.
+
+| Category | Artifacts |
+| --- | --- |
+| Intent & specifications | `README.md`, Markdown under `specs/`, `docs/specs/`, `requirements/`, `prd/`, `adr/` and similar, and files named like `*spec*`, `*prd*`, `*design*`, `*plan*` (by convention) |
+| Instructions | `CLAUDE.md` and `CLAUDE.local.md` (project, ancestors up to `/`, user, managed, nested subdirectories), and their `@imports` |
+| Procedures | your skills, commands and sub-agents (project, user, nested, and ones you uploaded to claude.ai) |
+| Constraints | settings files at each scope (permission rules, default mode, plugins), `.claude/rules/**` and `~/.claude/rules` (with their `paths:`) |
+| Capabilities | MCP servers (`.mcp.json`, `~/.claude.json` user and local, plugins, `managed-mcp.json`), installed plugins |
+| Interventions | hooks from each settings scope and from enabled plugins' `hooks/hooks.json` |
+| Verification | test and check scripts in `package.json`, test-runner configs, RSpec, `go.mod`, Makefile `test`/`check`/`lint` targets, CI workflows that visibly run tests or checks (by convention) |
+
+**Who starts each skill.** Each skill and command says, from its frontmatter, who can start it:
+- **Auto or manual** (the default): Claude may use it on its own when its description fits, and you can run `/name`.
+- **Manual:** only `/name` (`disable-model-invocation: true`).
+- **Auto only:** only Claude (`user-invocable: false`).
+
+This is what the file declares. Whether Claude actually picked it up in a session shows under *Observed use* in its details.
+
+**Only your own procedures are listed.** Skills Anthropic provides are assumed, so they are left out of lists and counts. So are skills bundled with a plugin or provided by your organization. One line under Procedures says how many were left out, with **Show** to list them. Nothing is marked in your files. Claude.ai's own sync manifest (`~/.claude/skills/synced/<account>/manifest.json`) records each synced skill's `source`, and a synced skill counts as Anthropic's only when that source starts with `anthropic`. Plugin skills are recognised by where they are installed. The plugin itself and its hooks stay listed under Capabilities and Interventions.
+
+**Scopes.** Each artifact says where it comes from: project (shared with the repository), local (this checkout only), user (all your projects), ancestor, nested (loads only when Claude works under that directory), plugin, or managed (your organization). For a linked git worktree, Vactory names the main checkout and notes which local files are not shared. Nested walks skip `node_modules` and similar folders, `.claude/worktrees`, and any subdirectory with its own `.git`, because those are separate projects.
+
+**Evidence.** Every statement is labelled:
+- **Declared**: written in a file Claude Code loads, in a place it loads from.
+- **Inferred**: recognised by convention (specs and verification). Claude Code does not load these by itself.
+- **Loaded / Not reported**: what Claude Code itself reported the last time Vactory read the effective configuration. Vactory never guesses this.
+- **Observed**: seen in a Vactory session, for example a skill invoked, a sub-agent delegated to, or an MCP tool called.
+- **Unknown**: anything else. Vactory does not infer relationships. A relationship appears only when a file declares it (an `@import`, a Markdown link, a mention of a skill or agent by name, a hook's command, a plugin's contents), and it reads the same from both ends.
+
+**Effective configuration** (*Claude Code* on the map). Claude Code reports which settings sources, permission rules, hooks, MCP servers and commands are actually in effect. If a session is live in this project, Vactory asks that process. Otherwise it offers to start a short-lived Claude Code that is never saved as a session, and says before it starts that your SessionStart hooks will run.
+
+**Artifact details.** Each artifact shows: its type, purpose, path and scope; facts read from it; declared and observed relationships; a procedure strip (skill: Input → Procedure → Verification → Output; hook: Trigger → Action → Result), with *unknown* wherever the source is silent; the source (secrets in settings and MCP configuration are masked); supporting files in its folder or linked from it; and its observations and improvement records.
+
+**Actions.** *Copy path*. *Open in editor*, which opens a discovered artifact file in your default text editor (macOS `open -t`; nothing else can be opened). *Investigate with Claude* and *Improve with Claude* both start a Claude Code session in **Plan mode**, with the artifact and its observations as context. Claude reads, explains and proposes; nothing changes until you approve a plan in Work.
+
+---
+
+## Improve workspace
+
+A per-project inbox of observations: things that went wrong, were confusing, or were wasteful. The goal is to improve the system that produced them, not only to fix the instance.
+
+**Observation model**
+
+| Field | Notes |
+| --- | --- |
+| Title, description, evidence | Your words. Evidence is links, logs, or test output. |
+| Source | Claude Code session, human correction, incorrect agent assumption, specification ambiguity, verification failure, code review, QA defect, production bug, repeated manual intervention, tooling issue, delay or rework, other |
+| Related reference | The session and item flagged in Work, if any |
+| Detected during | Where it was noticed (Specification, Implementation, Verification, Code review, QA, Release, Production, or free text) |
+| Affected artifacts | Links to System artifacts |
+| Status | Observed → Investigating → Experimenting → Evaluated → Closed. You set it. Vactory moves it only to *Investigating* when an investigation starts, and to *Experimenting* when you record an experiment. |
+| Investigation | Actual condition, expected or target condition, potential cause (a hypothesis), where it likely **originated** (distinct from where it was detected), proposed experiment, evaluation method, result, learning |
+
+Nothing is filled in automatically. Hypotheses and your own evaluations are labelled as such.
+
+**Continuous improvement workflow**
+1. **Capture.** Use *New observation* (no session needed), *Flag observation* in Work, or *New observation* on an artifact in System.
+2. **Investigate.** *Investigate with Claude* starts a Plan-mode session with the observation, its evidence, the linked artifacts and an excerpt of the flagged session. Claude is asked to look at the production system, not just the defect: to separate facts from hypotheses, name where the problem likely originated, and say whether a change is warranted at all. You copy what holds up into the investigation fields.
+3. **Experiment.** *Record an experiment* states the change, why, the artifacts it touches, the expected effect and how it will be evaluated. You make the change yourself, in Work or your editor. Vactory never edits artifacts.
+4. **Evidence.** *Capture Git evidence* records the diff, untracked files and commits since the experiment was recorded, limited to its artifacts.
+5. **Evaluate.** Enter the observed result, then choose **Retain**, **Adjust** or **Revert**. A change is not called an improvement until it has been evaluated.
+
+System and Improve link both ways: an artifact lists its observations, experiments and investigation sessions, and each observation links to its artifacts and sessions.
 
 ---
 
 ## Security
 
 - Binds to `127.0.0.1` only.
-- The Host header must be `127.0.0.1`/`localhost` on Factory's port, which blocks DNS rebinding.
+- The Host header must be `127.0.0.1`/`localhost` on Vactory's port, which blocks DNS rebinding.
 - A foreign `Origin` is rejected, and cross-site state changes are refused.
-- Every API call and the WebSocket require a random per-launch token. It is delivered only inside Factory's own HTML, which other origins cannot read.
+- Every API call and the WebSocket require a random per-launch token. It is delivered only inside Vactory's own HTML, which other origins cannot read.
 - `X-Frame-Options: DENY` and `frame-ancestors 'none'` prevent clickjacking of Allow buttons. A strict Content-Security-Policy is set (nonce-based in dev).
 - Files are only read inside registered projects, after resolving symlinks. Session IDs are validated before touching any path. There is no shell or command endpoint.
+- The System workspace reads only discovered artifacts and the supporting files in an artifact's folder or linked from it. Anything else is refused (403), and no endpoint takes an arbitrary path. *Open in editor* passes only a discovered artifact's own file to macOS `open -t`.
+- Secrets are masked before settings or MCP configuration leave the server: values under keys such as `env`, `token`, `secret`, `key`, `authorization`, `headers`, and URL query strings. The effective configuration keeps no MCP server configuration.
+- *Investigate with Claude* and *Improve with Claude* start sessions in Plan mode, and your permission rules still apply. Vactory never edits project files itself.
 - Git runs with fixed arguments, and fsmonitor, external diff and textconv are disabled.
 - Markdown renders without raw HTML, and remote images become links, so nothing is fetched from outside.
-- No telemetry, no tokens stored. Factory's files are created with mode `600`.
+- Attachments go straight to Claude Code as content blocks; Vactory writes nothing to disk and changes no permissions. The server checks each file's type against its leading bytes and enforces the size limits. Only the message route accepts a large body (45 MB); every other request is limited to 1 MB. Conversations keep attachment names, never contents.
+- No telemetry, no tokens stored. Vactory's files are created with mode `600`.
 
 ---
 
 ## Testing
 
 ```sh
-npm test                  # unit, protocol, state, security, path, adapter, manager, shutdown (fake CLI)
+npm test                  # unit, protocol, state, security, path, adapter, manager, shutdown, system/improve (fake CLI)
 npm run test:integration  # real Claude Code in a throwaway repo — uses your subscription
 npm run typecheck
 ```
@@ -245,13 +361,26 @@ The fake CLI (`test/fake-claude.mjs`) speaks the same protocol observed from Cla
 - create vs. resume
 - crash handling and shutdown with a browser attached
 
+`test/system.test.ts` builds a throwaway project with every kind of artifact and checks that:
+- discovery finds it at the right scope, skipping separate repositories and worktree checkouts
+- deploy pipelines are not counted as verification
+- secrets never appear
+- relationships are only the declared ones, from both ends
+- procedures say *unknown* where the source is silent
+- supporting files outside an artifact are refused
+- the effective configuration is read from a short-lived, unsaved Claude Code
+- observations and experiments persist
+- both Claude actions start Plan-mode sessions
+- Flag observation reaches the inbox
+
 The integration suite runs against the real CLI:
 - new session and streaming
 - Allow, and Deny with feedback (the file must not exist afterwards)
 - a question answered through a Decision
 - interrupt
 - skill invocation
-- resume after a Factory restart
+- an image, a PDF and a text file read correctly, and their names shown again after a resume
+- resume after a Vactory restart
 
 ---
 
@@ -264,9 +393,9 @@ The integration suite runs against the real CLI:
 4. Add it to `render()` in `src/components/Inspector.tsx`.
 5. Add protocol tests in `test/protocol.test.ts`.
 
-**A new event source** (for example a test-runner watcher inside Factory):
+**A new event source** (for example a test-runner watcher inside Vactory):
 - Produce `VizEvent`s and pass them through `parseVizEvent` and `sanitizeExternal`, then to `SessionManager.ingestExternal`. See `server/jsonlSource.ts` for a complete example.
-- External processes need no code in Factory: they append to `$FACTORY_EVENTS_FILE` or `~/.factory/events/*.jsonl`.
+- External processes need no code in Vactory: they append to `$FACTORY_EVENTS_FILE` or `~/.factory/events/*.jsonl`.
 
 **A different Claude Code mechanism**: implement `ClaudeCodeAdapter` and pass it to `createFactory({ adapter })`.
 
@@ -276,7 +405,7 @@ The integration suite runs against the real CLI:
 
 `~/.factory/` (or `$FACTORY_HOME`) contains:
 - `projects.json` and `preferences.json`
-- `observations.jsonl`
+- `improve/<project-id>.json`: observations, experiments and linked investigation sessions. Flags in an older `observations.jsonl` are imported once and the file is left in place.
 - `decisions.jsonl`
 - `events/*.jsonl`
 
@@ -288,10 +417,16 @@ Conversations are never stored there.
 
 - **Undocumented protocol.** The stdio control protocol (`--permission-prompt-tool stdio`, `control_request`) is what the official Agent SDK uses, but it isn't published as a stable spec. It was verified on 2.1.333; if a Claude Code update changes it, `server/claude/streamJsonAdapter.ts` is the one place to update.
 - **History format.** History display reads Claude Code's transcript format, which its docs call internal. If it changes, history shows as unavailable, but resuming still works because Claude Code owns the transcript.
-- **Terminal `/resume` picker.** Per Claude Code's documentation, sessions started in print mode don't appear in the terminal's `/resume` picker. Use `claude --resume <id>` (copied from the session menu), and stop the session in Factory first.
-- **Concurrent use.** Factory refuses to resume a session another process has open. It cannot stop a terminal from resuming a session Factory currently has running.
-- **Other control requests.** Factory registers no SDK hooks or MCP servers. Other control requests from the CLI (MCP elicitation, hook callbacks) are answered with an error, so those interactions are not available in Factory yet.
-- **Composer.** Text-only: no image attachments. Model and effort follow your Claude Code settings and aren't selectable in the UI.
+- **Terminal `/resume` picker.** Per Claude Code's documentation, sessions started in print mode don't appear in the terminal's `/resume` picker. Use `claude --resume <id>` (copied from the session menu), and stop the session in Vactory first.
+- **Concurrent use.** Vactory refuses to resume a session another process has open. It cannot stop a terminal from resuming a session Vactory currently has running.
+- **Other control requests.** Vactory registers no SDK hooks or MCP servers. Other control requests from the CLI (MCP elicitation, hook callbacks) are answered with an error, so those interactions are not available in Vactory yet.
+- **Composer.** Model and effort follow your Claude Code settings and aren't selectable in the UI.
+- **Attachments.** Only images (PNG, JPEG, GIF, WebP), PDFs and UTF-8 text files can be attached. Other formats (Word, Excel, archives, HEIC) are refused with a message; export them to PDF or text first. A browser never reveals a dropped file's path, so Vactory sends file contents rather than a path the way the terminal does. When a message with attachments starts with `/command`, Claude Code receives it as text, not as a command: Claude usually still runs a skill, but built-in commands such as `/compact` do not run.
 - **Edit attribution.** "Edited by Claude in this session" comes from Edit/Write tool calls only; shell commands that change files aren't attributed.
 - **Design reference.** The UI follows `factory-macos-mockup.html` (its light palette exactly, plus a derived dark theme that follows the system setting). Two mockup elements are deliberately left out because the requirements rule them out: the hard-coded stage stepper (Specification › Implementation › Verification › Review) and large pass/fail metric numbers. Checklists show a thin pass/fail bar instead.
+- **Discovery is static.** System shows what the files say and, separately, what Claude Code reports as in effect. It does not evaluate rule `paths:` against your files or decide which nested CLAUDE.md a given task will load. `@imports` are followed four hops deep, as Claude Code does.
+- **Not visible in files.** MCP servers from claude.ai connectors, MDM or server-managed policy, and command-line flags appear only in the effective configuration, if at all. Hooks declared in a skill's or sub-agent's frontmatter are noted on that artifact, not listed as separate hooks.
+- **Conventions.** Specs and verification are recognised by common names (see the table above). A project with other names shows fewer, and Vactory says these are inferred. Nested CLAUDE.md files are searched five directory levels deep.
+- **Hook runs** are reported by Claude Code per event, not per hook, so Vactory does not attribute a run to one hook when several share an event.
+- **Effective configuration** is a snapshot from the last read. It is not refreshed automatically when files change.
 - **Dev mode.** Server code changes need a restart, which stops running sessions (they resume on the next message). Use `npm start` for daily work.

@@ -1,11 +1,12 @@
 /**
- * Factory's normalized view of one Claude Code session.
+ * Vactory's normalized view of one Claude Code session.
  *
  * The server translates raw Claude Code stream-json messages into the small
  * `SessionEvent` vocabulary below and reduces them into `SessionState`. The
  * browser receives a snapshot plus the same events and runs the same reducer,
  * so both sides always agree. Status is *derived* from events, never set by hand.
  */
+import type { AttachmentMeta } from './attachments';
 import { applyVizEvent, needsHuman, type ComponentMap, type VizEvent } from './protocol';
 
 export type SessionStatus =
@@ -50,7 +51,7 @@ export interface Question {
 export type ToolStatus = 'running' | 'success' | 'error' | 'denied' | 'interrupted' | 'unknown';
 
 export type Item =
-  | { kind: 'user'; id: string; text: string; ts: string; origin: 'factory' | 'history' | 'cli' }
+  | { kind: 'user'; id: string; text: string; ts: string; origin: 'factory' | 'history' | 'cli'; attachments?: AttachmentMeta[] }
   | { kind: 'text'; id: string; messageId: string; text: string; streaming: boolean; ts: string }
   | {
       kind: 'tool';
@@ -106,7 +107,7 @@ export type SessionEvent =
   | { t: 'commands'; commands: Command[] }
   | { t: 'init'; info: SessionInfo; ts: string }
   | { t: 'cli_state'; state: 'idle' | 'running' | 'requires_action' }
-  | { t: 'user'; id: string; text: string; ts: string; origin: 'factory' | 'history' | 'cli' }
+  | { t: 'user'; id: string; text: string; ts: string; origin: 'factory' | 'history' | 'cli'; attachments?: AttachmentMeta[] }
   | { t: 'delta'; messageId: string; index: number; text: string; ts: string }
   | { t: 'thinking'; active: boolean }
   | { t: 'text'; messageId: string; text: string; ts: string }
@@ -129,7 +130,11 @@ export type SessionEvent =
   | { t: 'permission_denied'; toolUseId: string; message: string }
   | { t: 'interrupted'; ts: string } // Claude Code confirmed the turn was interrupted
   | { t: 'interrupt_requested'; ts: string }
-  | { t: 'result'; subtype: string; isError: boolean; text?: string; ts: string }
+  | { t: 'result'; subtype: string; isError: boolean; text?: string; ts: string; contextWindow?: number }
+  /** Everything Claude Code is running in the background right now (its full list, replaced each time). */
+  | { t: 'background_tasks'; tasks: BackgroundTask[] }
+  /** Token counts Claude Code reported for one model call in the main conversation. */
+  | { t: 'usage'; context: number; output: number; ts: string }
   | { t: 'activity'; entry: ActivityEntry }
   | { t: 'notice'; level: 'info' | 'warning' | 'error'; text: string; ts: string }
   | { t: 'viz'; event: VizEvent }
@@ -144,10 +149,20 @@ export interface SessionState {
   /** Claude Code's own turn state, from session_state_changed / init / result. */
   cli: 'idle' | 'running' | 'requires_action';
   lastTurn?: { subtype: string; isError: boolean; interrupted: boolean; ts: string; text?: string };
+  /**
+   * How big the conversation is, as of the latest model call: everything sent to the model (new and
+   * cached) plus its reply. window: the model's context window, once a live turn has reported it.
+   */
+  tokens?: { context: number; output: number; window?: number };
+  /**
+   * Commands and agents Claude started in the background. They keep going after a turn ends; when
+   * one finishes, Claude Code starts a new turn by itself to report on it.
+   */
+  background: BackgroundTask[];
   interruptRequested: boolean;
   /** Set when Claude Code reports the current turn was interrupted. */
   turnInterrupted: boolean;
-  /** Factory delivered a message; true until Claude Code starts (or ends) the turn. */
+  /** Vactory delivered a message; true until Claude Code starts (or ends) the turn. */
   submitted: boolean;
   /** Claude Code is streaming a thinking block right now. */
   thinking: boolean;
@@ -183,7 +198,15 @@ export function emptySession(sessionId: string, projectId: string): SessionState
     components: {},
     appliedEventIds: {},
     touchedFiles: {},
+    background: [],
   };
+}
+
+export interface BackgroundTask {
+  id: string;
+  description: string;
+  /** e.g. local_bash (a command) or an agent */
+  type?: string;
 }
 
 export function editedPath(name: string, input: unknown): string | undefined {
@@ -240,6 +263,7 @@ export function reduceSession(s: SessionState, e: SessionEvent): SessionState {
         submitted: false,
         thinking: false,
         process: { state: 'exited', pid: s.process.pid, code: e.code ?? null, signal: e.signal ?? null, expected: e.expected },
+        background: [], // they end with the Claude Code process
         items: unexpected
           ? [...items, { kind: 'notice', id: `notice-${++noticeCounter}-${e.ts}`, level: 'error', text: `Claude Code exited unexpectedly (${e.signal ? `signal ${e.signal}` : `exit code ${e.code}`}).`, ts: e.ts }]
           : items,
@@ -267,8 +291,8 @@ export function reduceSession(s: SessionState, e: SessionEvent): SessionState {
       return {
         ...s,
         submitted: s.submitted || e.origin === 'factory',
-        title: s.title ?? e.text.slice(0, 120),
-        items: [...s.items, { kind: 'user', id: e.id, text: e.text, ts: e.ts, origin: e.origin }],
+        title: s.title ?? (e.text || e.attachments?.map((a) => a.name).join(', ') || '').slice(0, 120),
+        items: [...s.items, { kind: 'user', id: e.id, text: e.text, ts: e.ts, origin: e.origin, ...(e.attachments?.length ? { attachments: e.attachments } : {}) }],
       };
     case 'thinking':
       return s.thinking === e.active ? s : { ...s, thinking: e.active };
@@ -346,7 +370,11 @@ export function reduceSession(s: SessionState, e: SessionEvent): SessionState {
         items: [...s.items, { kind: 'question', id: e.requestId, toolUseId: e.toolUseId, questions: e.questions, ts: e.ts, status: 'pending' }],
       };
     case 'request_resolved': {
-      let items = updateItem(s.items, 'permission', e.requestId, (p) =>
+      // A tool call the person denied is "denied", not "failed" (Claude Code reports it as an error result).
+      const denied = e.outcome === 'denied' ? (s.items.find((x) => x.kind === 'permission' && x.id === e.requestId) as Extract<Item, { kind: 'permission' }> | undefined) : undefined;
+      let items = s.items;
+      if (denied?.toolUseId) items = updateItem(items, 'tool', denied.toolUseId, (t) => ({ ...t, status: 'denied', denial: e.note ? `Denied by you: ${e.note}` : 'Denied by you' }));
+      items = updateItem(items, 'permission', e.requestId, (p) =>
         p.status === 'pending'
           ? { ...p, status: e.outcome === 'allowed' ? 'allowed' : e.outcome === 'denied' ? 'denied' : 'cancelled', note: e.note }
           : p,
@@ -378,8 +406,13 @@ export function reduceSession(s: SessionState, e: SessionEvent): SessionState {
         interruptRequested: false,
         lastTurn: { subtype: e.subtype, isError: e.isError && !interrupted, interrupted, ts: e.ts, text: e.text },
         items: settle(s.items, interrupted, e.ts, false),
+        ...(e.contextWindow && s.tokens ? { tokens: { ...s.tokens, window: e.contextWindow } } : {}),
       };
     }
+    case 'background_tasks':
+      return { ...s, background: e.tasks };
+    case 'usage':
+      return { ...s, tokens: { ...s.tokens, context: e.context, output: e.output } };
     case 'activity': {
       const activity = s.activity.length >= MAX_ACTIVITY ? s.activity.slice(-MAX_ACTIVITY + 1) : s.activity.slice();
       activity.push(e.entry);

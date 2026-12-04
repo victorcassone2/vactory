@@ -36,6 +36,7 @@ export function attachWebSocket(server: Server, deps: { port: number; token: str
       if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(m));
     };
     const offGlobal = deps.manager.onGlobal(send);
+    for (const m of deps.manager.currentStatuses()) send(m);
     let alive = true;
     const heartbeat = setInterval(() => {
       if (!alive) return ws.terminate();

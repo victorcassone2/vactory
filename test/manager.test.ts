@@ -105,7 +105,7 @@ describe('SessionManager', () => {
     const comp = await waitFor(() => Object.values(state(id).components).find((c) => c.type === 'decision'));
     await manager.decide(id, comp.id, { selected: [], custom: 'Write to /tmp instead' });
     await waitFor(() => deriveStatus(state(id)) === 'completed');
-    expect(state(id).items.find((i) => i.kind === 'tool')).toMatchObject({ result: 'Write to /tmp instead', status: 'error' });
+    expect(state(id).items.find((i) => i.kind === 'tool')).toMatchObject({ result: 'Write to /tmp instead', status: 'denied', denial: 'Denied by you: Write to /tmp instead' });
   });
 
   it('collects answers to multi-question requests before delivering them', async () => {
@@ -135,6 +135,60 @@ describe('SessionManager', () => {
     await manager.send(id, 'ERROR');
     await waitFor(() => deriveStatus(state(id)) === 'error');
     expect(state(id).components['turn-error'].payload).toMatchObject({ requiresHuman: true, severity: 'critical' });
+  });
+
+  it('sends attachments as content blocks and keeps only their names in the session', async () => {
+    const id = manager.create(project);
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]).toString('base64');
+    await manager.send(id, 'look', [
+      { kind: 'image', name: 'shot.png', mediaType: 'image/png', data: png },
+      { kind: 'pdf', name: 'spec.pdf', mediaType: 'application/pdf', data: Buffer.from('%PDF-1.4 x').toString('base64') },
+      { kind: 'text', name: 'notes.txt', text: 'hello' },
+    ]);
+    await waitFor(() => deriveStatus(state(id)) === 'completed');
+    const reply = state(id).items.find((i) => i.kind === 'text');
+    expect(reply).toMatchObject({ text: 'Echo: (blocks) look [image:base64:image/png] [document:base64:application/pdf:spec.pdf] [document:text:text/plain:notes.txt]' });
+    expect(state(id).items.find((i) => i.kind === 'user')).toMatchObject({ text: 'look', attachments: [{ kind: 'image', name: 'shot.png' }, { kind: 'pdf', name: 'spec.pdf' }, { kind: 'text', name: 'notes.txt' }] });
+    expect(JSON.stringify(state(id))).not.toContain(png);
+  });
+
+  it('accepts a message that is only attachments, and keeps plain messages a string', async () => {
+    const id = manager.create(project);
+    await expect(manager.send(id, '  ', [])).rejects.toThrow('Message is empty');
+    await manager.send(id, '', [{ kind: 'text', name: 'log.txt', text: 'boom' }]);
+    await waitFor(() => deriveStatus(state(id)) === 'completed');
+    expect(state(id).items.find((i) => i.kind === 'text')).toMatchObject({ text: 'Echo: (blocks) [document:text:text/plain:log.txt]' });
+    expect(state(id).title).toBe('log.txt');
+    await manager.send(id, '/run-specs now');
+    await waitFor(() => state(id).items.filter((i) => i.kind === 'text').length === 2);
+    await waitFor(() => deriveStatus(state(id)) === 'completed');
+    expect(state(id).items.filter((i) => i.kind === 'text')[1]).toMatchObject({ text: 'Echo: /run-specs now' });
+  });
+
+  it('reports when each run ended, so a browser that connects later can count unread runs', async () => {
+    const id = manager.create(project);
+    await manager.send(id, 'hi');
+    await waitFor(() => deriveStatus(state(id)) === 'completed');
+    const status = manager.currentStatuses().find((m) => m.type === 'status' && m.sessionId === id);
+    expect(status).toMatchObject({ type: 'status', status: 'completed', turnEndedAt: state(id).lastTurn?.ts });
+    expect(state(id).lastTurn?.ts).toBeTruthy();
+  });
+
+  it("reports how many tokens the conversation holds, against the main model's context window", async () => {
+    const id = manager.create(project);
+    await manager.send(id, 'hi');
+    await waitFor(() => deriveStatus(state(id)) === 'completed');
+    expect(state(id).tokens).toEqual({ context: 1215, output: 5, window: 1000000 });
+  });
+
+  it('knows what is still running in the background after a turn ends', async () => {
+    const id = manager.create(project);
+    await manager.send(id, 'BACKGROUND');
+    await waitFor(() => deriveStatus(state(id)) === 'completed');
+    expect(state(id).background).toEqual([{ id: 'b1', description: 'Run the full suite', type: 'local_bash' }]);
+    expect(manager.currentStatuses().find((m) => m.type === 'status' && m.sessionId === id)).toMatchObject({ background: 1 });
+    await waitFor(() => state(id).background.length === 0, 4000, 'background finished');
+    expect(manager.currentStatuses().find((m) => m.type === 'status' && m.sessionId === id)).toMatchObject({ background: 0 });
   });
 
   it('interrupts a running turn', async () => {
@@ -224,7 +278,7 @@ describe('SessionManager', () => {
     await manager.decide(id, 'policy', { selected: ['no'] });
     expect((state(id).components.policy.payload as DecisionPayload).resolution?.selected).toEqual(['no']);
 
-    // A fresh Factory: new event source and manager, replaying the same event log.
+    // A fresh Vactory: new event source and manager, replaying the same event log.
     jsonl.stop();
     const replay = new JsonlEventSource(eventsDir, () => {}, () => {}, 50);
     await replay.start();
@@ -233,7 +287,7 @@ describe('SessionManager', () => {
     replay.stop();
   });
 
-  it("starts Claude Code in Factory's default permission mode unless the session chose one", async () => {
+  it("starts Claude Code in Vactory's default permission mode unless the session chose one", async () => {
     let factoryDefault: 'auto' | undefined;
     const m = new SessionManager(new StreamJsonAdapter(FAKE_CLAUDE), { eventsDir: join(dir, 'events'), factoryHome: dir, findForeign: async () => null, defaultPermissionMode: () => factoryDefault });
     try {

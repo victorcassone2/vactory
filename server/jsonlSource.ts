@@ -1,7 +1,7 @@
 /**
  * Optional event source: visualization events appended as JSON lines to any
  * *.jsonl file in FACTORY_HOME/events/. Anything (a hook, a test-runner
- * wrapper, a script) can write here; nothing has to know about Factory.
+ * wrapper, a script) can write here; nothing has to know about Vactory.
  *
  * Files are the log: on startup every file is replayed, and components are
  * rebuilt by the protocol reducer (event ids make replays idempotent).

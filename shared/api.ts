@@ -3,7 +3,7 @@ import type { Attention, SessionEvent, SessionState, SessionStatus } from './ses
 export type ServerMessage =
   | { type: 'snapshot'; sessionId: string; state: SessionState }
   | { type: 'event'; sessionId: string; seq: number; event: SessionEvent }
-  | { type: 'status'; projectId: string; sessionId: string; status: SessionStatus; attention: Attention; live: boolean; title?: string }
+  | { type: 'status'; projectId: string; sessionId: string; status: SessionStatus; attention: Attention; live: boolean; title?: string; turnEndedAt?: string; background?: number }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type ClientMessage =

@@ -4,12 +4,12 @@ import { EVENTS_DIR, FACTORY_HOME, HOST, IS_DEV, PORT } from './config';
 const factory = await createFactory({ port: PORT, home: FACTORY_HOME, eventsDir: EVENTS_DIR, dev: IS_DEV });
 
 factory.server.on('error', (err: NodeJS.ErrnoException) => {
-  console.error(err.code === 'EADDRINUSE' ? `[factory] Port ${PORT} is in use. Is Factory already running? Set FACTORY_PORT to use another port.` : err);
+  console.error(err.code === 'EADDRINUSE' ? `[factory] Port ${PORT} is in use. Is Vactory already running? Set FACTORY_PORT to use another port.` : err);
   process.exit(1);
 });
 
 factory.server.listen(PORT, HOST, () => {
-  console.log(`\n  Factory is running at http://${HOST}:${PORT}\n  Data: ${FACTORY_HOME}\n  Press Ctrl+C to stop (Claude Code sessions are kept and can be resumed).\n`);
+  console.log(`\n  Vactory is running at http://${HOST}:${PORT}\n  Data: ${FACTORY_HOME}\n  Press Ctrl+C to stop (Claude Code sessions are kept and can be resumed).\n`);
 });
 
 let closing = false;

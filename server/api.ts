@@ -1,20 +1,25 @@
 import { execFile } from 'node:child_process';
+import { stat } from 'node:fs/promises';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { SessionListItem } from '../shared/api';
-import { listTranscripts, SESSION_ID_RE } from './claude/transcripts';
+import { listTranscripts, SESSION_ID_RE, transcriptPath } from './claude/transcripts';
 import { badRequest, HttpError } from './errors';
+import { AttachmentsInput, checkAttachments } from './attachments';
+
+const NEW_SESSION = 'New session'; // the client shows the live title instead as soon as there is one (src/lib/format.ts)
 import { readProjectFile } from './files';
+import { detectLinear, type LinearLinks } from './linear';
 import { gitDiff, gitStatus } from './git';
-import { ObservationInput, type Observations } from './observations';
+import type { ImproveStore } from './improve';
 import type { SessionManager } from './sessions';
-import { projectConfigFiles, projectSkills } from './skills';
+import { projectSkills } from './skills';
 import { Preferences, type Store } from './store';
 
 export interface ApiDeps {
   store: Store;
   manager: SessionManager;
-  observations: Observations;
+  improve: ImproveStore;
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
 }
@@ -34,17 +39,24 @@ function sessionParam(req: Request): string {
 /** Native macOS folder chooser. A fixed script; no user input reaches the shell. */
 function chooseFolder(): Promise<string | null> {
   if (process.platform !== 'darwin') return Promise.resolve(null);
-  const script = 'POSIX path of (choose folder with prompt "Choose a project folder for Factory")';
+  const script = 'POSIX path of (choose folder with prompt "Choose a project folder for Vactory")';
   return new Promise((resolve) =>
     execFile('osascript', ['-e', script], { timeout: 5 * 60_000 }, (err, stdout) => resolve(err ? null : stdout.trim().replace(/\/$/, '') || null)),
   );
 }
 
-export function createApi({ store, manager, observations, claudeVersion, claudeAuth }: ApiDeps): Router {
+export function createApi({ store, manager, improve, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
 
   api.get('/bootstrap', (_req, res) => {
     res.json({ projects: store.listProjects(), preferences: store.getPreferences(), claudeVersion, claudeAuth, platform: process.platform });
+  });
+
+  /** Linear workspace and team keys found in recent sessions (local files only; Linear is never contacted). */
+  let linearDetected: Promise<LinearLinks | null> | null = null;
+  api.get('/linear', async (req, res) => {
+    if (!linearDetected || req.query.refresh) linearDetected = detectLinear(store.listProjects().map((p) => p.path));
+    res.json({ detected: await linearDetected });
   });
 
   api.put('/preferences', async (req, res) => {
@@ -67,19 +79,30 @@ export function createApi({ store, manager, observations, claudeVersion, claudeA
     res.json({ ok: true });
   });
 
+  /**
+   * The most recent `limit` sessions, plus every session Vactory holds in memory (open, running or
+   * waiting for the person), so paging never hides one that matters.
+   */
   api.get('/projects/:projectId/sessions', async (req, res) => {
     const project = store.getProject(req.params.projectId);
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 60));
     const live = manager.statuses(project.id);
-    const list: SessionListItem[] = (await listTranscripts(project.path)).map((t) => {
+    const transcripts = await listTranscripts(project.path, limit + 1);
+    const hasMore = transcripts.length > limit;
+    const list: SessionListItem[] = transcripts.slice(0, limit).map((t) => {
       const s = live.get(t.sessionId);
       live.delete(t.sessionId);
       return { sessionId: t.sessionId, title: t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false };
     });
-    // Sessions Factory started whose transcript is not on disk yet.
+    // Sessions Vactory started whose transcript is not on disk yet go first; older ones it holds go last.
     for (const [sessionId, s] of live) {
-      if (s.isNew) list.unshift({ sessionId, title: s.title ?? 'New session', lastModified: Date.now(), status: s.status, attention: s.attention, live: s.live });
+      const transcript = s.isNew ? null : await transcriptPath(project.path, sessionId);
+      const lastModified = transcript ? await stat(transcript).then((st) => st.mtimeMs, () => Date.now()) : Date.now();
+      const item: SessionListItem = { sessionId, title: s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live };
+      if (s.isNew) list.unshift(item);
+      else list.push(item);
     }
-    res.json(list);
+    res.json({ sessions: list, hasMore });
   });
 
   api.post('/projects/:projectId/sessions', (req, res) => {
@@ -89,10 +112,6 @@ export function createApi({ store, manager, observations, claudeVersion, claudeA
 
   api.get('/projects/:projectId/skills', async (req, res) => {
     res.json(await projectSkills(store.getProject(req.params.projectId).path));
-  });
-
-  api.get('/projects/:projectId/config', async (req, res) => {
-    res.json(await projectConfigFiles(store.getProject(req.params.projectId).path));
   });
 
   api.get('/projects/:projectId/git', async (req, res) => {
@@ -113,8 +132,8 @@ export function createApi({ store, manager, observations, claudeVersion, claudeA
   // ---------------------------------------------------------------- sessions
 
   api.post('/sessions/:sessionId/messages', async (req, res) => {
-    const { text } = body(z.object({ text: z.string().max(200_000) }), req);
-    await manager.send(sessionParam(req), text);
+    const { text, attachments } = body(z.object({ text: z.string().max(200_000), attachments: AttachmentsInput }), req);
+    await manager.send(sessionParam(req), text, checkAttachments(attachments));
     res.json({ ok: true });
   });
 
@@ -145,22 +164,38 @@ export function createApi({ store, manager, observations, claudeVersion, claudeA
 
   // ---------------------------------------------------------------- observations
 
-  api.get('/observations', async (req, res) => {
-    res.json(await observations.list({ projectId: req.query.projectId as string | undefined, sessionId: req.query.sessionId as string | undefined }));
-  });
-
+  /** "Flag observation" from the Work workspace: becomes an observation in the project's Improve inbox. */
   api.post('/observations', async (req, res) => {
-    const input = body(ObservationInput, req);
+    const input = body(FlagInput, req);
     const project = store.getProject(input.projectId);
-    res.json(await observations.add(input, project.path));
-  });
-
-  api.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
-    if ((err as { type?: string })?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
-    console.error('[factory] unexpected error', err);
-    res.status(500).json({ error: 'Unexpected error. See the Factory terminal for details.' });
+    const [first, ...rest] = input.note.trim().split('\n');
+    res.json(
+      await improve.createObservation(project.id, {
+        title: first.slice(0, 300),
+        description: rest.join('\n').trim() || undefined,
+        source: 'factory-session',
+        ref: input.ref ? { ...input.ref, sessionId: input.sessionId } : input.sessionId ? { kind: 'session', id: input.sessionId, sessionId: input.sessionId } : undefined,
+        status: 'observed',
+        artifacts: [],
+        investigation: {},
+      }),
+    );
   });
 
   return api;
+}
+
+const FlagInput = z.object({
+  projectId: z.string().max(100),
+  sessionId: z.string().max(100).optional(),
+  ref: z.object({ kind: z.enum(['session', 'message', 'tool', 'abnormality', 'component', 'activity']), id: z.string().max(300), label: z.string().max(300).optional() }).optional(),
+  note: z.string().trim().min(1).max(10_000),
+});
+
+export function apiErrorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+  if ((err as { type?: string })?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON' });
+  if ((err as { type?: string })?.type === 'entity.too.large') return res.status(413).json({ error: 'The request is too large' });
+  console.error('[factory] unexpected error', err);
+  res.status(500).json({ error: 'Unexpected error. See the Vactory terminal for details.' });
 }

@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { sessionTitle } from '../src/lib/format';
+import { mainContextWindow, usageEvent } from '../server/claude/normalize';
 import { deriveStatus, emptySession, reduceSession, type SessionEvent, type SessionState } from '../shared/session';
 
 const ts = '2026-01-01T00:00:00.000Z';
@@ -79,6 +81,17 @@ describe('session status is derived from execution events', () => {
     expect(deriveStatus(s)).toBe('completed');
   });
 
+  it('a tool call the person denied is shown as denied, not failed', () => {
+    const s = run([
+      ...turnStart,
+      { t: 'tool_use', id: 't1', name: 'Bash', input: {}, parentToolUseId: null, ts },
+      { t: 'permission_request', requestId: 'r1', toolUseId: 't1', toolName: 'Bash', input: {}, suggestions: [], ts },
+      { t: 'request_resolved', requestId: 'r1', outcome: 'denied', note: 'not now', ts },
+      { t: 'tool_result', toolUseId: 't1', isError: true, text: 'not now', truncated: false, ts },
+    ]);
+    expect(s.items.find((i) => i.kind === 'tool')).toMatchObject({ status: 'denied', denial: 'Denied by you: not now' });
+  });
+
   it('a failing tool call while running does not change the execution state', () => {
     const s = run([
       ...turnStart,
@@ -121,5 +134,48 @@ describe('conversation reduction', () => {
     const event = { version: 1 as const, eventId: 'dup', sessionId: 's', componentId: 'c', source: { kind: 'x' }, type: 'artifact' as const, operation: 'create' as const, payload: { path: 'a.md', kind: 'other' as const } };
     const s = run([{ t: 'viz', event }, { t: 'viz', event: { ...event, payload: { path: 'b.md', kind: 'other' as const } } }]);
     expect((s.components.c.payload as any).path).toBe('a.md');
+  });
+});
+
+describe('session titles', () => {
+  it('are the same in the sidebar and the top bar, and never stay "New session" once a prompt was sent', () => {
+    // Just created: nothing yet.
+    expect(sessionTitle('New session', undefined)).toBe('New session');
+    // First prompt sent; the list was fetched before it (still the placeholder): the live title wins.
+    expect(sessionTitle('New session', 'Can you investigate this ticket')).toBe('Can you investigate this ticket');
+    // Claude Code has its own title (custom or generated) in the list: that wins everywhere.
+    expect(sessionTitle('Investigate ticket ENG-1264', 'Can you investigate this ticket')).toBe('Investigate ticket ENG-1264');
+    // A session that is not open: whatever the list says.
+    expect(sessionTitle('Older session', undefined)).toBe('Older session');
+  });
+});
+
+describe('token counts', () => {
+  it('follow the latest model call, and keep the context window once known', () => {
+    let s = run([...turnStart, { t: 'usage', context: 28000, output: 150, ts }]);
+    expect(s.tokens).toEqual({ context: 28000, output: 150 });
+    s = run([{ t: 'result', subtype: 'success', isError: false, ts, contextWindow: 1000000 }, { t: 'usage', context: 31000, output: 90, ts }], s);
+    expect(s.tokens).toEqual({ context: 31000, output: 90, window: 1000000 });
+  });
+
+  it('come from usage Claude Code reports, ignoring calls with nothing sent', () => {
+    expect(usageEvent({ input_tokens: 2, cache_creation_input_tokens: 16224, cache_read_input_tokens: 11952, output_tokens: 151 }, ts)).toEqual({ t: 'usage', context: 28329, output: 151, ts });
+    expect(usageEvent({ output_tokens: 3 }, ts)).toBeNull();
+    expect(usageEvent(undefined, ts)).toBeNull();
+    expect(mainContextWindow({ small: { inputTokens: 900, contextWindow: 200000 }, main: { inputTokens: 2, cacheReadInputTokens: 11952, cacheCreationInputTokens: 16224, contextWindow: 1000000 } })).toBe(1000000);
+    expect(mainContextWindow(undefined)).toBeUndefined();
+  });
+});
+
+describe('background tasks', () => {
+  it("follow Claude Code's list, and end with the process", () => {
+    const task = { id: 'b1', description: 'Run the full suite', type: 'local_bash' };
+    let s = run([...turnStart, { t: 'background_tasks', tasks: [task] }, { t: 'result', subtype: 'success', isError: false, ts }, { t: 'cli_state', state: 'idle' }]);
+    expect(deriveStatus(s)).toBe('completed');
+    expect(s.background).toEqual([task]);
+    s = run([{ t: 'background_tasks', tasks: [] }], s);
+    expect(s.background).toEqual([]);
+    s = run([{ t: 'background_tasks', tasks: [task] }, { t: 'process', state: 'exited', code: 0, signal: null, expected: true, ts }], s);
+    expect(s.background).toEqual([]);
   });
 });

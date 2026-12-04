@@ -102,3 +102,39 @@ export async function gitDiff(root: string, relPath: string): Promise<{ diff: st
   }
   return diff.length > MAX_DIFF ? { diff: diff.slice(0, MAX_DIFF), truncated: true } : { diff, truncated: false };
 }
+
+/**
+ * What git can say about a set of files: the uncommitted diff, the commits that
+ * touched them since a point in time, and which of them git does not track.
+ * Files outside the repository (e.g. ~/.claude) are reported as untracked.
+ */
+export async function gitSnapshot(root: string, absPaths: string[], since: string) {
+  const repo = await repoInfo(root);
+  const inRepo = repo ? absPaths.filter((p) => p.startsWith(repo.top + sep)) : [];
+  const outside = absPaths.filter((p) => !inRepo.includes(p));
+  if (!repo || inRepo.length === 0) return { stat: '', patch: '', truncated: false, commits: [], untracked: absPaths };
+  const specs = inRepo.map((p) => relative(repo.top, p));
+  const [stat, patch, log, others] = await Promise.all([
+    git(repo.top, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD', '--', ...specs]),
+    git(repo.top, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', 'HEAD', '--', ...specs]),
+    git(repo.top, ['log', `--since=${since}`, '--format=%h%x09%cI%x09%s', '--', ...specs]),
+    git(repo.top, ['ls-files', '--others', '--exclude-standard', '--', ...specs]),
+  ]);
+  const commits = log.stdout
+    .split('\n')
+    .filter(Boolean)
+    .slice(0, 30)
+    .map((l) => {
+      const [sha, date, ...subject] = l.split('\t');
+      return { sha, date, subject: subject.join('\t') };
+    });
+  const untrackedInRepo = others.stdout.split('\n').filter(Boolean).map((p) => join(repo.top, p));
+  const MAX = 60_000;
+  return {
+    stat: stat.stdout.trim(),
+    patch: patch.stdout.slice(0, MAX),
+    truncated: patch.stdout.length > MAX,
+    commits,
+    untracked: [...outside, ...untrackedInRepo],
+  };
+}

@@ -4,8 +4,9 @@ import { needsHuman, type AbnormalityPayload, type ArtifactPayload, type Decisio
 import { attentionOf, deriveStatus, EDIT_TOOLS, isLive, type ActivityEntry, type Item, type SessionState } from '../../shared/session';
 import { api } from '../lib/api';
 import { clockTime, describeTool, describeToolInProgress, languageFor, shortPath } from '../lib/format';
-import { presentStatus, setInspector, setState, useStore, type InspectorTab } from '../lib/store';
+import { presentStatus, setInspector, setState, setWorkspace, useStore, type InspectorTab } from '../lib/store';
 import { ToolStep } from './Conversation';
+import { MermaidDiagram } from './Mermaid';
 import { CodeBlock, Markdown } from './Markdown';
 import { flag } from './Observation';
 import { Abnormality } from './viz/Abnormality';
@@ -73,12 +74,8 @@ export function Inspector({ sessionId }: { sessionId: string }) {
           <ActivityView state={state} />
         ) : tab === 'changes' ? (
           <ChangesView state={state} />
-        ) : tab === 'artifacts' ? (
-          <ArtifactsView state={state} />
-        ) : tab === 'project' ? (
-          <ProjectFilesView />
         ) : (
-          <ObservationsView />
+          <ArtifactsView state={state} />
         )}
       </div>
       <div className="inspector-footer">
@@ -350,7 +347,7 @@ function ChangesView({ state }: { state: SessionState }) {
             {open === f.path ? <Diff projectId={projectId} path={f.path} /> : null}
           </div>
         ))}
-        <p className="notice">Read-only. Factory never changes your files.</p>
+        <p className="notice">Read-only. Vactory never changes your files.</p>
       </Card>
     </>
   );
@@ -377,15 +374,7 @@ function Diff({ projectId, path }: { projectId: string; path: string }) {
 
 // ------------------------------------------------------------------ Artifacts & project files
 
-const DOC_EXT = /\.(md|mdx|txt|html?|json|ya?ml|csv|log|xml|rst|adoc)$/i;
-
-function useConfigFiles(projectId: string | null) {
-  const [files, setFiles] = useState<{ path: string; kind: string }[] | null>(null);
-  useEffect(() => {
-    if (projectId) void api<{ path: string; kind: string }[]>(`/projects/${projectId}/config`).then(setFiles, () => setFiles([]));
-  }, [projectId]);
-  return files;
-}
+const DOC_EXT = /\.(md|mdx|mmd|mermaid|txt|html?|json|ya?ml|csv|log|xml|rst|adoc)$/i;
 
 function FileItem({ title, meta, onClick }: { title: string; meta?: ReactNode; onClick: () => void }) {
   return (
@@ -403,7 +392,6 @@ function ArtifactsView({ state }: { state: SessionState }) {
   const projectId = useStore((s) => s.projectId)!;
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
   const [viewing, setViewing] = useState<string | null>(null);
-  const config = useConfigFiles(projectId);
   const root = project?.path ?? '';
   const declared = Object.values(state.components).filter((c): c is VizComponent<'artifact'> => c.type === 'artifact');
   const declaredPaths = new Set(declared.map((c) => (c.payload as ArtifactPayload).path));
@@ -439,56 +427,12 @@ function ArtifactsView({ state }: { state: SessionState }) {
         ))}
       </Card>
       <Card title="Project configuration">
-        {config?.length === 0 ? <p className="small">No Claude Code configuration files in this project.</p> : null}
-        {config?.map((f) => <FileItem key={f.path} title={f.path} meta={f.kind} onClick={() => setViewing(f.path)} />)}
-        <p className="notice">Configuration stays in the project, not in the UI.</p>
+        <p className="small">The CLAUDE.md files, skills, rules, hooks and permissions that shape this session are in the System workspace.</p>
+        <button className="subtle-link" onClick={() => setWorkspace('system')}>
+          Open the production system ↗
+        </button>
       </Card>
     </>
-  );
-}
-
-function ProjectFilesView() {
-  const projectId = useStore((s) => s.projectId)!;
-  const [viewing, setViewing] = useState<string | null>(null);
-  const config = useConfigFiles(projectId);
-  if (viewing) return <FileViewer projectId={projectId} path={viewing} onBack={() => setViewing(null)} />;
-  return (
-    <Card title="Production system">
-      <p className="small">The project’s Claude Code configuration, read-only. Factory observes these files and never changes them.</p>
-      <div style={{ marginTop: 8 }}>
-        {config?.length === 0 ? <p className="small">No CLAUDE.md, settings, skills, commands or MCP configuration found.</p> : null}
-        {config?.map((f) => <FileItem key={f.path} title={f.path} meta={f.kind} onClick={() => setViewing(f.path)} />)}
-      </div>
-    </Card>
-  );
-}
-
-function ObservationsView() {
-  const projectId = useStore((s) => s.projectId);
-  const version = useStore((s) => s.observationsVersion);
-  const sessions = useStore((s) => s.sessions);
-  const [list, setList] = useState<{ id: string; timestamp: string; note: string; sessionId?: string; ref?: { kind: string; label?: string } }[] | null>(null);
-  useEffect(() => {
-    if (projectId) void api<NonNullable<typeof list>>(`/observations?projectId=${projectId}`).then(setList, () => setList([]));
-  }, [projectId, version]);
-  return (
-    <Card title="Observations">
-      {list?.length === 0 ? <p className="small">No observations yet. Flag a problem to capture it for later improvement.</p> : null}
-      {list?.map((o) => {
-        const session = sessions.find((s) => s.sessionId === o.sessionId)?.title;
-        return (
-          <div key={o.id} className="observation">
-            <div className="meta">
-              {new Date(o.timestamp).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
-              {session ? ` · ${session}` : ''}
-              {o.ref?.label && o.ref.kind !== 'session' ? ` · ${o.ref.label}` : ''}
-            </div>
-            <div className="note">{o.note}</div>
-          </div>
-        );
-      })}
-      <p className="notice">Stored locally in ~/.factory/observations.jsonl.</p>
-    </Card>
   );
 }
 
@@ -500,13 +444,14 @@ function FileViewer({ projectId, path, onBack }: { projectId: string; path: stri
     void api<NonNullable<typeof file>>(`/projects/${projectId}/file?path=${encodeURIComponent(path)}`).then(setFile, (e) => setError(e.message));
   }, [projectId, path]);
   const isMd = /\.mdx?$/i.test(path);
+  const isDiagram = /\.(mmd|mermaid)$/i.test(path);
   return (
     <section className="card">
       <div className="flex between">
         <button className="secondary tiny" onClick={onBack}>
           <ArrowLeft size={12} /> Back
         </button>
-        {isMd && file ? (
+        {(isMd || isDiagram) && file ? (
           <button className="secondary tiny" onClick={() => setSource(!source)}>
             {source ? 'Rendered' : 'Source'}
           </button>
@@ -516,7 +461,15 @@ function FileViewer({ projectId, path, onBack }: { projectId: string; path: stri
       {error ? <p className="form-error">{error}</p> : null}
       {file?.isDirectory ? <p className="small">This is a folder.</p> : null}
       {file?.binary ? <p className="small">Binary file ({file.size.toLocaleString()} bytes) — not shown.</p> : null}
-      {file && !file.binary && !file.isDirectory ? isMd && !source ? <Markdown text={file.content} className="file-markdown" /> : <CodeBlock code={file.content} language={languageFor(path)} /> : null}
+      {file && !file.binary && !file.isDirectory ? (
+        isMd && !source ? (
+          <Markdown text={file.content} className="file-markdown" />
+        ) : isDiagram && !source ? (
+          <MermaidDiagram code={file.content} />
+        ) : (
+          <CodeBlock code={file.content} language={languageFor(path)} />
+        )
+      ) : null}
       {file?.truncated ? <p className="notice">Showing the first 1 MB.</p> : null}
     </section>
   );

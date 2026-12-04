@@ -206,7 +206,7 @@ export class NativeVisualizer {
               severity: 'critical',
               requiresHuman: true,
               resolved: false,
-              nextAction: { label: 'Send a message to resume the session', description: 'Factory restarts Claude Code with --resume; the conversation is preserved by Claude Code.' },
+              nextAction: { label: 'Send a message to resume the session', description: 'Vactory restarts Claude Code with --resume; the conversation is preserved by Claude Code.' },
             }),
           );
         } else if (e.state === 'live' && this.openExit) {

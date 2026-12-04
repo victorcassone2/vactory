@@ -1,6 +1,8 @@
 import { LoaderCircle, WifiOff } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { Header } from './components/Header';
+import { ImproveWorkspace } from './components/improve/ImproveWorkspace';
+import { SystemWorkspace } from './components/system/SystemWorkspace';
 import { Inspector } from './components/Inspector';
 import { ObservationDialog } from './components/Observation';
 import { SessionView } from './components/SessionView';
@@ -16,6 +18,7 @@ export function App() {
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const inspectorWidth = useStore((s) => s.inspectorWidth);
   const toastMsg = useStore((s) => s.toast);
+  const workspace = useStore((s) => s.workspace);
   const [bootError, setBootError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -25,7 +28,7 @@ export function App() {
   if (bootError) {
     return (
       <div className="splash">
-        <p>Factory could not start: {bootError}</p>
+        <p>Vactory could not start: {bootError}</p>
         <button className="primary" onClick={() => location.reload()}>
           Reload
         </button>
@@ -44,6 +47,11 @@ export function App() {
   return (
     <div className="app">
       <Header />
+      {workspace === 'system' && projectId ? (
+        <SystemWorkspace />
+      ) : workspace === 'improve' && projectId ? (
+        <ImproveWorkspace />
+      ) : (
       <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
         <Sidebar />
         <main className="main">
@@ -62,7 +70,7 @@ export function App() {
               ) : (
                 <>
                   <h2>Add a project to begin</h2>
-                  <p>Factory works with the Claude Code projects already on your Mac.</p>
+                  <p>Vactory works with the Claude Code projects already on your Mac.</p>
                   <button className="primary" onClick={() => setState({ addingProject: true })}>
                     Add Project…
                   </button>
@@ -73,21 +81,22 @@ export function App() {
         </main>
         {showInspector ? <Inspector sessionId={sessionId} /> : null}
       </div>
+      )}
 
       {stale ? (
         <div className="banner red">
-          Factory was restarted.
+          Vactory was restarted.
           <button className="link" onClick={() => location.reload()}>
             Reload
           </button>
         </div>
       ) : connection === 'unreachable' ? (
         <div className="banner red">
-          <WifiOff size={13} /> Factory is not running. Start it again with <code>npm start</code>; your sessions are kept by Claude Code.
+          <WifiOff size={13} /> Vactory is not running. Start it again with <code>npm start</code>; your sessions are kept by Claude Code.
         </div>
       ) : connection === 'reconnecting' ? (
         <div className="banner">
-          <WifiOff size={13} /> Reconnecting to Factory…
+          <WifiOff size={13} /> Reconnecting to Vactory…
         </div>
       ) : null}
       {toastMsg ? <div className={`toast ${toastMsg.tone === 'error' ? 'error' : ''}`} role="status">{toastMsg.text}</div> : null}

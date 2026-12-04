@@ -2,7 +2,7 @@
  * Detects whether a Claude Code session is already open in another process
  * (for example in a terminal). Claude Code records each running process in
  * ~/.claude/sessions/<pid>.json. Two processes appending to one transcript
- * would corrupt the conversation, so Factory refuses to resume in that case.
+ * would corrupt the conversation, so Vactory refuses to resume in that case.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';

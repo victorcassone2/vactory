@@ -3,8 +3,10 @@
  * with the same reducer the server uses (shared/session.ts).
  */
 import { useSyncExternalStore } from 'react';
+import type { LinearLinks } from './linear';
 import type { ServerMessage, SessionListItem } from '../../shared/api';
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
+import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -12,14 +14,23 @@ export interface Project {
   name: string;
   path: string;
 }
-/** The four inspector tabs, plus two views opened from the sidebar's Workspace section. */
-export type InspectorTab = 'context' | 'activity' | 'changes' | 'artifacts' | 'project' | 'observations';
+export type InspectorTab = 'context' | 'activity' | 'changes' | 'artifacts';
 const PERSISTED_TABS = new Set(['context', 'activity', 'changes', 'artifacts']);
+/** Work within the production system, understand it, or improve it. */
+export type Workspace = 'work' | 'system' | 'improve';
+/** What the System map has selected: a category, the engine (effective configuration), outcomes, or the improvement loop. */
+export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
+
+/** Where this browser remembers which finished runs the person has seen. */
+const SEEN_KEY = 'factory.seen';
+
+/** The sidebar lists this many recent sessions at first, and this many more per "Show more". */
+export const SESSIONS_PAGE = 10;
 
 export interface AppState {
   ready: boolean;
   stale: boolean;
-  /** unreachable: the Factory server itself is not answering (stopped or crashed). */
+  /** unreachable: the Vactory server itself is not answering (stopped or crashed). */
   connection: 'connecting' | 'open' | 'reconnecting' | 'unreachable';
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
@@ -27,10 +38,16 @@ export interface AppState {
   projectId: string | null;
   sessions: SessionListItem[];
   sessionsLoading: boolean;
+  /** How many recent sessions the sidebar lists; "Show more" raises it. */
+  sessionsLimit: number;
+  /** Whether older sessions exist beyond the limit. */
+  sessionsMore: boolean;
   activeSessionId: string | null;
   sessionStates: Record<string, SessionState>;
   sessionErrors: Record<string, string>;
-  statuses: Record<string, { status: SessionStatus; attention: Attention; live: boolean; title?: string }>;
+  statuses: Record<string, { status: SessionStatus; attention: Attention; live: boolean; title?: string; turnEndedAt?: string; background?: number }>;
+  /** For each session, the end of the last run the person has seen (kept in this browser). */
+  seen: Record<string, string>;
   inspectorOpen: boolean;
   inspectorWidth: number;
   inspectorTab: InspectorTab;
@@ -42,8 +59,37 @@ export interface AppState {
   projectSkills: { name: string; description: string; kind: 'skill' | 'command' }[];
   addingProject: boolean;
   settingsOpen: boolean;
-  /** Factory-only starting permission mode; null leaves it to Claude Code's settings. */
+  /** Vactory-only starting permission mode; null leaves it to Claude Code's settings. */
   defaultPermissionMode: string | null;
+  /** The Linear preference: "auto" (found in your sessions), your own choice, or null (off). */
+  linearPref: 'auto' | LinearLinks | null;
+  /** What Vactory found in recent sessions (local files only). */
+  linearDetected: LinearLinks | null;
+  /** What issue keys link to right now. */
+  linear: LinearLinks | null;
+  workspace: Workspace;
+  system: {
+    inventory: Omit<Inventory, 'roots'> | null;
+    effective: EffectiveConfig | null;
+    liveSession: string | null;
+    loading: boolean;
+    error: string | null;
+    selection: SystemSelection | null;
+    artifactId: string | null;
+    /** Bumped when linked observations change, so artifact details reload. */
+    version: number;
+  };
+  improve: {
+    observations: Observation[];
+    experiments: Experiment[];
+    sessions: SessionLink[];
+    loaded: boolean;
+    /** Why the inbox could not be read; an unread inbox is never shown as empty. */
+    error: string | null;
+    selectedId: string | null;
+    creating: boolean;
+    filter: 'open' | 'all';
+  };
 }
 
 let state: AppState = {
@@ -56,10 +102,13 @@ let state: AppState = {
   projectId: null,
   sessions: [],
   sessionsLoading: false,
+  sessionsLimit: SESSIONS_PAGE,
+  sessionsMore: false,
   activeSessionId: null,
   sessionStates: {},
   sessionErrors: {},
   statuses: {},
+  seen: loadSeen(),
   inspectorOpen: false,
   inspectorWidth: 354,
   inspectorTab: 'context',
@@ -70,8 +119,50 @@ let state: AppState = {
   addingProject: false,
   settingsOpen: false,
   defaultPermissionMode: null,
+  linearPref: 'auto',
+  linearDetected: null,
+  linear: null,
+  workspace: 'work',
+  system: { inventory: null, effective: null, liveSession: null, loading: false, error: null, selection: null, artifactId: null, version: 0 },
+  improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
 };
 const listeners = new Set<() => void>();
+
+// ------------------------------------------------------------------ unread runs
+
+function loadSeen(): Record<string, string> {
+  try {
+    return JSON.parse(localStorage.getItem(SEEN_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+}
+const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
+
+/** A run finished in this session since the person last had it open (in any project). */
+export function isUnread(s: AppState, sessionId: string): boolean {
+  const st = s.statuses[sessionId];
+  // A turn that ended with work still running in the background is not done; Claude reports back later.
+  return !!st?.turnEndedAt && !st.background && s.seen[sessionId] !== st.turnEndedAt && !viewing(s, sessionId);
+}
+
+/** Marks the open session's latest run as seen, and shows the unread count in the browser tab: "(2) Vactory". */
+function syncUnread() {
+  const s = state;
+  const id = s.activeSessionId;
+  const ended = id ? s.statuses[id]?.turnEndedAt : undefined;
+  if (id && ended && s.seen[id] !== ended && viewing(s, id)) {
+    // Keep only sessions Vactory still holds, so the record stays small.
+    const seen = Object.fromEntries(Object.entries({ ...s.seen, [id]: ended }).filter(([k]) => k in s.statuses));
+    localStorage.setItem(SEEN_KEY, JSON.stringify(seen));
+    return setState({ seen }); // runs this again, with nothing left to mark
+  }
+  const n = Object.keys(s.statuses).filter((k) => isUnread(s, k)).length;
+  const title = n ? `(${n}) Vactory` : 'Vactory';
+  if (document.title !== title) document.title = title;
+}
+listeners.add(syncUnread);
+document.addEventListener('visibilitychange', syncUnread);
 
 export function getState() {
   return state;
@@ -137,7 +228,12 @@ function onMessage(m: ServerMessage) {
     }
     case 'status': {
       const before = state.statuses[m.sessionId]?.status;
-      setState((s) => ({ statuses: { ...s.statuses, [m.sessionId]: { status: m.status, attention: m.attention, live: m.live, title: m.title } } }));
+      // A status change is activity now: the row's "x min ago" should say so before the list is next fetched.
+      const changed = before !== undefined && before !== m.status;
+      setState((s) => ({
+        statuses: { ...s.statuses, [m.sessionId]: { status: m.status, attention: m.attention, live: m.live, title: m.title, turnEndedAt: m.turnEndedAt, background: m.background } },
+        ...(changed ? { sessions: s.sessions.map((x) => (x.sessionId === m.sessionId ? { ...x, lastModified: Date.now() } : x)) } : {}),
+      }));
       if (m.projectId !== state.projectId) return;
       // New sessions appear in the list; finished turns may have given the session a title.
       const finished = before !== m.status && (m.status === 'completed' || m.status === 'error' || m.status === 'interrupted');
@@ -169,8 +265,8 @@ function connect() {
   ws.onclose = () => {
     if (state.stale) return;
     setState({ connection: 'reconnecting' });
-    // Probe the server: a 401 means Factory restarted (our launch token is gone);
-    // a network error means Factory is not running at all.
+    // Probe the server: a 401 means Vactory restarted (our launch token is gone);
+    // a network error means Vactory is not running at all.
     api('/bootstrap').then(
       () => {},
       (err) => {
@@ -196,8 +292,7 @@ export async function boot() {
   onStaleToken(() => setState({ stale: true }));
   const b = await api<{ projects: Project[]; preferences: Record<string, any>; claudeVersion: string | null; claudeAuth: AppState['claudeAuth'] }>('/bootstrap');
   const prefs = b.preferences;
-  // The URL hash (#<projectId>/<sessionId>) restores the open session after a refresh.
-  const [hashProject, hashSession] = location.hash.slice(1).split('/');
+  const hashProject = readHash().projectId;
   const known = (id?: string) => !!id && b.projects.some((p) => p.id === id);
   const projectId = known(hashProject) ? hashProject : known(prefs.lastProjectId) ? prefs.lastProjectId : (b.projects[0]?.id ?? null);
   setState({
@@ -209,10 +304,40 @@ export async function boot() {
     addingProject: b.projects.length === 0,
     inspectorWidth: prefs.inspectorWidth ?? 354,
     defaultPermissionMode: prefs.defaultPermissionMode ?? null,
+    linearPref: prefs.linear === undefined ? 'auto' : prefs.linear,
     inspectorTab: prefs.inspectorTab ?? 'context',
   });
   connect();
-  if (projectId && projectId === hashProject && hashSession) openSession(hashSession);
+  if (projectId && projectId === hashProject) applyHash();
+  // Vactory itself rewrites the URL with replaceState, which never fires hashchange;
+  // this only runs when the person edits the address or pastes a Vactory link into an open tab.
+  window.addEventListener('hashchange', applyHash);
+  void loadLinear();
+  // Sessions also change outside Vactory (a terminal, another window): keep the list current while it is visible.
+  setInterval(() => document.visibilityState === 'visible' && void refreshSessions(), 60_000);
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refreshSessions());
+}
+
+/**
+ * #work/<project>/<session>, #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>;
+ * the older #<project>/<session> still works.
+ */
+function readHash() {
+  const parts = location.hash.slice(1).split('/').map(decodeURIComponent);
+  const workspace: Workspace = parts[0] === 'system' || parts[0] === 'improve' || parts[0] === 'work' ? (parts.shift() as Workspace) : 'work';
+  const [projectId, a, b] = parts;
+  return { workspace, projectId: projectId || undefined, a: a || null, b: b || null };
+}
+
+/** Shows what the URL names, so a refresh or a pasted link lands in the same place. */
+function applyHash() {
+  const h = readHash();
+  if (!h.projectId || !state.projects.some((p) => p.id === h.projectId)) return writeHash();
+  if (h.projectId !== state.projectId) selectProject(h.projectId);
+  if (h.workspace === 'work' && h.a !== state.activeSessionId) openSession(h.a);
+  if (h.workspace === 'system') setState((s) => ({ system: { ...s.system, selection: h.a as SystemSelection | null, artifactId: h.a ? h.b : null } }));
+  if (h.workspace === 'improve') setState((s) => ({ improve: { ...s.improve, selectedId: h.a, creating: false } }));
+  setWorkspace(h.workspace);
 }
 
 export function savePreferences(patch: Record<string, unknown>) {
@@ -226,13 +351,18 @@ export async function refreshSkills() {
   if (state.projectId === projectId) setState({ projectSkills });
 }
 
+export function showMoreSessions() {
+  setState((s) => ({ sessionsLimit: s.sessionsLimit + SESSIONS_PAGE }));
+  return refreshSessions();
+}
+
 export async function refreshSessions() {
   const projectId = state.projectId;
   if (!projectId) return setState({ sessions: [] });
   setState({ sessionsLoading: true });
   try {
-    const sessions = await api<SessionListItem[]>(`/projects/${projectId}/sessions`);
-    if (state.projectId === projectId) setState({ sessions, sessionsLoading: false });
+    const r = await api<{ sessions: SessionListItem[]; hasMore: boolean }>(`/projects/${projectId}/sessions?limit=${state.sessionsLimit}`);
+    if (state.projectId === projectId) setState({ sessions: r.sessions, sessionsMore: r.hasMore, sessionsLoading: false });
   } catch (err) {
     setState({ sessionsLoading: false });
     toast((err as Error).message, 'error');
@@ -241,8 +371,20 @@ export async function refreshSessions() {
 
 export function selectProject(projectId: string) {
   if (state.activeSessionId) unsubscribe(state.activeSessionId);
-  setState({ projectId, activeSessionId: null, sessions: [], projectSkills: [], inspectorOpen: false });
-  history.replaceState(null, '', location.pathname);
+  setState((s) => ({
+    projectId,
+    activeSessionId: null,
+    sessions: [],
+    sessionsLimit: SESSIONS_PAGE,
+    sessionsMore: false,
+    projectSkills: [],
+    inspectorOpen: false,
+    system: { ...s.system, inventory: null, effective: null, selection: null, artifactId: null, error: null },
+    improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
+  }));
+  writeHash();
+  if (state.workspace === 'system') void loadSystem();
+  if (state.workspace === 'improve') void loadImprove();
   savePreferences({ lastProjectId: projectId });
   void refreshSessions();
   void refreshSkills();
@@ -259,7 +401,7 @@ export function openSession(sessionId: string | null) {
   const attention = sessionId ? (known ? attentionOf(known) : state.statuses[sessionId]?.attention) : null;
   setState({ activeSessionId: sessionId, inspectorOpen: !!attention, ...(attention ? { inspectorTab: 'context' } : {}) });
   if (sessionId && state.projectId) subscribe(state.projectId, sessionId);
-  history.replaceState(null, '', sessionId && state.projectId ? `#${state.projectId}/${sessionId}` : location.pathname);
+  writeHash();
 }
 
 export async function newSession() {
@@ -286,6 +428,18 @@ export async function removeProject(id: string) {
   }
 }
 
+const effectiveLinear = (pref: AppState['linearPref'], detected: LinearLinks | null) => (pref === 'auto' ? detected : pref);
+
+export async function loadLinear(refresh = false) {
+  const r = await api<{ detected: LinearLinks | null }>(`/linear${refresh ? '?refresh=1' : ''}`).catch(() => ({ detected: null }));
+  setState((s) => ({ linearDetected: r.detected, linear: effectiveLinear(s.linearPref, r.detected) }));
+}
+
+export async function setLinearPref(linear: AppState['linearPref']) {
+  await api('/preferences', { method: 'PUT', body: { linear } });
+  setState((s) => ({ linearPref: linear, linear: effectiveLinear(linear, s.linearDetected) }));
+}
+
 export async function setDefaultPermissionMode(mode: string | null) {
   await api('/preferences', { method: 'PUT', body: { defaultPermissionMode: mode } });
   setState({ defaultPermissionMode: mode });
@@ -300,14 +454,142 @@ export function setInspector(patch: Partial<Pick<AppState, 'inspectorOpen' | 'in
 }
 
 /** One vocabulary for session state, used by the sidebar, the session header and the inspector. */
-export function presentStatus(status: SessionStatus, attention: Attention): { label: string; tone: 'red' | 'amber' | 'green' | 'gray' } {
+export function presentStatus(status: SessionStatus, attention: Attention, background = 0): { label: string; tone: 'red' | 'amber' | 'green' | 'gray' } {
   if (status === 'error') return { label: 'Error', tone: 'red' };
   if (attention === 'abnormality') return { label: 'Attention needed', tone: 'red' };
   if (status === 'waiting_permission') return { label: 'Permission needed', tone: 'amber' };
   if (status === 'waiting_input' || attention === 'decision') return { label: 'Decision needed', tone: 'amber' };
   if (status === 'running') return { label: 'Running', tone: 'green' };
   if (status === 'starting') return { label: 'Starting', tone: 'green' };
+  if (background) return { label: 'In the background', tone: 'green' };
   if (status === 'interrupted') return { label: 'Interrupted', tone: 'gray' };
   if (status === 'completed') return { label: 'Completed', tone: 'gray' };
   return { label: 'Idle', tone: 'gray' };
+}
+
+// ------------------------------------------------------------------ workspaces
+
+/** Keeps the URL in step with what is on screen, so a refresh or a copied link returns there. */
+export function writeHash() {
+  const s = state;
+  if (!s.projectId) return history.replaceState(null, '', location.pathname);
+  const seg = (v: string | null | undefined) => (v ? `/${encodeURIComponent(v)}` : '');
+  const hash =
+    s.workspace === 'system'
+      ? `#system/${s.projectId}${seg(s.system.selection)}${s.system.selection ? seg(s.system.artifactId) : ''}`
+      : s.workspace === 'improve'
+        ? `#improve/${s.projectId}${seg(s.improve.selectedId)}`
+        : `#work/${s.projectId}${seg(s.activeSessionId)}`;
+  history.replaceState(null, '', hash);
+}
+
+/** Switching workspaces only changes what is shown; Claude Code sessions keep running. */
+export function setWorkspace(workspace: Workspace) {
+  setState({ workspace });
+  writeHash();
+  if (workspace === 'system' && !state.system.inventory) void loadSystem();
+  if (workspace === 'improve') void loadImprove();
+}
+
+export async function loadSystem(refresh = false) {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  setState((s) => ({ system: { ...s.system, loading: true, error: null } }));
+  try {
+    const r = await api<{ inventory: AppState['system']['inventory']; effective: EffectiveConfig | null; liveSession: string | null }>(`/projects/${projectId}/system${refresh ? '?refresh=1' : ''}`);
+    if (state.projectId !== projectId) return;
+    setState((s) => ({ system: { ...s.system, inventory: r.inventory, effective: r.effective, liveSession: r.liveSession, loading: false, version: s.system.version + 1 } }));
+  } catch (err) {
+    setState((s) => ({ system: { ...s.system, loading: false, error: (err as Error).message } }));
+  }
+}
+
+export function selectSystem(selection: SystemSelection | null, artifactId: string | null = null) {
+  setState((s) => ({ system: { ...s.system, selection, artifactId } }));
+  writeHash();
+}
+
+export async function readEffective(allowProbe: boolean): Promise<'done' | 'needs-probe'> {
+  const projectId = state.projectId!;
+  const r = await api<{ effective: EffectiveConfig | null; needsProbe?: boolean }>(`/projects/${projectId}/system/effective`, { method: 'POST', body: { allowProbe } });
+  if (r.needsProbe) return 'needs-probe';
+  setState((s) => ({ system: { ...s.system, effective: r.effective, version: s.system.version + 1 } }));
+  return 'done';
+}
+
+export async function loadImprove() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  try {
+    const r = await api<{ observations: Observation[]; experiments: Experiment[]; sessions: SessionLink[] }>(`/projects/${projectId}/improve`);
+    if (state.projectId !== projectId) return;
+    setState((s) => ({ improve: { ...s.improve, observations: r.observations, experiments: r.experiments, sessions: r.sessions, loaded: true, error: null } }));
+  } catch (err) {
+    if (state.projectId === projectId) setState((s) => ({ improve: { ...s.improve, error: (err as Error).message } }));
+  }
+}
+
+export function selectObservation(id: string | null, creating = false) {
+  setState((s) => ({ improve: { ...s.improve, selectedId: id, creating } }));
+  writeHash();
+}
+
+function upsert<T extends { id: string }>(list: T[], item: T): T[] {
+  return list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [item, ...list];
+}
+
+export async function createObservation(input: Record<string, unknown>): Promise<Observation> {
+  const o = await api<Observation>(`/projects/${state.projectId}/improve/observations`, { method: 'POST', body: input });
+  setState((s) => ({ improve: { ...s.improve, observations: upsert(s.improve.observations, o) }, system: { ...s.system, version: s.system.version + 1 } }));
+  return o;
+}
+
+export async function patchObservation(id: string, patch: Record<string, unknown>): Promise<Observation> {
+  const o = await api<Observation>(`/projects/${state.projectId}/improve/observations/${id}`, { method: 'PATCH', body: patch });
+  setState((s) => ({ improve: { ...s.improve, observations: upsert(s.improve.observations, o) }, system: { ...s.system, version: s.system.version + 1 } }));
+  return o;
+}
+
+export async function createExperiment(input: Record<string, unknown>): Promise<Experiment> {
+  const e = await api<Experiment>(`/projects/${state.projectId}/improve/experiments`, { method: 'POST', body: input });
+  setState((s) => ({ improve: { ...s.improve, experiments: upsert(s.improve.experiments, e) }, system: { ...s.system, version: s.system.version + 1 } }));
+  return e;
+}
+
+export async function patchExperiment(id: string, patch: Record<string, unknown>, git = false): Promise<Experiment> {
+  const e = git
+    ? await api<Experiment>(`/projects/${state.projectId}/improve/experiments/${id}/git`, { method: 'POST' })
+    : await api<Experiment>(`/projects/${state.projectId}/improve/experiments/${id}`, { method: 'PATCH', body: patch });
+  setState((s) => ({ improve: { ...s.improve, experiments: upsert(s.improve.experiments, e) }, system: { ...s.system, version: s.system.version + 1 } }));
+  return e;
+}
+
+/** Opens a session in the Work workspace (it keeps running regardless of where you look). */
+export async function goToSession(sessionId: string) {
+  await refreshSessions();
+  setWorkspace('work');
+  openSession(sessionId);
+}
+
+export function goToArtifact(artifactId: string, category?: SystemSelection) {
+  const a = state.system.inventory?.artifacts.find((x) => x.id === artifactId);
+  setState((s) => ({ system: { ...s.system, selection: (a?.category as SystemSelection) ?? category ?? s.system.selection, artifactId } }));
+  setWorkspace('system');
+}
+
+export function goToObservation(id: string) {
+  setState((s) => ({ improve: { ...s.improve, selectedId: id, creating: false } }));
+  setWorkspace('improve');
+}
+
+/** Investigate/Improve with Claude: a new session in plan mode, opened in Work. */
+export async function startArtifactSession(artifactId: string, intent: 'investigate' | 'improve') {
+  const { sessionId } = await api<{ sessionId: string }>(`/projects/${state.projectId}/system/artifacts/${encodeURIComponent(artifactId)}/session`, { method: 'POST', body: { intent } });
+  await goToSession(sessionId);
+}
+
+export async function investigateObservation(id: string) {
+  const { sessionId } = await api<{ sessionId: string }>(`/projects/${state.projectId}/improve/observations/${id}/investigate`, { method: 'POST' });
+  void loadImprove();
+  await goToSession(sessionId);
 }

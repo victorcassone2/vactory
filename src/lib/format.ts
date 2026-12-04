@@ -76,32 +76,23 @@ export function describeToolInProgress(t: Pick<Tool, 'name' | 'input'>, root?: s
   return { verb: PRESENT[d.verb] ?? d.verb, target: d.target };
 }
 
-const CATEGORY: Record<string, [string, string]> = {
-  Bash: ['ran', 'command'],
-  Read: ['read', 'file'],
-  Edit: ['edited', 'file'],
-  MultiEdit: ['edited', 'file'],
-  Write: ['wrote', 'file'],
-  NotebookEdit: ['edited', 'notebook'],
-  Glob: ['searched', 'pattern'],
-  Grep: ['searched', 'pattern'],
-  WebSearch: ['searched', 'web query'],
-  WebFetch: ['fetched', 'page'],
-};
+/** 950 → "950", 28178 → "28k", 1000000 → "1M", 1250000 → "1.3M". */
+export function formatTokens(n: number): string {
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
+  return `${Number((n / 1_000_000).toFixed(1))}M`;
+}
 
-/** "Ran 2 commands, read 3 files" for a group of tool calls. */
-export function summarizeTools(tools: Pick<Tool, 'name'>[]): string {
-  const counts = new Map<string, { verb: string; noun: string; n: number }>();
-  for (const t of tools) {
-    const [verb, noun] = CATEGORY[t.name] ?? ['used', 'tool'];
-    const key = `${verb}|${noun}`;
-    const c = counts.get(key) ?? { verb, noun, n: 0 };
-    c.n++;
-    counts.set(key, c);
-  }
-  const parts = [...counts.values()].map((c) => `${c.verb} ${c.n} ${c.noun}${c.n > 1 ? 's' : ''}`);
-  const s = parts.join(', ');
-  return s.charAt(0).toUpperCase() + s.slice(1);
+export const NEW_SESSION = 'New session';
+
+/**
+ * A session's title, the same in the sidebar and the top bar: Claude Code's own title (custom or
+ * generated, from the session list) once there is one, otherwise the first prompt as soon as it is
+ * sent (live state), otherwise "New session".
+ */
+export function sessionTitle(listed: string | undefined, live: string | undefined): string {
+  const fromList = listed && listed !== NEW_SESSION ? listed : undefined;
+  return fromList ?? live ?? NEW_SESSION;
 }
 
 export function relativeTime(ms: number): string {

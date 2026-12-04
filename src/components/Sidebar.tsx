@@ -1,14 +1,17 @@
-import { Diamond, Flag, FolderOpen, Plus, Rows3 } from 'lucide-react';
+import { Diamond, FolderOpen, Plus } from 'lucide-react';
 import { useState } from 'react';
 import type { SessionListItem } from '../../shared/api';
 import { api } from '../lib/api';
-import { relativeTime } from '../lib/format';
-import { addProject, newSession, openSession, presentStatus, setInspector, setState, toast, useStore, type AppState } from '../lib/store';
+import { useClock } from '../lib/clock';
+import { relativeTime, sessionTitle } from '../lib/format';
+import { addProject, isUnread, newSession, openSession, presentStatus, setState, showMoreSessions, toast, useStore, type AppState } from '../lib/store';
 
 export function Sidebar() {
+  useClock(); // "4 min ago" keeps moving
   const projectId = useStore((s) => s.projectId);
   const sessions = useStore((s) => s.sessions);
   const loading = useStore((s) => s.sessionsLoading);
+  const more = useStore((s) => s.sessionsMore);
   const active = useStore((s) => s.activeSessionId);
   const statuses = useStore((s) => s.statuses);
   const skills = useStore((s) => s.projectSkills);
@@ -17,10 +20,6 @@ export function Sidebar() {
   const adding = useStore((s) => s.addingProject);
   const hasProjects = useStore((s) => s.projects.length > 0);
 
-  const openView = (tab: 'project' | 'observations') => {
-    if (!active) return toast('Open a session to use the inspector');
-    setInspector({ inspectorOpen: true, inspectorTab: tab });
-  };
   const cli = version ? version.replace(/\s*\(Claude Code\)/, '') : null;
 
   return (
@@ -35,6 +34,11 @@ export function Sidebar() {
         {sessions.map((s) => (
           <SessionRow key={s.sessionId} s={s} live={statuses[s.sessionId]} active={s.sessionId === active} />
         ))}
+        {more ? (
+          <button className="show-more" disabled={loading} onClick={() => void showMoreSessions()}>
+            Show more
+          </button>
+        ) : null}
       </section>
 
       {projectId ? (
@@ -56,20 +60,6 @@ export function Sidebar() {
         </section>
       ) : null}
 
-      {projectId ? (
-        <section>
-          <p className="section-label">Workspace</p>
-          <button className="item" onClick={() => openView('project')}>
-            <Rows3 size={13} />
-            <span>Project files</span>
-          </button>
-          <button className="item" onClick={() => openView('observations')}>
-            <Flag size={13} />
-            <span>Observations</span>
-          </button>
-        </section>
-      ) : null}
-
       <div className="sidebar-bottom">
         <div className="flex">
           <span className={`dot ${cli ? (auth?.loggedIn === false ? 'amber' : 'green') : 'red'}`} />
@@ -83,13 +73,16 @@ export function Sidebar() {
 }
 
 function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['statuses'][string]; active: boolean }) {
-  const p = presentStatus(live?.status ?? s.status, live?.attention ?? s.attention);
+  const p = presentStatus(live?.status ?? s.status, live?.attention ?? s.attention, live?.background);
+  // The list is fetched now and then; the live status carries the title the moment the first prompt is sent.
+  const title = sessionTitle(s.title, live?.title);
+  const unread = useStore((st) => isUnread(st, s.sessionId));
   const subtitle = p.label === 'Idle' ? relativeTime(s.lastModified) : `${p.label} · ${relativeTime(s.lastModified).toLowerCase()}`;
   return (
-    <button className={`item ${active ? 'active' : ''}`} onClick={() => openSession(s.sessionId)} title={s.title}>
-      <i className={`status-dot ${p.tone}`} />
+    <button className={`item ${active ? 'active' : ''}`} onClick={() => openSession(s.sessionId)} title={title}>
+      <i className={`status-dot ${unread && p.tone === 'gray' ? 'blue' : p.tone}`} aria-label={unread ? 'Finished since you last looked' : undefined} />
       <span>
-        <span className="item-title">{s.title}</span>
+        <span className="item-title">{title}</span>
         <small className="small">{subtitle}</small>
       </span>
     </button>
@@ -131,7 +124,7 @@ function AddProject({ canCancel }: { canCancel: boolean }) {
     <div className="sheet-backdrop" onMouseDown={() => canCancel && close()}>
       <form className="sheet" onMouseDown={(e) => e.stopPropagation()} onSubmit={(e) => (e.preventDefault(), void add())}>
         <h2>Add a project</h2>
-        <p className="sheet-subtitle">Choose an existing folder. Claude Code runs there with that project’s own configuration; Factory does not change it.</p>
+        <p className="sheet-subtitle">Choose an existing folder. Claude Code runs there with that project’s own configuration; Vactory does not change it.</p>
         <button type="button" className="secondary bordered" onClick={choose} disabled={busy}>
           <FolderOpen size={15} /> Choose Folder…
         </button>

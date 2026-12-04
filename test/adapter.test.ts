@@ -1,6 +1,9 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SessionEvent } from '../shared/session';
+import { normalizeUserContent } from '../server/claude/normalize';
+import { encodeProjectDir, listTranscripts } from '../server/claude/transcripts';
 import { buildArgs, childEnv, StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import type { ClaudeCodeProcess } from '../server/claude/adapter';
 import { FAKE_CLAUDE, launches, tempDir, waitFor } from './helpers';
@@ -117,5 +120,45 @@ describe('StreamJsonAdapter (against a protocol-faithful fake CLI)', () => {
     proc = new StreamJsonAdapter(join(dir, 'no-such-claude')).start({ cwd: dir, sessionId: 'x', resume: false }, (e) => events.push(e));
     await waitFor(() => find('process', (p) => p.state === 'exited'));
     expect(find('notice')?.text).toMatch(/Could not start Claude Code/);
+  });
+});
+
+describe('history with attachments', () => {
+  it('shows the names of attachments a prompt was sent with, never their contents', () => {
+    const ts = '2026-01-01T00:00:00.000Z';
+    const content = [
+      { type: 'text', text: 'What is in these?' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+      { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'BBBB' }, title: 'spec.pdf' },
+      { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'notes' } },
+    ];
+    const [e] = normalizeUserContent(content, ts, { includePrompts: true, idPrefix: 'h' });
+    expect(e).toEqual({ t: 'user', id: 'h:0', text: 'What is in these?', ts, origin: 'history', attachments: [{ kind: 'image', name: 'Image' }, { kind: 'pdf', name: 'spec.pdf' }, { kind: 'text', name: 'Document' }] });
+    // A prompt that was only an image still appears.
+    expect(normalizeUserContent([content[1]], ts, { includePrompts: true, idPrefix: 'h2' })).toEqual([{ t: 'user', id: 'h2:a', text: '', ts, origin: 'history', attachments: [{ kind: 'image', name: 'Image' }] }]);
+    // Live output never turns blocks into prompts (Vactory records its own).
+    expect(normalizeUserContent(content, ts, { includePrompts: false, idPrefix: 'l' })).toEqual([]);
+  });
+});
+
+describe('session list', () => {
+  it('lists a session whose first message is larger than any read window (a pasted screenshot)', async () => {
+    const dir = tempDir();
+    process.env.CLAUDE_CONFIG_DIR = join(dir, 'cfg');
+    try {
+      const cwd = join(dir, 'proj');
+      const tdir = join(dir, 'cfg', 'projects', encodeProjectDir(cwd));
+      mkdirSync(tdir, { recursive: true });
+      const id = '11111111-2222-4333-8444-555555555555';
+      const lines = [
+        { type: 'queue-operation', operation: 'enqueue' },
+        { type: 'user', timestamp: '2026-12-04T05:00:00.000Z', message: { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(700_000) } }, { type: 'text', text: 'Analyze this screenshot' }] } },
+        { type: 'assistant', message: { content: [{ type: 'text', text: 'Looking.' }] } },
+      ];
+      writeFileSync(join(tdir, `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+      expect(await listTranscripts(cwd)).toEqual([expect.objectContaining({ sessionId: id, title: 'Analyze this screenshot', createdAt: '2026-12-04T05:00:00.000Z' })]);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
   });
 });

@@ -1,7 +1,8 @@
 /**
  * Translation helpers from Claude Code message content (as found both in the
- * stream-json output and in on-disk transcripts) to Factory SessionEvents.
+ * stream-json output and in on-disk transcripts) to Vactory SessionEvents.
  */
+import type { AttachmentMeta } from '../../shared/attachments';
 import type { SessionEvent } from '../../shared/session';
 
 export const MAX_RESULT_CHARS = 50_000;
@@ -38,7 +39,7 @@ export function displayUserText(text: string): string | null {
 
 /**
  * User-role content: tool results, interrupt markers, and (for transcripts) the
- * person's own prompts. Live stream-json does not echo prompts Factory sent,
+ * person's own prompts. Live stream-json does not echo prompts Vactory sent,
  * so `includePrompts` is only true when replaying history.
  */
 export function normalizeUserContent(
@@ -61,15 +62,47 @@ export function normalizeUserContent(
     return out;
   }
   if (!Array.isArray(content)) return out;
+  const attachments: AttachmentMeta[] = [];
   content.forEach((b: Block, n) => {
     if (b?.type === 'tool_result' && typeof b.tool_use_id === 'string') {
       const { text, truncated } = toolResultText(b.content);
       out.push({ t: 'tool_result', toolUseId: b.tool_use_id, isError: b.is_error === true, text, truncated, ts });
     } else if (b?.type === 'text' && typeof b.text === 'string') {
       pushText(b.text, n);
+    } else if (b?.type === 'image') {
+      attachments.push({ kind: 'image', name: 'Image' });
+    } else if (b?.type === 'document') {
+      const title = typeof b.title === 'string' && b.title ? b.title : null;
+      attachments.push((b.source as { media_type?: string } | undefined)?.media_type === 'application/pdf' ? { kind: 'pdf', name: title ?? 'PDF' } : { kind: 'text', name: title ?? 'Document' });
     }
   });
+  // Attachments belong to the prompt they were sent with (names only; contents stay in Claude Code's transcript).
+  if (attachments.length && opts.includePrompts) {
+    const last = [...out].reverse().find((e): e is Extract<SessionEvent, { t: 'user' }> => e.t === 'user');
+    if (last) last.attachments = attachments;
+    else out.push({ t: 'user', id: `${opts.idPrefix}:a`, text: '', ts, origin: 'history', attachments });
+  }
   return out;
+}
+
+/** A model call's size: everything sent (new, cached and newly cached input) plus the reply. */
+export function usageEvent(u: any, ts: string): SessionEvent | null {
+  if (!u || typeof u !== 'object') return null;
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const input = n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens);
+  if (!input) return null;
+  return { t: 'usage', context: input + n(u.output_tokens), output: n(u.output_tokens), ts };
+}
+
+/**
+ * The context window of the model that carried the conversation. A turn can also use small models
+ * in the background (titles, summaries), so it is the one with by far the most input.
+ */
+export function mainContextWindow(modelUsage: unknown): number | undefined {
+  if (!modelUsage || typeof modelUsage !== 'object') return undefined;
+  const input = (u: any) => (u.inputTokens ?? 0) + (u.cacheReadInputTokens ?? 0) + (u.cacheCreationInputTokens ?? 0);
+  const main = Object.values(modelUsage as Record<string, any>).sort((a, b) => input(b) - input(a))[0];
+  return typeof main?.contextWindow === 'number' ? main.contextWindow : undefined;
 }
 
 /** Assistant-role content: text and tool calls. Thinking blocks are not shown. */

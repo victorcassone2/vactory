@@ -1,5 +1,5 @@
 /**
- * Factory's own (small) local state: registered projects and UI preferences,
+ * Vactory's own (small) local state: registered projects and UI preferences,
  * as JSON files in FACTORY_HOME. Conversations are never stored here —
  * Claude Code owns those.
  */
@@ -21,11 +21,22 @@ export const Preferences = z
     inspectorWidth: z.number().min(240).max(900).optional(),
     inspectorTab: z.enum(['context', 'activity', 'changes', 'artifacts']).optional(),
     /**
-     * Permission mode Factory starts Claude Code in, for sessions where none was
+     * Permission mode Vactory starts Claude Code in, for sessions where none was
      * chosen in the composer. null/absent: no flag, so Claude Code's own settings
      * decide (as in a terminal). bypassPermissions is not a valid value.
      */
     defaultPermissionMode: z.enum(ALLOWED_PERMISSION_MODES).nullable().optional(),
+    /**
+     * Where "ENG-1368" in a reply links to. Absent or "auto": found automatically in the person's
+     * sessions; an object: their own choice; null: no links.
+     */
+    linear: z
+      .union([
+        z.literal('auto'),
+        z.object({ workspace: z.string().regex(/^[a-z0-9-]{1,64}$/, 'Workspace is the part after linear.app/'), teams: z.array(z.string().regex(/^[A-Z][A-Z0-9]{0,9}$/, 'Team keys look like ENG')).min(1).max(50) }).strict(),
+      ])
+      .nullable()
+      .optional(),
   })
   .strict();
 export type Preferences = z.infer<typeof Preferences>;

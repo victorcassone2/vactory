@@ -8,8 +8,8 @@ import { FAKE_CLAUDE, launches, tempDir, waitFor } from './helpers';
 
 /**
  * Regression: http.Server#close waits for open connections, so a browser's
- * WebSocket used to keep a stopped Factory alive (and attached to the page)
- * indefinitely while a new Factory took the port.
+ * WebSocket used to keep a stopped Vactory alive (and attached to the page)
+ * indefinitely while a new Vactory took the port.
  */
 it('shuts down promptly with a browser attached, dropping it and stopping Claude Code', async () => {
   const PORT = 4398;

@@ -3,7 +3,7 @@
  * directory, without starting Claude Code. (A running session reports the full
  * list — user, plugin and built-in commands included — via `initialize`.)
  */
-import { access, readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 
 export interface ProjectSkill {
@@ -54,30 +54,4 @@ export async function projectSkills(root: string): Promise<ProjectSkill[]> {
     out.push({ name, description: fm.description || firstLine.slice(0, 200), kind: 'command' });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-/**
- * The project's Claude Code configuration ("production system"), listed
- * read-only so the person can see what governs a session. Paths are relative.
- */
-export async function projectConfigFiles(root: string): Promise<{ path: string; kind: string }[]> {
-  const fixed: [string, string][] = [
-    ['CLAUDE.md', 'Instructions'],
-    ['CLAUDE.local.md', 'Instructions (local)'],
-    ['.claude/CLAUDE.md', 'Instructions'],
-    ['.claude/settings.json', 'Settings'],
-    ['.claude/settings.local.json', 'Settings (local)'],
-    ['.mcp.json', 'MCP servers'],
-  ];
-  const exists = (p: string) => access(join(root, p)).then(() => true, () => false);
-  const out: { path: string; kind: string }[] = [];
-  for (const [path, kind] of fixed) if (await exists(path)) out.push({ path, kind });
-  for (const e of await readdir(join(root, '.claude', 'skills'), { withFileTypes: true }).catch(() => [])) {
-    const p = `.claude/skills/${e.name}/SKILL.md`;
-    if (e.isDirectory() && (await exists(p))) out.push({ path: p, kind: 'Skill' });
-  }
-  for (const dir of ['commands', 'agents', 'rules']) {
-    for (const file of await walk(join(root, '.claude', dir))) out.push({ path: relative(root, file), kind: dir === 'commands' ? 'Command' : dir === 'agents' ? 'Agent' : 'Rule' });
-  }
-  return out;
 }

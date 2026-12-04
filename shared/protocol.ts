@@ -1,9 +1,9 @@
 /**
- * Factory visualization protocol, version 1.
+ * Vactory visualization protocol, version 1.
  *
  * A small, versioned event format that lets any producer (Claude Code itself,
  * hooks, skills, test runners, scripts) describe *visual components* without
- * knowing anything about Factory's UI. Producers emit events; Factory reduces
+ * knowing anything about Vactory's UI. Producers emit events; Vactory reduces
  * them into components keyed by `componentId`, so an `update` changes an
  * existing card instead of appending a new one.
  *
@@ -17,8 +17,8 @@ export const PROTOCOL_VERSION = 1;
 export const Evidence = z.enum([
   'observed', // derived from an actual command result, exit code, file, or process event
   'agent-reported', // Claude (or another agent) said so; not independently verified
-  'inferred', // Factory or a script deduced it from other signals
-  'human', // a decision or statement made by the person using Factory
+  'inferred', // Vactory or a script deduced it from other signals
+  'human', // a decision or statement made by the person using Vactory
   'unknown',
 ]);
 export type Evidence = z.infer<typeof Evidence>;
@@ -93,7 +93,7 @@ export const DecisionPayload = z.object({
   allowCustom: z.boolean().default(false),
   /**
    * When set, the answer is delivered to a real pending Claude Code request.
-   * Only Factory's native Claude Code source may set this (see sanitizeExternal).
+   * Only Vactory's native Claude Code source may set this (see sanitizeExternal).
    */
   binding: DecisionBinding.optional(),
   /** When true and unbound, the answer is also sent to Claude as a message. */

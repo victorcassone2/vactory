@@ -18,7 +18,7 @@ const TITLE: Record<Evidence, string> = {
 
 export function sourceName(s: Source): string {
   if (s.kind === 'claude-code') return 'Claude Code';
-  if (s.kind === 'factory') return 'Factory';
+  if (s.kind === 'factory') return 'Vactory';
   return s.name ? `${s.kind}: ${s.name}` : s.kind;
 }
 

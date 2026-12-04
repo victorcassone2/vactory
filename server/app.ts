@@ -6,17 +6,22 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { ViteDevServer } from 'vite';
-import { createApi } from './api';
+import { apiErrorHandler, createApi } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { StreamJsonAdapter } from './claude/streamJsonAdapter';
 import { JsonlEventSource } from './jsonlSource';
-import { Observations } from './observations';
+import { ImproveStore } from './improve';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
 import { Store } from './store';
+import { createSystemApi, SystemService } from './systemApi';
 import { attachWebSocket } from './ws';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+const smallJson = express.json({ limit: '1mb' });
+const largeJson = express.json({ limit: '45mb' }); // ATTACHMENT_LIMITS.totalBytes as base64, plus text
+const MESSAGE_ROUTE = /^\/sessions\/[^/]+\/messages$/;
 
 export interface FactoryOptions {
   port: number;
@@ -51,8 +56,10 @@ export async function createFactory(o: FactoryOptions) {
   const nonce = randomBytes(16).toString('base64url');
   const store = new Store(o.home);
   await store.load();
-  const observations = new Observations(o.home);
-  const manager: SessionManager = new SessionManager(o.adapter ?? new StreamJsonAdapter(), {
+  const improve = new ImproveStore(o.home);
+  const system = new SystemService();
+  const adapter = o.adapter ?? new StreamJsonAdapter();
+  const manager: SessionManager = new SessionManager(adapter, {
     eventsDir: o.eventsDir,
     factoryHome: o.home,
     externalEvents: (id) => jsonl.eventsFor(id),
@@ -69,7 +76,18 @@ export async function createFactory(o: FactoryOptions) {
   app.disable('x-powered-by');
   const server: Server = createServer(app);
   app.use(hostGuard(o.port));
-  app.use('/api', apiGuard(token), express.json({ limit: '1mb' }), createApi({ store, manager, observations, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }));
+  app.use(
+    '/api',
+    apiGuard(token),
+    // Messages may carry attachments (base64); every other request stays small.
+    (req: express.Request, res: express.Response, next: express.NextFunction) => (MESSAGE_ROUTE.test(req.path) ? largeJson : smallJson)(req, res, next),
+    createSystemApi({ store, manager, improve, adapter, system }),
+    createApi({ store, manager, improve, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
+    // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
+    // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
+    (_req: express.Request, res: express.Response) => res.status(404).json({ error: 'This Vactory server does not know that request. If Vactory was updated, restart it.' }),
+    apiErrorHandler,
+  );
 
   let vite: ViteDevServer | undefined;
   if (!o.apiOnly) {

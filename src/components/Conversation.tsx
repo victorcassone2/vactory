@@ -1,9 +1,10 @@
-import { Ban, Check, ChevronRight, CircleHelp, LoaderCircle, Square, X } from 'lucide-react';
+import { ArrowDown, Ban, Check, ChevronRight, CircleHelp, FileText, Image as ImageIcon, LoaderCircle, Square, X } from 'lucide-react';
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import type { DecisionPayload, VizComponent } from '../../shared/protocol';
-import { deriveStatus, type Item, type SessionState } from '../../shared/session';
-import { describeTool, describeToolInProgress, summarizeTools } from '../lib/format';
-import { setInspector } from '../lib/store';
+import { deriveStatus, type BackgroundTask, type Item, type SessionState } from '../../shared/session';
+import { describeTool, describeToolInProgress } from '../lib/format';
+import { linkifyIssues } from '../lib/linear';
+import { setInspector, useStore } from '../lib/store';
 import { CodeBlock, Markdown } from './Markdown';
 import { FlagButton } from './Observation';
 import { EvidenceLabel } from './viz/Evidence';
@@ -13,13 +14,11 @@ type Request = Extract<Item, { kind: 'permission' | 'question' }>;
 type Block =
   | { kind: 'text'; item: Extract<Item, { kind: 'text' }> }
   | { kind: 'notice'; item: Extract<Item, { kind: 'notice' }> }
-  | { kind: 'tools'; id: string; category: string; tools: Tool[] }
+  | { kind: 'tools'; id: string; tools: Tool[] }
   | { kind: 'request'; item: Request };
 type Message = { kind: 'user'; item: Extract<Item, { kind: 'user' }> } | { kind: 'claude'; id: string; blocks: Block[] };
 
-const CATEGORY: Record<string, string> = { Read: 'read', Edit: 'edit', MultiEdit: 'edit', Write: 'edit', NotebookEdit: 'edit', Bash: 'bash', Glob: 'search', Grep: 'search', WebSearch: 'web', WebFetch: 'web' };
-
-/** Groups the flat item list into messages, and consecutive tool calls of one kind into one row. */
+/** Groups the flat item list into messages, and each run of consecutive tool calls into one block. */
 function buildMessages(items: Item[]): Message[] {
   const questionTools = new Set(items.filter((i): i is Extract<Item, { kind: 'question' }> => i.kind === 'question').map((q) => q.toolUseId));
   const out: Message[] = [];
@@ -38,10 +37,9 @@ function buildMessages(items: Item[]): Message[] {
     if (it.kind === 'tool') {
       if (it.parentToolUseId || questionTools.has(it.id)) continue; // shown inside its parent / as a decision
       const blocks = claude();
-      const category = CATEGORY[it.name] ?? it.name;
       const last = blocks[blocks.length - 1];
-      if (last?.kind === 'tools' && last.category === category) last.tools.push(it);
-      else blocks.push({ kind: 'tools', id: it.id, category, tools: [it] });
+      if (last?.kind === 'tools') last.tools.push(it);
+      else blocks.push({ kind: 'tools', id: it.id, tools: [it] });
       continue;
     }
     if (it.kind === 'permission' || it.kind === 'question') claude().push({ kind: 'request', item: it });
@@ -61,12 +59,41 @@ export function Conversation({ state, projectName }: { state: SessionState; proj
   const live = status === 'running' || status === 'starting' || status === 'waiting_permission' || status === 'waiting_input';
   const root = state.info?.cwd;
 
+  // Follows new output only while the person is at the bottom. Any upward scroll stops following at
+  // once (wheel and scrollbar input are seen before the browser scrolls, so a streaming re-render can't
+  // snap back first); reaching the bottom again, or sending a message, resumes it.
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const lastTop = useRef(0);
+  const [away, setAway] = useState(false);
+  const follow = (on: boolean) => {
+    stick.current = on;
+    setAway(!on);
+  };
+  const lastUserId = useRef<string | null>(null);
+  let latestUserId: string | null = null;
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const it = state.items[i];
+    if (it.kind === 'user') {
+      latestUserId = it.id;
+      break;
+    }
+  }
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (latestUserId !== lastUserId.current) {
+      if (lastUserId.current !== null) follow(true); // the person just sent something: show it
+      lastUserId.current = latestUserId;
+    }
+    if (stick.current) el.scrollTop = el.scrollHeight;
+    lastTop.current = el.scrollTop;
   });
+  const toLatest = () => {
+    follow(true);
+    const el = scroller.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
 
   const last = state.items[state.items.length - 1];
   const working = (status === 'running' || status === 'starting') && !(last?.kind === 'text' && last.streaming);
@@ -84,16 +111,31 @@ export function Conversation({ state, projectName }: { state: SessionState; proj
       <span>{workingText}</span>
     </div>
   ) : null;
-  const lastIsClaude = messages[messages.length - 1]?.kind === 'claude';
+  const backgroundRow = state.background.length ? <BackgroundRow tasks={state.background} /> : null;
+  const lastMessage = messages[messages.length - 1];
+  const lastIsClaude = lastMessage?.kind === 'claude';
+  // While Claude works through tool calls, their line is the status line: one row, not a list.
+  const statusOnSteps = working && lastMessage?.kind === 'claude' && lastMessage.blocks[lastMessage.blocks.length - 1]?.kind === 'tools';
 
   return (
     <div
       className="thread"
       ref={scroller}
       aria-live="polite"
+      onWheel={(e) => e.deltaY < 0 && stick.current && follow(false)}
+      onPointerDown={(e) => {
+        // A press on the scrollbar itself (not the content): the person is taking over scrolling.
+        const el = e.currentTarget;
+        if (e.target === el && e.clientX >= el.getBoundingClientRect().right - (el.offsetWidth - el.clientWidth)) follow(false);
+      }}
       onScroll={(e) => {
         const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+        // Keyboard and touch scrolling show up here; content growing never moves scrollTop up.
+        if (el.scrollTop < lastTop.current - 1 && distance > 2) {
+          if (stick.current) follow(false);
+        } else if (!stick.current && el.scrollTop > lastTop.current && distance <= 24) follow(true); // scrolled back down (the end moves while streaming)
+        lastTop.current = el.scrollTop;
       }}
     >
       <div>
@@ -109,25 +151,28 @@ export function Conversation({ state, projectName }: { state: SessionState; proj
           m.kind === 'user' ? (
             <UserMessage key={m.item.id} item={m.item} />
           ) : (
-            <div key={m.id} className="message">
-              <div className="who">
-                <span className="avatar claude">✳</span>Claude Code
-                <FlagButton refKind="message" refId={firstId(m.blocks)} label={labelOf(m.blocks)} className="flag-hover" />
-              </div>
+            <div key={m.id} className="message claude">
+              <FlagButton refKind="message" refId={firstId(m.blocks)} label={labelOf(m.blocks)} className="flag-hover message-flag" />
               <div className="bubble">
-                {m.blocks.map((b) => renderBlock(b, state, children, root, live, awaitingPermission))}
-                {i === messages.length - 1 ? workingRow : null}
+                {m.blocks.map((b, j) => renderBlock(b, state, children, root, live, awaitingPermission, statusOnSteps && i === messages.length - 1 && j === m.blocks.length - 1 ? workingText : null))}
+                {i === messages.length - 1 && !statusOnSteps ? workingRow : null}
+                {i === messages.length - 1 ? backgroundRow : null}
               </div>
             </div>
           ),
         )}
-        {!lastIsClaude && working ? (
-          <div className="message">
-            <div className="who">
-              <span className="avatar claude">✳</span>Claude Code
+        {!lastIsClaude && (working || backgroundRow) ? (
+          <div className="message claude">
+            <div className="bubble">
+              {workingRow}
+              {backgroundRow}
             </div>
-            <div className="bubble">{workingRow}</div>
           </div>
+        ) : null}
+        {away ? (
+          <button className="to-latest" onClick={toLatest}>
+            <ArrowDown size={13} /> {live ? 'Follow latest' : 'Jump to latest'}
+          </button>
         ) : null}
       </div>
     </div>
@@ -143,12 +188,12 @@ function labelOf(blocks: Block[]): string {
   return t ? t.item.text.slice(0, 120) : 'Claude Code message';
 }
 
-function renderBlock(b: Block, state: SessionState, children: Map<string, Tool[]>, root: string | undefined, live: boolean, awaiting: Set<string | undefined>) {
+function renderBlock(b: Block, state: SessionState, children: Map<string, Tool[]>, root: string | undefined, live: boolean, awaiting: Set<string | undefined>, activity: string | null) {
   switch (b.kind) {
     case 'text':
       return <AssistantText key={b.item.id} item={b.item} />;
     case 'tools':
-      return <ToolGroup key={b.id} tools={b.tools} children={children} root={root} live={live} awaiting={awaiting} />;
+      return <Steps key={b.id} tools={b.tools} children={children} root={root} live={live} awaiting={awaiting} activity={activity} />;
     case 'request':
       return <RequestPointer key={b.item.id} item={b.item} state={state} />;
     case 'notice':
@@ -168,11 +213,24 @@ function renderBlock(b: Block, state: SessionState, children: Map<string, Tool[]
 }
 
 const UserMessage = memo(function UserMessage({ item }: { item: Extract<Item, { kind: 'user' }> }) {
+  const linear = useStore((s) => s.linear);
   const slash = /^\/[\w:.-]+/.test(item.text);
   return (
     <div className="message user">
-      <FlagButton refKind="message" refId={item.id} label={item.text.slice(0, 120)} className="flag-hover" />
-      <div className="bubble">{slash ? <span className="slash">{item.text}</span> : item.text}</div>
+      <FlagButton refKind="message" refId={item.id} label={(item.text || item.attachments?.map((x) => x.name).join(', ') || '').slice(0, 120)} className="flag-hover" />
+      <div className="bubble">
+        {item.text ? slash ? <span className="slash">{linkifyIssues(item.text, linear)}</span> : linkifyIssues(item.text, linear) : null}
+        {item.attachments?.length ? (
+          <ul className="sent-attachments" aria-label="Attachments">
+            {item.attachments.map((a, i) => (
+              <li key={i}>
+                {a.kind === 'image' ? <ImageIcon size={13} /> : <FileText size={13} />}
+                {a.name}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
     </div>
   );
 });
@@ -180,7 +238,7 @@ const UserMessage = memo(function UserMessage({ item }: { item: Extract<Item, { 
 const AssistantText = memo(function AssistantText({ item }: { item: Extract<Item, { kind: 'text' }> }) {
   return (
     <div className={`text-block ${item.streaming ? 'streaming' : ''}`}>
-      <Markdown text={item.text} />
+      <Markdown text={item.text} writing={item.streaming} />
     </div>
   );
 });
@@ -254,32 +312,79 @@ function groupStatus(tools: Tool[], live: boolean): Tool['status'] {
   return 'success';
 }
 
-function ToolGroup({ tools, children, root, live, awaiting }: { tools: Tool[]; children: Map<string, Tool[]>; root?: string; live: boolean; awaiting: Set<string | undefined> }) {
+/**
+ * A run of tool calls as one quiet line: what Claude is doing right now while it works, otherwise how
+ * many steps it took. Waiting for permission and failed steps stay visible on the line; everything else
+ * is one click away.
+ */
+function Steps({ tools, children, root, live, awaiting, activity }: { tools: Tool[]; children: Map<string, Tool[]>; root?: string; live: boolean; awaiting: Set<string | undefined>; activity: string | null }) {
   const [open, setOpen] = useState(false);
-  const status = groupStatus(tools, live);
-  const failed = tools.filter((t) => t.status === 'error').length;
   const blocked = tools.find((t) => awaiting.has(t.id));
-  let label: string;
-  if (blocked) {
-    const d = describeTool(blocked, root);
-    label = `Waiting for permission · ${d.target || blocked.name}`;
-  } else if (tools.length === 1) {
-    const d = status === 'running' ? describeToolInProgress(tools[0], root) : describeTool(tools[0], root);
-    label = `${d.verb} ${d.target}`.trim();
-  } else label = summarizeTools(tools);
-  if (failed && tools.length > 1) label += ` · ${failed} failed`;
+  const status = activity ? 'running' : groupStatus(tools, live);
+  const failed = tools.filter((t) => t.status === 'error').length;
+  const count = `${tools.length} step${tools.length === 1 ? '' : 's'}`;
+  const label = blocked ? `Waiting for permission · ${describeTool(blocked, root).target || blocked.name}` : (activity ?? `${count}${failed ? ` · ${failed} failed` : ''}`);
   return (
-    <div className={`tool ${open ? 'open' : ''}`}>
-      <button className="tool-summary" onClick={() => setOpen(!open)} aria-expanded={open}>
+    <div className={`tool steps ${open ? 'open' : ''}`}>
+      <button className="tool-summary" onClick={() => setOpen(!open)} aria-expanded={open} title={open ? undefined : `Show the ${count}`}>
         <span className={`tool-icon ${status === 'success' ? 'check' : status === 'error' ? 'fail' : ''}`}>{STATUS_ICON[status]}</span>
         <span className="label">{label}</span>
         <ChevronRight size={13} className="chev" />
       </button>
       {open ? (
-        <div className="tool-detail">
+        <div className="steps-list">
           {tools.map((t) => (
-            <ToolStep key={t.id} tool={t} nested={children.get(t.id) ?? []} root={root} />
+            <ToolRow key={t.id} tool={t} nested={children.get(t.id) ?? []} root={root} live={live} />
           ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** Work Claude started in the background, still running after its turn ended. */
+function BackgroundRow({ tasks }: { tasks: BackgroundTask[] }) {
+  const [open, setOpen] = useState(false);
+  const kind = (t: BackgroundTask) => (t.type === 'local_bash' ? 'Command' : t.type && /agent/i.test(t.type) ? 'Agent' : 'Task');
+  const label = tasks.length === 1 ? `In the background: ${tasks[0].description}` : `${tasks.length} tasks running in the background`;
+  return (
+    <div className={`tool steps background-tasks ${open ? 'open' : ''}`}>
+      <button className="tool-summary" onClick={() => setOpen(!open)} aria-expanded={open} title="Claude reports back when they finish">
+        <span className="tool-icon">
+          <LoaderCircle size={12} className="spin" />
+        </span>
+        <span className="label">{label}</span>
+        <ChevronRight size={13} className="chev" />
+      </button>
+      {open ? (
+        <ul className="steps-list background-list">
+          {tasks.map((t) => (
+            <li key={t.id}>
+              <span className="background-kind">{kind(t)}</span> {t.description}
+            </li>
+          ))}
+          <li className="background-hint">Claude reports back when they finish.</li>
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/** One tool call: its description, opening to its input and output. */
+function ToolRow({ tool, nested, root, live }: { tool: Tool; nested: Tool[]; root?: string; live: boolean }) {
+  const [open, setOpen] = useState(false);
+  const status = groupStatus([tool], live);
+  const d = status === 'running' ? describeToolInProgress(tool, root) : describeTool(tool, root);
+  return (
+    <div className={`tool ${open ? 'open' : ''}`}>
+      <button className="tool-summary" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className={`tool-icon ${status === 'success' ? 'check' : status === 'error' ? 'fail' : ''}`}>{STATUS_ICON[status]}</span>
+        <span className="label">{`${d.verb} ${d.target}`.trim()}</span>
+        <ChevronRight size={13} className="chev" />
+      </button>
+      {open ? (
+        <div className="tool-detail">
+          <ToolStep tool={tool} nested={nested} root={root} />
         </div>
       ) : null}
     </div>

@@ -8,26 +8,29 @@
  * is the user's own installed `claude`, running in the project directory with
  * all of its normal settings, hooks, skills, CLAUDE.md, MCP servers and login.
  * Permission prompts and AskUserQuestion arrive as `can_use_tool` control
- * requests and are answered by the person through Factory. Nothing here
+ * requests and are answered by the person through Vactory. Nothing here
  * bypasses permissions.
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import type { Attachment } from '../../shared/attachments';
 import type { ActivityEntry, Command, Question, SessionEvent } from '../../shared/session';
 import {
   ALLOWED_PERMISSION_MODES,
+  CONFIG_QUERIES,
   type ClaudeCodeAdapter,
+  type ConfigQuery,
   type ClaudeCodeProcess,
   type PermissionDecision,
   type PermissionMode,
   type StartOptions,
 } from './adapter';
-import { normalizeAssistantContent, normalizeUserContent } from './normalize';
+import { mainContextWindow, normalizeAssistantContent, normalizeUserContent, usageEvent } from './normalize';
 
 /**
  * Environment variables that a parent Claude Code session sets for its own
- * children. If Factory itself was launched from inside Claude Code, passing
- * these on would make every Factory session look like a nested child session
+ * children. If Vactory itself was launched from inside Claude Code, passing
+ * these on would make every Vactory session look like a nested child session
  * (and would leak the parent's messaging token).
  */
 const PARENT_SESSION_VARS = [
@@ -47,7 +50,7 @@ const PARENT_SESSION_VARS = [
 /**
  * In print mode Claude Code uses ANTHROPIC_API_KEY whenever it is set, which
  * would silently move billing from the person's Claude login to the API.
- * Factory must not introduce that dependency, so the key is not passed on.
+ * Vactory must not introduce that dependency, so the key is not passed on.
  */
 const BILLING_VARS = ['ANTHROPIC_API_KEY'];
 
@@ -67,6 +70,7 @@ export function buildArgs(o: StartOptions): string[] {
     '--permission-prompt-tool', 'stdio',
   ];
   args.push(o.resume ? '--resume' : '--session-id', o.sessionId);
+  if (o.ephemeral) args.push('--no-session-persistence');
   if (o.permissionMode) {
     if (!(ALLOWED_PERMISSION_MODES as readonly string[]).includes(o.permissionMode)) {
       throw new Error(`Permission mode not allowed: ${o.permissionMode}`);
@@ -77,6 +81,13 @@ export function buildArgs(o: StartOptions): string[] {
 }
 
 type Json = Record<string, any>;
+
+/** The Messages-API block Claude Code accepts for each attachment (verified with the real CLI). */
+function contentBlock(a: Attachment): Json {
+  if (a.kind === 'image') return { type: 'image', source: { type: 'base64', media_type: a.mediaType, data: a.data } };
+  if (a.kind === 'pdf') return { type: 'document', source: { type: 'base64', media_type: a.mediaType, data: a.data }, title: a.name };
+  return { type: 'document', source: { type: 'text', media_type: 'text/plain', data: a.text }, title: a.name };
+}
 const now = () => new Date().toISOString();
 let activityCounter = 0;
 const activity = (e: Omit<ActivityEntry, 'id' | 'ts'>): SessionEvent => ({
@@ -108,6 +119,8 @@ class StreamJsonProcess implements ClaudeCodeProcess {
   /** can_use_tool requests awaiting the person: id → original tool input. */
   private pending = new Map<string, { toolName: string; input: Json; suggestions: unknown[] }>();
   private stderrTail = '';
+  /** Our own control requests awaiting a response. */
+  private queries = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private currentMessageId: string | null = null;
 
   constructor(claudePath: string, private readonly o: StartOptions, private readonly emit: (e: SessionEvent) => void) {
@@ -122,6 +135,8 @@ class StreamJsonProcess implements ClaudeCodeProcess {
       const done = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
         if (this.exited) return;
         this.exited = true;
+        for (const q of this.queries.values()) q.reject(new Error('Claude Code exited'));
+        this.queries.clear();
         for (const id of this.pending.keys()) this.emit({ t: 'request_resolved', requestId: id, outcome: 'cancelled', ts: now() });
         this.pending.clear();
         if (error) this.emit({ t: 'notice', level: 'error', text: `Could not start Claude Code (${claudePath}): ${error.message}`, ts: now() });
@@ -154,8 +169,9 @@ class StreamJsonProcess implements ClaudeCodeProcess {
     this.child.stdin.write(`${JSON.stringify(obj)}\n`);
   }
 
-  sendUserMessage(text: string): void {
-    this.write({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: this.o.sessionId });
+  sendUserMessage(text: string, attachments: Attachment[] = []): void {
+    const content: string | Json[] = attachments.length ? [...(text ? [{ type: 'text', text }] : []), ...attachments.map(contentBlock)] : text;
+    this.write({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.o.sessionId });
   }
 
   respondPermission(requestId: string, d: PermissionDecision): void {
@@ -202,6 +218,24 @@ class StreamJsonProcess implements ClaudeCodeProcess {
   setPermissionMode(mode: PermissionMode): void {
     if (!(ALLOWED_PERMISSION_MODES as readonly string[]).includes(mode)) throw new Error(`Permission mode not allowed: ${mode}`);
     this.write({ type: 'control_request', request_id: `mode-${randomUUID()}`, request: { subtype: 'set_permission_mode', mode } });
+  }
+
+  query(subtype: ConfigQuery, timeoutMs = 15_000): Promise<unknown> {
+    if (!(CONFIG_QUERIES as readonly string[]).includes(subtype)) return Promise.reject(new Error(`Not a configuration query: ${subtype}`));
+    if (this.exited) return Promise.reject(new Error('Claude Code is not running'));
+    const id = `q-${randomUUID()}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.queries.delete(id);
+        reject(new Error(`Claude Code did not answer ${subtype}`));
+      }, timeoutMs);
+      timer.unref();
+      this.queries.set(id, {
+        resolve: (v) => (clearTimeout(timer), resolve(v)),
+        reject: (e) => (clearTimeout(timer), reject(e)),
+      });
+      this.write({ type: 'control_request', request_id: id, request: { subtype } });
+    });
   }
 
   async stop(): Promise<void> {
@@ -252,6 +286,13 @@ class StreamJsonProcess implements ClaudeCodeProcess {
         return;
       case 'control_response': {
         const r = m.response ?? {};
+        const waiting = this.queries.get(r.request_id);
+        if (waiting) {
+          this.queries.delete(r.request_id);
+          if (r.subtype === 'error') waiting.reject(new Error(String(r.error ?? 'Claude Code rejected the request')));
+          else waiting.resolve(r.response ?? {});
+          return;
+        }
         if (r.subtype === 'error') {
           this.emit(activity({ kind: 'process', label: 'Claude Code rejected a control request', detail: clip(r.error), level: 'warning' }));
           return;
@@ -279,9 +320,12 @@ class StreamJsonProcess implements ClaudeCodeProcess {
         }
         return;
       }
-      case 'assistant':
+      case 'assistant': {
         for (const e of normalizeAssistantContent(m.message ?? {}, ts, m.parent_tool_use_id ?? null)) this.emit(e);
+        const usage = m.parent_tool_use_id ? null : usageEvent(m.message?.usage, ts); // a sub-agent's calls have their own context
+        if (usage) this.emit(usage);
         return;
+      }
       case 'user':
         for (const e of normalizeUserContent(m.message?.content, ts, { includePrompts: false, idPrefix: m.uuid ?? ts })) this.emit(e);
         return;
@@ -292,6 +336,7 @@ class StreamJsonProcess implements ClaudeCodeProcess {
           isError: m.is_error === true || (typeof m.subtype === 'string' && m.subtype.startsWith('error')),
           text: m.is_error ? clip(m.result ?? m.errors, 4000) : undefined,
           ts,
+          contextWindow: mainContextWindow(m.modelUsage),
         });
         return;
       case 'rate_limit_event': {
@@ -341,6 +386,12 @@ class StreamJsonProcess implements ClaudeCodeProcess {
         );
         return;
       }
+      case 'background_tasks_changed':
+        this.emit({
+          t: 'background_tasks',
+          tasks: (Array.isArray(m.tasks) ? m.tasks : []).map((x: Json) => ({ id: String(x.task_id ?? x.id ?? ''), description: String(x.description ?? x.task_id ?? 'Background task'), type: typeof x.task_type === 'string' ? x.task_type : undefined })),
+        });
+        return;
       case 'task_started':
         this.emit(activity({ kind: 'task', label: `Background task started: ${m.description ?? m.task_id}`, level: 'info' }));
         return;
@@ -362,7 +413,7 @@ class StreamJsonProcess implements ClaudeCodeProcess {
         this.emit({ t: 'notice', level: 'info', text: 'Conversation compacted', ts });
         return;
       default:
-        return; // status, thinking_tokens, hook_started, background_tasks_changed, …
+        return; // status, thinking_tokens, hook_started, task_updated, …
     }
   }
 
@@ -370,8 +421,8 @@ class StreamJsonProcess implements ClaudeCodeProcess {
     const req = m.request ?? {};
     const requestId: string = m.request_id;
     if (req.subtype !== 'can_use_tool') {
-      // Factory registers no SDK hooks or MCP servers, so it cannot serve other requests.
-      this.write({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: `Factory does not handle ${req.subtype}` } });
+      // Vactory registers no SDK hooks or MCP servers, so it cannot serve other requests.
+      this.write({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error: `Vactory does not handle ${req.subtype}` } });
       return;
     }
     const input: Json = req.input && typeof req.input === 'object' ? req.input : {};

@@ -1,7 +1,7 @@
 /**
  * Local-only access control.
  *
- * Factory can start Claude Code with the person's credentials, so any web page
+ * Vactory can start Claude Code with the person's credentials, so any web page
  * open in their browser must not be able to drive it.
  *  - Host header must be 127.0.0.1/localhost on our port (blocks DNS rebinding).
  *  - Origin, when present, must be our own origin (blocks cross-site requests).
@@ -60,7 +60,7 @@ export function hostGuard(port: number) {
 export function apiGuard(token: string) {
   return (req: Request, res: Response, next: NextFunction) => {
     if (!tokenMatches(token, req.headers['x-factory-token'])) {
-      return res.status(401).json({ error: 'Factory was restarted or the request is not from Factory. Reload the page.' });
+      return res.status(401).json({ error: 'Vactory was restarted or the request is not from Vactory. Reload the page.' });
     }
     next();
   };

@@ -2,7 +2,7 @@
  * Read-only access to Claude Code's own session persistence
  * (~/.claude/projects/<encoded-cwd>/<session-id>.jsonl).
  *
- * Factory does not keep its own copy of conversations. This module lists
+ * Vactory does not keep its own copy of conversations. This module lists
  * sessions and replays their visible history. Claude Code documents this file
  * format as internal, so everything here is defensive: unknown lines are
  * skipped, and a format change degrades to "history unavailable" — resuming
@@ -14,7 +14,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { SessionEvent } from '../../shared/session';
-import { displayUserText, normalizeAssistantContent, normalizeUserContent } from './normalize';
+import { displayUserText, normalizeAssistantContent, normalizeUserContent, usageEvent } from './normalize';
 
 export const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -93,13 +93,57 @@ function firstPrompt(entries: any[]): string | undefined {
 
 const HEAD = 256 * 1024;
 const TAIL = 128 * 1024;
+/** How far to look for the first prompt before treating a file as having none. */
+const PROMPT_SCAN = 64 * 1024 * 1024;
+
+/**
+ * The first thing the person said, and when the session started. A single line can be megabytes
+ * (a pasted image or attachment is stored inline), so the file is read line by line rather than
+ * through a fixed-size window. Transcripts are append-only, so a found prompt is kept per file; a
+ * file without one is read again only once it has grown.
+ */
+const promptCache = new Map<string, { size: number; found: { prompt: string; created?: string } | null }>();
+async function firstPromptOf(path: string, size: number): Promise<{ prompt: string; created?: string } | null> {
+  const hit = promptCache.get(path);
+  if (hit && (hit.found || hit.size === size)) return hit.found;
+  const input = createReadStream(path, { encoding: 'utf8' });
+  const rl = createInterface({ input, crlfDelay: Infinity });
+  let found: { prompt: string; created?: string } | null = null;
+  let created: string | undefined;
+  let read = 0;
+  try {
+    for await (const line of rl) {
+      read += line.length + 1;
+      if (read > PROMPT_SCAN) break;
+      if (!line.trim()) continue;
+      let e: any;
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!created && typeof e?.timestamp === 'string') created = e.timestamp;
+      const prompt = firstPrompt([e]);
+      if (prompt) {
+        found = { prompt, created };
+        break;
+      }
+    }
+  } finally {
+    rl.close();
+    input.destroy();
+  }
+  promptCache.set(path, { size, found });
+  return found;
+}
 
 export async function summarize(path: string, sessionId: string): Promise<TranscriptSummary | null> {
   const st = await stat(path);
+  const first = await firstPromptOf(path, st.size);
+  if (!first) return null; // nothing the person said; not a conversation worth listing
+  // Titles are small entries near the start or the end; a line cut off by these windows is skipped.
   const head = parseLines(await readSlice(path, 0, Math.min(HEAD, st.size)), false);
   const tail = st.size > HEAD ? parseLines(await readSlice(path, Math.max(0, st.size - TAIL), TAIL), true) : head;
-  const prompt = firstPrompt(head);
-  if (!prompt) return null; // nothing the person said; not a conversation worth listing
   let custom: string | undefined;
   let ai: string | undefined;
   for (const e of [...head, ...tail]) {
@@ -107,12 +151,11 @@ export async function summarize(path: string, sessionId: string): Promise<Transc
     if (e?.type === 'ai-title' && typeof e.aiTitle === 'string') ai = e.aiTitle;
   }
   const branch = [...tail].reverse().find((e) => typeof e?.gitBranch === 'string')?.gitBranch;
-  const created = head.find((e) => typeof e?.timestamp === 'string')?.timestamp;
   return {
     sessionId,
-    title: (custom ?? ai ?? prompt).replace(/\s+/g, ' ').slice(0, 160),
+    title: (custom ?? ai ?? first.prompt).replace(/\s+/g, ' ').slice(0, 160),
     lastModified: st.mtimeMs,
-    createdAt: created,
+    createdAt: first.created,
     gitBranch: branch,
   };
 }
@@ -142,7 +185,7 @@ export async function transcriptPath(cwd: string, sessionId: string): Promise<st
   return stat(p).then((s) => (s.isFile() ? p : null), () => null);
 }
 
-/** Replays the visible main-thread conversation as Factory SessionEvents. */
+/** Replays the visible main-thread conversation as Vactory SessionEvents. */
 export async function readHistory(path: string): Promise<{ events: SessionEvent[]; title?: string }> {
   const events: SessionEvent[] = [];
   let custom: string | undefined;
@@ -174,6 +217,8 @@ export async function readHistory(path: string): Promise<{ events: SessionEvent[
         continue;
       }
       events.push(...normalizeAssistantContent(e.message ?? {}, ts, null));
+      const usage = usageEvent(e.message?.usage, ts);
+      if (usage) events.push(usage);
     }
   }
   return { events, title: custom ?? ai };

@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Emits sample Factory visualization events (protocol v1) as JSON lines.
- * It needs nothing from Factory except a file to append to, and changes no
+ * Emits sample Vactory visualization events (protocol v1) as JSON lines.
+ * It needs nothing from Vactory except a file to append to, and changes no
  * project files or skills.
  *
  *   node scripts/emit-sample-events.mjs --session <session-id> [--cwd <project>] [--file <path>] [--delay <ms>]
  *
  * Defaults: the session comes from $FACTORY_SESSION_ID and the file from
- * $FACTORY_EVENTS_FILE (both are set for commands Claude runs inside a Factory
+ * $FACTORY_EVENTS_FILE (both are set for commands Claude runs inside a Vactory
  * session), else ~/.factory/events/<session>.jsonl.
  *
  * Two checklist items are genuinely observed (a file check and `git status` in

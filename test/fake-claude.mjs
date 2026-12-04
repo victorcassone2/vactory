@@ -54,12 +54,14 @@ async function streamText(messageId, text, delayMs = 0) {
     out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: word } }, parent_tool_use_id: null });
     if (delayMs) await sleep(delayMs);
   }
-  out({ type: 'assistant', message: { id: messageId, content: [{ type: 'text', text }] }, parent_tool_use_id: null });
+  out({ type: 'assistant', message: { id: messageId, content: [{ type: 'text', text }], usage: { input_tokens: 10, cache_creation_input_tokens: 200, cache_read_input_tokens: 1000, output_tokens: 5 } }, parent_tool_use_id: null });
   return true;
 }
 
 function finish(subtype = 'success') {
-  out({ type: 'result', subtype, is_error: subtype !== 'success', result: subtype === 'success' ? 'ok' : 'boom', session_id: sessionId });
+  // Like Claude Code: the main model plus a small background model, each with its context window.
+  const modelUsage = { 'fake-model': { inputTokens: 10, cacheReadInputTokens: 1000, cacheCreationInputTokens: 200, outputTokens: 5, contextWindow: 1000000 }, 'fake-small': { inputTokens: 40, outputTokens: 3, contextWindow: 200000 } };
+  out({ type: 'result', subtype, is_error: subtype !== 'success', result: subtype === 'success' ? 'ok' : 'boom', session_id: sessionId, modelUsage });
   sys('session_state_changed', { state: 'idle' });
 }
 
@@ -111,6 +113,14 @@ async function turn(text) {
     }
     return finish();
   }
+  if (text.includes('BACKGROUND')) {
+    // Like Claude Code: a command keeps running after the turn ends, then the list empties.
+    sys('background_tasks_changed', { tasks: [{ task_id: 'b1', task_type: 'local_bash', description: 'Run the full suite' }] });
+    await streamText(mid, 'Started the suite in the background.');
+    finish();
+    setTimeout(() => sys('background_tasks_changed', { tasks: [] }), 400);
+    return;
+  }
   await streamText(mid, `Echo: ${text}`);
   finish();
 }
@@ -137,13 +147,24 @@ process.stdin.on('data', (d) => {
     } else if (m.type === 'control_request' && m.request.subtype === 'interrupt') {
       interrupted = true;
       out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { still_queued: [] } } });
+    } else if (m.type === 'control_request' && ['get_settings', 'list_permission_rules', 'get_hooks_listing', 'mcp_status'].includes(m.request.subtype)) {
+      const canned = {
+        get_settings: { effective: { permissions: { defaultMode: 'default' }, enabledPlugins: { 'demo@market': true } }, sources: [{ source: 'userSettings', settings: {} }, { source: 'localSettings', settings: {} }] },
+        list_permission_rules: { state: { rules: [{ behavior: 'allow', source: 'localSettings', rule: 'Bash(npm test)' }] } },
+        get_hooks_listing: { hooks: [{ event: 'PreToolUse', matcher: 'Edit', source: 'projectSettings', type: 'command', commandText: 'echo check' }] },
+        mcp_status: { mcpServers: [{ name: 'docs', status: 'connected', scope: 'project', transport: 'http', urlHost: 'example.com', tools: [{ name: 'a' }], config: { headers: { Authorization: 'secret' } } }] },
+      }[m.request.subtype];
+      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: canned } });
     } else if (m.type === 'control_request' && m.request.subtype === 'set_permission_mode') {
       out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { mode: m.request.mode } } });
     } else if (m.type === 'control_response') {
       pending.get(m.response.request_id)?.(m.response.response);
       pending.delete(m.response.request_id);
     } else if (m.type === 'user') {
-      queue.push(typeof m.message.content === 'string' ? m.message.content : '');
+      const c = m.message.content;
+      // Content blocks (attachments): echo what arrived, so tests can see each block's shape.
+      const describe = (b) => (b.type === 'text' ? b.text : `[${b.type}:${b.source?.type}:${b.source?.media_type}${b.title ? `:${b.title}` : ''}]`);
+      queue.push(typeof c === 'string' ? c : Array.isArray(c) ? `(blocks) ${c.map(describe).join(' ')}` : '');
       if (!busy) void drain();
     }
   }

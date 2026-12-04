@@ -53,9 +53,36 @@ afterAll(async () => {
   await factory.close();
 });
 
+describe('message attachments', () => {
+  const send = async (attachments: unknown[], text = 'see attached') => {
+    const created = await call(`/api/projects/${projectId}/sessions`, { method: 'POST', headers: auth() });
+    return call(`/api/sessions/${created.body.sessionId}/messages`, { method: 'POST', headers: auth(), body: { text, attachments } });
+  };
+  const pdf = (bytes: number) => Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(bytes)]).toString('base64');
+
+  it('rejects content that does not match its declared type, non-base64 data, unknown kinds and too many files', async () => {
+    expect((await send([{ kind: 'image', name: 'x.png', mediaType: 'image/png', data: Buffer.from('<svg/>').toString('base64') }])).body.error).toMatch(/not a valid image\/png/);
+    expect((await send([{ kind: 'pdf', name: 'x.pdf', mediaType: 'application/pdf', data: 'not base64!' }])).status).toBe(400);
+    expect((await send([{ kind: 'image', name: 'x.svg', mediaType: 'image/svg+xml', data: '' }])).status).toBe(400);
+    expect((await send([{ kind: 'file', name: 'a.zip', data: '' }])).status).toBe(400);
+    expect((await send(Array.from({ length: 11 }, (_, i) => ({ kind: 'text', name: `${i}.txt`, text: 'x' })))).status).toBe(400);
+  });
+  it('accepts large attachments on the message route only', async () => {
+    expect((await send([{ kind: 'pdf', name: 'big.pdf', mediaType: 'application/pdf', data: pdf(3 * 1024 * 1024) }])).status).toBe(200);
+    expect((await send([{ kind: 'pdf', name: 'huge.pdf', mediaType: 'application/pdf', data: pdf(21 * 1024 * 1024) }])).body.error).toMatch(/larger than 20 MB/);
+    const r = await call('/api/preferences', { method: 'PUT', headers: auth(), body: { inspectorTab: 'x'.repeat(2 * 1024 * 1024) } });
+    expect(r).toMatchObject({ status: 413, body: { error: 'The request is too large' } });
+  });
+});
+
 describe('HTTP access control', () => {
-  it('accepts requests from Factory itself', async () => {
+  it('accepts requests from Vactory itself', async () => {
     expect((await call('/api/bootstrap', { headers: auth() })).status).toBe(200);
+  });
+  it('answers an unknown API request with a JSON 404, never with the page', async () => {
+    const r = await call(`/api/projects/${projectId}/no-such-thing`, { headers: auth() });
+    expect(r.status).toBe(404);
+    expect(r.body.error).toMatch(/does not know that request/);
   });
   it('rejects a foreign Host header (DNS rebinding)', async () => {
     expect((await call('/api/bootstrap', { headers: { ...auth(), host: `evil.example:${PORT}` } })).status).toBe(403);
@@ -78,7 +105,7 @@ describe('HTTP access control', () => {
   });
 });
 
-describe('Factory preferences', () => {
+describe('Vactory preferences', () => {
   it('accepts a starting permission mode but never bypassPermissions', async () => {
     expect((await call('/api/preferences', { method: 'PUT', headers: auth(), body: { defaultPermissionMode: 'bypassPermissions' } })).status).toBe(400);
     expect((await call('/api/preferences', { method: 'PUT', headers: auth(), body: { defaultPermissionMode: 'auto' } })).status).toBe(200);
