@@ -20,9 +20,12 @@ const PERSISTED_TABS = new Set(['context', 'activity', 'changes', 'artifacts']);
 export type Workspace = 'work' | 'system' | 'improve';
 /** What the System map has selected: a category, the engine (effective configuration), outcomes, or the improvement loop. */
 export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
+export type WorkList = 'sessions' | 'skills';
 
 /** Where this browser remembers which finished runs the person has seen. */
 const SEEN_KEY = 'factory.seen';
+/** Where this browser remembers what the sidebar showed. */
+const SIDEBAR_KEY = 'factory.sidebar';
 
 /** The sidebar lists this many recent sessions at first, and this many more per "Show more". */
 export const SESSIONS_PAGE = 10;
@@ -45,7 +48,7 @@ export interface AppState {
   activeSessionId: string | null;
   sessionStates: Record<string, SessionState>;
   sessionErrors: Record<string, string>;
-  statuses: Record<string, { status: SessionStatus; attention: Attention; live: boolean; title?: string; turnEndedAt?: string; background?: number }>;
+  statuses: Record<string, { projectId: string; status: SessionStatus; attention: Attention; live: boolean; title?: string; turnEndedAt?: string; background?: number }>;
   /** For each session, the end of the last run the person has seen (kept in this browser). */
   seen: Record<string, string>;
   inspectorOpen: boolean;
@@ -68,6 +71,10 @@ export interface AppState {
   /** What issue keys link to right now. */
   linear: LinearLinks | null;
   workspace: Workspace;
+  /** The sidebar shows the navigation (true), or the current workspace's own list (false). */
+  sidebarNav: boolean;
+  /** Which of Work's lists the sidebar shows. */
+  workList: WorkList;
   system: {
     inventory: Omit<Inventory, 'roots'> | null;
     effective: EffectiveConfig | null;
@@ -123,6 +130,7 @@ let state: AppState = {
   linearDetected: null,
   linear: null,
   workspace: 'work',
+  ...loadSidebar(),
   system: { inventory: null, effective: null, liveSession: null, loading: false, error: null, selection: null, artifactId: null, version: 0 },
   improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
 };
@@ -137,6 +145,15 @@ function loadSeen(): Record<string, string> {
     return {};
   }
 }
+function loadSidebar(): Pick<AppState, 'sidebarNav' | 'workList'> {
+  try {
+    const v = JSON.parse(localStorage.getItem(SIDEBAR_KEY) ?? '{}');
+    return { sidebarNav: v.nav === true, workList: v.work === 'skills' ? 'skills' : 'sessions' };
+  } catch {
+    return { sidebarNav: false, workList: 'sessions' };
+  }
+}
+
 const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
 
 /** A run finished in this session since the person last had it open (in any project). */
@@ -144,6 +161,18 @@ export function isUnread(s: AppState, sessionId: string): boolean {
   const st = s.statuses[sessionId];
   // A turn that ended with work still running in the background is not done; Claude reports back later.
   return !!st?.turnEndedAt && !st.background && s.seen[sessionId] !== st.turnEndedAt && !viewing(s, sessionId);
+}
+
+/** A project's sessions with a run that finished since the person last had them open. */
+export function unreadCount(s: AppState, projectId: string | null): number {
+  return Object.keys(s.statuses).filter((id) => s.statuses[id].projectId === projectId && isUnread(s, id)).length;
+}
+
+/** Whether a session of the project needs the person now: a permission, a question or an abnormality. */
+export function needsYou(s: AppState, projectId: string | null): boolean {
+  if (Object.values(s.statuses).some((x) => x.projectId === projectId && x.attention)) return true;
+  // Sessions Vactory does not hold carry what their recorded events say, as their sidebar rows show.
+  return projectId === s.projectId && s.sessions.some((x) => !s.statuses[x.sessionId] && x.attention);
 }
 
 /** Marks the open session's latest run as seen, and shows the unread count in the browser tab: "(2) Vactory". */
@@ -231,7 +260,7 @@ function onMessage(m: ServerMessage) {
       // A status change is activity now: the row's "x min ago" should say so before the list is next fetched.
       const changed = before !== undefined && before !== m.status;
       setState((s) => ({
-        statuses: { ...s.statuses, [m.sessionId]: { status: m.status, attention: m.attention, live: m.live, title: m.title, turnEndedAt: m.turnEndedAt, background: m.background } },
+        statuses: { ...s.statuses, [m.sessionId]: { projectId: m.projectId, status: m.status, attention: m.attention, live: m.live, title: m.title, turnEndedAt: m.turnEndedAt, background: m.background } },
         ...(changed ? { sessions: s.sessions.map((x) => (x.sessionId === m.sessionId ? { ...x, lastModified: Date.now() } : x)) } : {}),
       }));
       if (m.projectId !== state.projectId) return;
@@ -483,6 +512,27 @@ export function writeHash() {
   history.replaceState(null, '', hash);
 }
 
+function setSidebar(patch: Partial<Pick<AppState, 'sidebarNav' | 'workList'>>) {
+  setState(patch);
+  localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ nav: state.sidebarNav, work: state.workList }));
+}
+
+/** Back to the sidebar's navigation; what the main area shows stays as it is. */
+export function showSidebarNav() {
+  setSidebar({ sidebarNav: true });
+}
+
+/** Opens a list in the sidebar, in the workspace it belongs to. */
+export function showSidebarList(list: WorkList | 'system' | 'improve') {
+  if (list === 'system' || list === 'improve') {
+    setSidebar({ sidebarNav: false });
+    setWorkspace(list);
+  } else {
+    setSidebar({ sidebarNav: false, workList: list });
+    setWorkspace('work');
+  }
+}
+
 /** Switching workspaces only changes what is shown; Claude Code sessions keep running. */
 export function setWorkspace(workspace: Workspace) {
   setState({ workspace });
@@ -567,6 +617,8 @@ export async function patchExperiment(id: string, patch: Record<string, unknown>
 /** Opens a session in the Work workspace (it keeps running regardless of where you look). */
 export async function goToSession(sessionId: string) {
   await refreshSessions();
+  // If the sidebar shows a list, it is the one with this session in it.
+  setSidebar({ workList: 'sessions' });
   setWorkspace('work');
   openSession(sessionId);
 }

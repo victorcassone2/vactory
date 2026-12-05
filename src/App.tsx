@@ -6,7 +6,7 @@ import { SystemWorkspace } from './components/system/SystemWorkspace';
 import { Inspector } from './components/Inspector';
 import { ObservationDialog } from './components/Observation';
 import { SessionView } from './components/SessionView';
-import { Sidebar } from './components/Sidebar';
+import { WorkSidebar } from './components/Sidebar';
 import { boot, newSession, setState, toast, useStore } from './lib/store';
 
 export function App() {
@@ -53,7 +53,7 @@ export function App() {
         <ImproveWorkspace />
       ) : (
       <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
-        <Sidebar />
+        <WorkSidebar />
         <main className="main">
           {sessionId ? (
             <SessionView key={sessionId} sessionId={sessionId} />

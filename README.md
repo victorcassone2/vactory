@@ -6,7 +6,7 @@ Claude Code is the execution engine. Vactory is a visual management layer on top
 
 Normal operation is quiet. When something needs you, a permission prompt, a question from Claude, or a real abnormality, it is unmistakable.
 
-Vactory has three workspaces per project, switched in the header:
+Vactory has three workspaces per project, chosen in the sidebar's navigation:
 
 | Workspace | Question it answers |
 | --- | --- |
@@ -14,7 +14,9 @@ Vactory has three workspaces per project, switched in the header:
 | **System** | What shapes how Claude Code works here? (CLAUDE.md, rules, skills, hooks, permissions, MCP servers, specs, verification) |
 | **Improve** | What went wrong or felt wasteful, why, and did a change to the system actually help? |
 
-Switching workspaces never interrupts a session. Running sessions keep running, and the **Work** tab shows an amber dot when one needs you.
+The navigation lists **Work**, with its **Sessions** and **Skills** under it, then **System** and **Improve**. Choosing one of those replaces the navigation with that list (the session list, the project's skills, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
+
+Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you and a blue count of runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
 
 ---
 
@@ -37,7 +39,7 @@ Open <http://127.0.0.1:4317>, add a project folder, and start or resume a sessio
 
 **Tokens.** Under the message box: how many tokens the conversation holds, as of the latest reply, e.g. "37k tokens (4% of 1M)". This is everything sent to the model, new and cached, plus its reply, as Claude Code reports it for each call. Sub-agents have their own context and are not counted. The context window comes from Claude Code once a turn has run in Vactory; for a session only loaded from its history, the count shows without it. Hover for exact numbers.
 
-**Unread runs.** When a run finishes in a session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. This covers all projects. Opening the session marks it read; this browser remembers what you've seen across reloads.
+**Unread runs.** When a run finishes in a session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. The tab counts all projects; **Sessions** in the navigation counts this project's. Opening the session marks it read; this browser remembers what you've seen across reloads.
 
 Times such as "4 min ago" stay current, and the list refreshes every minute while Vactory is visible, so sessions you run in a terminal appear too. The sidebar lists the 10 most recent sessions; **Show more** adds 10 at a time. A session Vactory has open, running or waiting for you is always listed, however old.
 

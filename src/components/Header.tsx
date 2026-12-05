@@ -1,6 +1,6 @@
 import { ChevronDown, PanelRight, Settings } from 'lucide-react';
 import { useState } from 'react';
-import { loadLinear, removeProject, selectProject, setDefaultPermissionMode, setInspector, setLinearPref, setState, setWorkspace, toast, useStore, type Workspace } from '../lib/store';
+import { loadLinear, needsYou, removeProject, selectProject, setDefaultPermissionMode, setInspector, setLinearPref, setState, toast, unreadCount, useStore, type AppState } from '../lib/store';
 import { MODES } from './Composer';
 import { SessionBar } from './SessionBar';
 
@@ -10,8 +10,11 @@ export function Header() {
   const sessionId = useStore((s) => s.activeSessionId);
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const workspace = useStore((s) => s.workspace);
-  const attention = useStore((s) => Object.values(s.statuses).some((x) => x.attention));
-  const openObservations = useStore((s) => s.improve.observations.filter((o) => o.status !== 'closed').length);
+  // The sidebar signals this project's sessions; the picker signals the others'.
+  const elsewhere = useStore((s) => {
+    const tones = s.projects.filter((p) => p.id !== s.projectId).map((p) => projectSignal(s, p.id));
+    return tones.includes('amber') ? 'amber' : tones.includes('blue') ? 'blue' : null;
+  });
   const [menu, setMenu] = useState(false);
   const project = projects.find((p) => p.id === projectId);
 
@@ -30,6 +33,7 @@ export function Header() {
       <div className="menu-anchor project-picker">
         <button className="project-button" onClick={() => setMenu(!menu)} title={project?.path} aria-haspopup="menu" aria-expanded={menu}>
           <span>{project?.name ?? 'Add a project'}</span>
+          {elsewhere ? <i className={`status-dot ${elsewhere}`} role="img" aria-label={elsewhere === 'amber' ? 'A session in another project needs you' : 'A run finished in another project'} /> : null}
           <ChevronDown size={15} />
         </button>
         {menu ? (
@@ -37,7 +41,10 @@ export function Header() {
             {projects.map((p) => (
               <li key={p.id}>
                 <button role="menuitem" className={p.id === projectId ? 'checked' : ''} onClick={() => (setMenu(false), selectProject(p.id))}>
-                  <span>{p.name}</span>
+                  <span className="flex">
+                    {p.name}
+                    {p.id === projectId ? null : <ProjectDot projectId={p.id} />}
+                  </span>
                   <span className="menu-hint">{p.path}</span>
                 </button>
               </li>
@@ -65,17 +72,6 @@ export function Header() {
           </ul>
         ) : null}
       </div>
-      {project ? (
-        <nav className="workspace-switch" role="tablist" aria-label="Workspace">
-          {WORKSPACES.map((w) => (
-            <button key={w.id} role="tab" aria-selected={workspace === w.id} className={workspace === w.id ? 'active' : ''} title={w.hint} onClick={() => setWorkspace(w.id)}>
-              {w.label}
-              {w.id === 'work' && attention && workspace !== 'work' ? <span className="dot amber" aria-label="A session needs you" /> : null}
-              {w.id === 'improve' && openObservations ? <span className="ws-count">{openObservations}</span> : null}
-            </button>
-          ))}
-        </nav>
-      ) : null}
       {workspace === 'work' && sessionId ? (
         <>
           <SessionBar key={sessionId} sessionId={sessionId} />
@@ -101,23 +97,15 @@ export function Header() {
   );
 }
 
-const WORKSPACES: { id: Workspace; label: string; hint: string }[] = [
-  {
-    id: 'work',
-    label: 'Work',
-    hint: 'Work within the production system: sessions with Claude Code',
-  },
-  {
-    id: 'system',
-    label: 'System',
-    hint: 'Understand the production system: instructions, skills, rules, hooks, permissions, tools',
-  },
-  {
-    id: 'improve',
-    label: 'Improve',
-    hint: 'Investigate observations and experiment with improvements',
-  },
-];
+/** amber: a session of the project needs the person; blue: a run finished they haven't seen. */
+function projectSignal(s: AppState, projectId: string): 'amber' | 'blue' | null {
+  return needsYou(s, projectId) ? 'amber' : unreadCount(s, projectId) ? 'blue' : null;
+}
+
+function ProjectDot({ projectId }: { projectId: string }) {
+  const tone = useStore((s) => projectSignal(s, projectId));
+  return tone ? <i className={`status-dot ${tone}`} role="img" aria-label={tone === 'amber' ? 'A session needs you' : 'A run finished since you last looked'} /> : null;
+}
 
 /** Vactory's own settings. They never change Claude Code's settings or the terminal. */
 function SettingsSheet() {

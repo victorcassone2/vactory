@@ -6,6 +6,7 @@ import { relativeTime } from '../../lib/format';
 import { loadImprove, loadSystem, readEffective, selectSystem, setWorkspace, toast, useStore, type SystemSelection } from '../../lib/store';
 import { ArtifactInspector } from './ArtifactInspector';
 import { SystemMap } from './SystemMap';
+import { Sidebar } from '../Sidebar';
 
 const ICONS: Record<string, ReactNode> = {
   intent: <Target size={14} />,
@@ -52,7 +53,7 @@ export function SystemWorkspace() {
 
   return (
     <div className={`layout ${sys.artifactId ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '440px' } as CSSProperties}>
-      <aside className="sidebar">
+      <Sidebar>
         <section>
           <div className="flex between" style={{ marginRight: 4 }}>
             <p className="section-label" style={{ marginBottom: 7 }}>
@@ -97,7 +98,7 @@ export function SystemWorkspace() {
             ) : null}
           </section>
         ) : null}
-      </aside>
+      </Sidebar>
 
       <main className="main">
         <div className="system-scroll">

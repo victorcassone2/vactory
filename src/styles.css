@@ -455,39 +455,6 @@ textarea.field:focus {
 .session-bar .menu-anchor {
   flex: none;
 }
-.workspace-switch {
-  display: flex;
-  gap: 2px;
-  margin-left: 10px;
-  background: var(--fill);
-  border-radius: 9px;
-  padding: 3px;
-}
-.workspace-switch button {
-  border: 0;
-  background: none;
-  padding: 4px 14px;
-  border-radius: 7px;
-  font-size: 13px;
-  color: var(--ink-2);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.workspace-switch button:hover:not(.active) {
-  color: var(--ink);
-}
-.workspace-switch button.active {
-  background: var(--paper);
-  color: var(--ink);
-  font-weight: 600;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
-}
-.ws-count {
-  font-size: 11px;
-  color: var(--muted);
-  font-weight: 500;
-}
 .inspect-btn {
   border: 1px solid transparent;
 }
@@ -533,6 +500,58 @@ textarea.field:focus {
   padding: 19px 12px 13px;
   border-right: 1px solid var(--line);
   overflow: auto;
+}
+.sidebar-back {
+  align-self: flex-start;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+  padding: 4px 9px 4px 4px;
+  margin: -8px 0 -14px;
+  border-radius: 7px;
+}
+.sidebar-back:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.sidebar-back .status-dot {
+  margin-left: 4px;
+}
+/* Work's lists sit under Work, aligned with its title */
+.item.nav-child {
+  padding-left: 33px;
+}
+.item-trail {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.item svg.nav-chevron {
+  color: var(--faint);
+}
+.session-signal {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.unread-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--blue);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 18px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 .new-session {
   border: 0;
