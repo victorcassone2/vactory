@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Diamond, Flag, FolderOpen, Layers, Plus, SquareTerminal } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Flag, FolderOpen, Layers, Plus, SquareTerminal } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { SessionListItem } from '../../shared/api';
 import { api } from '../lib/api';
@@ -66,7 +66,10 @@ export function Sidebar({ children }: { children: ReactNode }) {
 function Navigation() {
   const projectId = useStore((s) => s.projectId);
   const workspace = useStore((s) => s.workspace);
-  const skills = useStore((s) => s.projectSkills.length);
+  // Your own skills and commands, as System lists them; unknown (no count) until System has looked.
+  const skills = useStore((s) => s.system.inventory?.artifacts.filter((a) => (a.kind === 'skill' || a.kind === 'command') && !a.provider).length);
+  const linear = useStore((s) => s.tickets.connection?.status);
+  const mine = useStore((s) => s.tickets.mine);
   const openObservations = useStore((s) => s.improve.observations.filter((o) => o.status !== 'closed').length);
   const chevron = <ChevronRight size={14} className="nav-chevron" />;
   return (
@@ -75,17 +78,17 @@ function Navigation() {
         <SquareTerminal size={14} />
         <span className="item-title">Work</span>
       </button>
+      <button className="item nav-child" disabled={!projectId} title="Phase 1: tickets from Linear, honed before work starts" onClick={() => showSidebarList('tickets')}>
+        <span className="item-title">Tickets</span>
+        <span className="item-trail">
+          {!projectId || !linear ? null : linear !== 'connected' ? <span className="item-count">{linear === 'disconnected' ? 'Connect' : 'Check'}</span> : mine !== null ? <span className="item-count">{mine}</span> : null}
+          {chevron}
+        </span>
+      </button>
       <button className="item nav-child" disabled={!projectId} onClick={() => showSidebarList('sessions')}>
         <span className="item-title">Sessions</span>
         <span className="item-trail">
           <SessionSignal />
-          {chevron}
-        </span>
-      </button>
-      <button className="item nav-child" disabled={!projectId} onClick={() => showSidebarList('skills')}>
-        <span className="item-title">Skills</span>
-        <span className="item-trail">
-          {projectId ? <span className="item-count">{skills}</span> : null}
           {chevron}
         </span>
       </button>
@@ -98,6 +101,13 @@ function Navigation() {
         <Layers size={14} />
         <span className="item-title">System</span>
         <span className="item-trail">{chevron}</span>
+      </button>
+      <button className="item nav-child" disabled={!projectId} title="Skills, commands and agents: how work is done here" onClick={() => showSidebarList('skills')}>
+        <span className="item-title">Skills</span>
+        <span className="item-trail">
+          {projectId && skills !== undefined ? <span className="item-count">{skills}</span> : null}
+          {chevron}
+        </span>
       </button>
       <button className={`item ${workspace === 'improve' ? 'active' : ''}`} disabled={!projectId} title="Investigate observations and experiment with improvements" onClick={() => showSidebarList('improve')}>
         <Flag size={14} />
@@ -126,10 +136,13 @@ function SessionSignal({ dotOnly = false }: { dotOnly?: boolean }) {
   );
 }
 
-/** Work's lists: sessions, or the project's skills (which insert /name into the composer). */
+/** Work's session list. Tickets have their own workspace layout. */
 export function WorkSidebar() {
-  const list = useStore((s) => s.workList);
-  return <Sidebar>{list === 'skills' ? <SkillList /> : <SessionList />}</Sidebar>;
+  return (
+    <Sidebar>
+      <SessionList />
+    </Sidebar>
+  );
 }
 
 function SessionList() {
@@ -159,31 +172,6 @@ function SessionList() {
         ) : null}
       </section>
     </>
-  );
-}
-
-function SkillList() {
-  const projectId = useStore((s) => s.projectId);
-  const skills = useStore((s) => s.projectSkills);
-  const active = useStore((s) => s.activeSessionId);
-  if (!projectId) return null;
-  return (
-    <section>
-      <p className="section-label">Skills</p>
-      {skills.length === 0 ? <p className="sidebar-note">No skills in this project’s .claude folder.</p> : null}
-      {skills.map((k) => (
-        <button
-          key={k.name}
-          className="item"
-          title={`/${k.name}${k.description ? ` — ${k.description}` : ''}`}
-          disabled={!active}
-          onClick={() => window.dispatchEvent(new CustomEvent('factory:insert', { detail: `/${k.name} ` }))}
-        >
-          <Diamond size={13} />
-          <span className="item-title">{k.name}</span>
-        </button>
-      ))}
-    </section>
   );
 }
 

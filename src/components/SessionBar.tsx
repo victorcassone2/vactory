@@ -7,13 +7,14 @@ import { useState } from 'react';
 import { attentionOf, deriveStatus, isLive } from '../../shared/session';
 import { api } from '../lib/api';
 import { sessionTitle } from '../lib/format';
-import { presentStatus, toast, useStore } from '../lib/store';
+import { openTicket, presentStatus, toast, useStore } from '../lib/store';
 import { flag } from './Observation';
 
 export function SessionBar({ sessionId }: { sessionId: string }) {
   const state = useStore((s) => s.sessionStates[sessionId]);
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
   const listed = useStore((s) => s.sessions.find((x) => x.sessionId === sessionId));
+  const ticket = useStore((s) => s.tickets.links.find((l) => l.sessionId === sessionId));
   const [menu, setMenu] = useState(false);
 
   if (!state || !project) return <div className="session-bar" />;
@@ -24,6 +25,12 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
 
   return (
     <div className="session-bar">
+      {ticket ? (
+        <button className="ticket-chip" title={`Started from ${ticket.identifier}${ticket.skill ? ` with /${ticket.skill}` : ''}. Open the ticket`} onClick={() => openTicket(ticket.identifier)}>
+          {ticket.identifier} · {ticket.purpose === 'refine' ? 'Refine' : 'Work'}
+        </button>
+      ) : null}
+      <span className="spacer" />
       {/* Quiet while things are normal (running, done); shown when the session needs you. */}
       {p.tone === 'amber' || p.tone === 'red' ? <span className={`tag ${p.tone}`}>{p.label}</span> : null}
       <div className="menu-anchor">

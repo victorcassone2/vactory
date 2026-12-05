@@ -1,11 +1,11 @@
-import { ArrowUp, FileText, GitBranch, Paperclip, Square, X } from 'lucide-react';
+import { ArrowUp, GitBranch, Paperclip, Square } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ATTACHMENT_LIMITS } from '../../shared/attachments';
 import type { Command, SessionStatus } from '../../shared/session';
 import { api } from '../lib/api';
-import { formatBytes, readAttachment, toPayload, type Pending } from '../lib/attachments';
+import { toPayload } from '../lib/attachments';
 import { formatTokens } from '../lib/format';
 import { toast } from '../lib/store';
+import { AttachmentList, usePendingFiles } from './Attachments';
 
 export interface SkillOption {
   name: string;
@@ -46,53 +46,19 @@ export function Composer({
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [menuIndex, setMenuIndex] = useState(0);
-  const [files, setFiles] = useState<Pending[]>([]);
-  // Several files can be read in one drop; the ref sees each one added before React re-renders.
-  const filesRef = useRef<Pending[]>([]);
-  const updateFiles = (next: Pending[]) => {
-    filesRef.current = next;
-    setFiles(next);
-  };
-  const [reading, setReading] = useState(0);
+  const pending = usePendingFiles();
+  const { files, reading } = pending;
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const running = status === 'running' || status === 'starting' || status === 'waiting_permission' || status === 'waiting_input';
 
   useEffect(() => {
-    const onInsert = (e: Event) => {
-      const value = (e as CustomEvent<string>).detail;
-      setText(value);
-      requestAnimationFrame(() => {
-        ref.current?.focus();
-        ref.current?.setSelectionRange(value.length, value.length);
-      });
-    };
-    window.addEventListener('factory:insert', onInsert);
-    return () => window.removeEventListener('factory:insert', onInsert);
-  }, []);
-
-  useEffect(() => {
     ref.current?.focus();
   }, [sessionId]);
 
   async function addFiles(list: File[]) {
-    if (!list.length) return;
-    setReading((n) => n + list.length);
-    for (const file of list) {
-      try {
-        if (file.size === 0) throw new Error(`${file.name || 'The file'} is empty.`);
-        const p = await readAttachment(file);
-        const cur = filesRef.current;
-        if (cur.length >= ATTACHMENT_LIMITS.count) throw new Error(`At most ${ATTACHMENT_LIMITS.count} attachments per message.`);
-        if (cur.reduce((n, f) => n + f.bytes, 0) + p.bytes > ATTACHMENT_LIMITS.totalBytes) throw new Error(`Attachments can total at most ${formatBytes(ATTACHMENT_LIMITS.totalBytes)}.`);
-        updateFiles([...cur, p]);
-      } catch (err) {
-        toast((err as Error).message, 'error');
-      } finally {
-        setReading((n) => n - 1);
-      }
-    }
+    await pending.add(list);
     ref.current?.focus();
   }
 
@@ -151,7 +117,7 @@ export function Composer({
     try {
       await api(`/sessions/${sessionId}/messages`, { method: 'POST', body: { text: body, ...(files.length ? { attachments: files.map(toPayload) } : {}) } });
       setText('');
-      updateFiles([]);
+      pending.clear();
     } catch (err) {
       toast((err as Error).message, 'error');
     } finally {
@@ -205,26 +171,7 @@ export function Composer({
       ) : null}
       <div className={`composer ${dragging ? 'dropping' : ''}`}>
         {dragging ? <div className="drop-hint">Drop to attach images, PDFs or text files</div> : null}
-        {files.length || reading ? (
-          <ul className="attachments" aria-label="Attachments">
-            {files.map((f) => (
-              <li key={f.id} className="attachment" title={f.note ? `${f.name} (${f.note})` : f.name}>
-                {f.kind === 'image' ? <img src={`data:${f.mediaType};base64,${f.data}`} alt="" /> : <FileText size={16} />}
-                <span>
-                  <span className="attachment-name">{f.name}</span>
-                  <small>
-                    {f.kind === 'image' ? 'Image' : f.kind === 'pdf' ? 'PDF' : 'Text'} · {formatBytes(f.bytes)}
-                    {f.note ? ` · ${f.note}` : ''}
-                  </small>
-                </span>
-                <button className="icon-button" aria-label={`Remove ${f.name}`} onClick={() => updateFiles(filesRef.current.filter((x) => x.id !== f.id))}>
-                  <X size={12} />
-                </button>
-              </li>
-            ))}
-            {reading ? <li className="attachment reading">Reading…</li> : null}
-          </ul>
-        ) : null}
+        <AttachmentList files={files} reading={reading} onRemove={(f) => pending.remove(f.id)} />
         {command ? <p className="attachment-note">With attachments, /{command} reaches Claude as text: skills usually still run, built-in commands don’t.</p> : null}
         <textarea
           ref={ref}

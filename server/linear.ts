@@ -1,5 +1,5 @@
 /**
- * Linear issue links. Vactory never contacts Linear: it learns the workspace and team keys from Linear
+ * Linear issue links. This never contacts Linear: it learns the workspace and team keys from Linear
  * issue URLs that already appear in the person's Claude Code sessions (tool output from the Linear
  * integration, links they pasted), so "ENG-1368" in a reply can link to the issue. Reading is local.
  */

@@ -7,6 +7,8 @@ import type { LinearLinks } from './linear';
 import type { ServerMessage, SessionListItem } from '../../shared/api';
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
+import type { LinearConnection, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketSummary } from '../../shared/tickets';
+import type { Attachment } from '../../shared/attachments';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -20,7 +22,8 @@ const PERSISTED_TABS = new Set(['context', 'activity', 'changes', 'artifacts']);
 export type Workspace = 'work' | 'system' | 'improve';
 /** What the System map has selected: a category, the engine (effective configuration), outcomes, or the improvement loop. */
 export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
-export type WorkList = 'sessions' | 'skills';
+/** Work's lists. Tickets come first: they are the first phase of the work, before sessions. */
+export type WorkList = 'tickets' | 'sessions';
 
 /** Where this browser remembers which finished runs the person has seen. */
 const SEEN_KEY = 'factory.seen';
@@ -97,6 +100,28 @@ export interface AppState {
     creating: boolean;
     filter: 'open' | 'all';
   };
+  tickets: {
+    /** null until Vactory has asked the server. */
+    connection: LinearConnection | null;
+    scope: TicketScope;
+    query: string;
+    list: TicketSummary[];
+    more: boolean;
+    loading: boolean;
+    loaded: boolean;
+    /** Why the list could not be read; an unread list is never shown as empty. */
+    error: string | null;
+    /** How many open tickets are assigned to the person, once that list has been read. */
+    mine: number | null;
+    /** The identifier of the ticket on screen. */
+    selected: string | null;
+    /** Sessions started from tickets in this project. */
+    links: TicketSessionLink[];
+    /** Skills the person can start in this project. */
+    skills: TicketSkill[];
+  };
+  /** Skills offered to refine a ticket (a preference); null: suggested from their descriptions. */
+  ticketSkills: string[] | null;
 }
 
 let state: AppState = {
@@ -133,6 +158,8 @@ let state: AppState = {
   ...loadSidebar(),
   system: { inventory: null, effective: null, liveSession: null, loading: false, error: null, selection: null, artifactId: null, version: 0 },
   improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
+  tickets: { connection: null, scope: 'mine', query: '', list: [], more: false, loading: false, loaded: false, error: null, mine: null, selected: null, links: [], skills: [] },
+  ticketSkills: null,
 };
 const listeners = new Set<() => void>();
 
@@ -148,13 +175,14 @@ function loadSeen(): Record<string, string> {
 function loadSidebar(): Pick<AppState, 'sidebarNav' | 'workList'> {
   try {
     const v = JSON.parse(localStorage.getItem(SIDEBAR_KEY) ?? '{}');
-    return { sidebarNav: v.nav === true, workList: v.work === 'skills' ? 'skills' : 'sessions' };
+    return { sidebarNav: v.nav === true, workList: v.work === 'tickets' ? 'tickets' : 'sessions' };
   } catch {
     return { sidebarNav: false, workList: 'sessions' };
   }
 }
 
-const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
+/** The session is on screen: Work shows sessions (not tickets), this one is open, and the page is visible. */
+const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.workList !== 'tickets' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
 
 /** A run finished in this session since the person last had it open (in any project). */
 export function isUnread(s: AppState, sessionId: string): boolean {
@@ -335,6 +363,7 @@ export async function boot() {
     defaultPermissionMode: prefs.defaultPermissionMode ?? null,
     linearPref: prefs.linear === undefined ? 'auto' : prefs.linear,
     inspectorTab: prefs.inspectorTab ?? 'context',
+    ticketSkills: prefs.ticketSkills ?? null,
   });
   connect();
   if (projectId && projectId === hashProject) applyHash();
@@ -342,14 +371,16 @@ export async function boot() {
   // this only runs when the person edits the address or pastes a Vactory link into an open tab.
   window.addEventListener('hashchange', applyHash);
   void loadLinear();
+  void loadLinearConnection();
+  void loadTicketLinks();
   // Sessions also change outside Vactory (a terminal, another window): keep the list current while it is visible.
   setInterval(() => document.visibilityState === 'visible' && void refreshSessions(), 60_000);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refreshSessions());
 }
 
 /**
- * #work/<project>/<session>, #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>;
- * the older #<project>/<session> still works.
+ * #work/<project>/<session>, #work/<project>/tickets/<identifier>, #system/<project>/<selection>/<artifact>,
+ * #improve/<project>/<observation>; the older #<project>/<session> still works.
  */
 function readHash() {
   const parts = location.hash.slice(1).split('/').map(decodeURIComponent);
@@ -363,7 +394,13 @@ function applyHash() {
   const h = readHash();
   if (!h.projectId || !state.projects.some((p) => p.id === h.projectId)) return writeHash();
   if (h.projectId !== state.projectId) selectProject(h.projectId);
-  if (h.workspace === 'work' && h.a !== state.activeSessionId) openSession(h.a);
+  if (h.workspace === 'work' && h.a === 'tickets') {
+    setSidebar({ workList: 'tickets' });
+    setTickets({ selected: h.b });
+  } else if (h.workspace === 'work') {
+    if (state.workList === 'tickets') setSidebar({ workList: 'sessions' });
+    if (h.a !== state.activeSessionId) openSession(h.a);
+  }
   if (h.workspace === 'system') setState((s) => ({ system: { ...s.system, selection: h.a as SystemSelection | null, artifactId: h.a ? h.b : null } }));
   if (h.workspace === 'improve') setState((s) => ({ improve: { ...s.improve, selectedId: h.a, creating: false } }));
   setWorkspace(h.workspace);
@@ -410,8 +447,11 @@ export function selectProject(projectId: string) {
     inspectorOpen: false,
     system: { ...s.system, inventory: null, effective: null, selection: null, artifactId: null, error: null },
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
+    // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
+    tickets: { ...s.tickets, links: [], skills: [] },
   }));
   writeHash();
+  void loadTicketLinks(); // a session's link to its ticket shows in Work, not only under Tickets
   if (state.workspace === 'system') void loadSystem();
   if (state.workspace === 'improve') void loadImprove();
   savePreferences({ lastProjectId: projectId });
@@ -508,7 +548,9 @@ export function writeHash() {
       ? `#system/${s.projectId}${seg(s.system.selection)}${s.system.selection ? seg(s.system.artifactId) : ''}`
       : s.workspace === 'improve'
         ? `#improve/${s.projectId}${seg(s.improve.selectedId)}`
-        : `#work/${s.projectId}${seg(s.activeSessionId)}`;
+        : s.workList === 'tickets'
+          ? `#work/${s.projectId}/tickets${seg(s.tickets.selected)}`
+          : `#work/${s.projectId}${seg(s.activeSessionId)}`;
   history.replaceState(null, '', hash);
 }
 
@@ -517,14 +559,22 @@ function setSidebar(patch: Partial<Pick<AppState, 'sidebarNav' | 'workList'>>) {
   localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ nav: state.sidebarNav, work: state.workList }));
 }
 
+function setTickets(patch: Partial<AppState['tickets']>) {
+  setState((s) => ({ tickets: { ...s.tickets, ...patch } }));
+}
+
 /** Back to the sidebar's navigation; what the main area shows stays as it is. */
 export function showSidebarNav() {
   setSidebar({ sidebarNav: true });
 }
 
-/** Opens a list in the sidebar, in the workspace it belongs to. */
-export function showSidebarList(list: WorkList | 'system' | 'improve') {
-  if (list === 'system' || list === 'improve') {
+/** Opens a list in the sidebar, in the workspace it belongs to. Skills are part of System: its Procedures. */
+export function showSidebarList(list: WorkList | 'system' | 'skills' | 'improve') {
+  if (list === 'skills') {
+    setSidebar({ sidebarNav: false });
+    selectSystem('procedures');
+    setWorkspace('system');
+  } else if (list === 'system' || list === 'improve') {
     setSidebar({ sidebarNav: false });
     setWorkspace(list);
   } else {
@@ -644,4 +694,107 @@ export async function investigateObservation(id: string) {
   const { sessionId } = await api<{ sessionId: string }>(`/projects/${state.projectId}/improve/observations/${id}/investigate`, { method: 'POST' });
   void loadImprove();
   await goToSession(sessionId);
+}
+
+// ------------------------------------------------------------------ tickets (phase 1 of the work)
+
+export async function loadLinearConnection(refresh = false): Promise<LinearConnection> {
+  const connection = await api<LinearConnection>(`/linear/connection${refresh ? '?refresh=1' : ''}`).catch((err: Error) => ({ status: 'unreachable' as const, error: err.message }));
+  setTickets({ connection });
+  return connection;
+}
+
+export async function connectLinear(apiKey: string) {
+  const connection = await api<LinearConnection>('/linear/connection', { method: 'PUT', body: { apiKey } });
+  setTickets({ connection, loaded: false, error: null });
+  void loadTickets();
+}
+
+export async function disconnectLinear() {
+  await api('/linear/connection', { method: 'DELETE' });
+  setTickets({ connection: { status: 'disconnected' }, list: [], more: false, loaded: false, error: null, mine: null });
+}
+
+let ticketsRequest = 0;
+/** The list for the current scope and search. Only the latest request's answer is shown. */
+export async function loadTickets() {
+  const n = ++ticketsRequest;
+  const { scope, query } = state.tickets;
+  setTickets({ loading: true });
+  try {
+    const r = await api<TicketList>(`/tickets?scope=${scope}&q=${encodeURIComponent(query.trim())}`);
+    if (n !== ticketsRequest) return;
+    setTickets({ list: r.tickets, more: r.more, loading: false, loaded: true, error: null, ...(scope === 'mine' && !query.trim() ? { mine: r.tickets.length } : {}) });
+  } catch (err) {
+    if (n !== ticketsRequest) return;
+    setTickets({ loading: false, error: (err as Error).message });
+    // A refused key or an unreachable Linear shows as the connection's state.
+    void loadLinearConnection();
+  }
+}
+
+export function setTicketFilter(patch: Partial<Pick<AppState['tickets'], 'scope' | 'query'>>) {
+  setTickets(patch);
+  void loadTickets();
+}
+
+export function selectTicket(identifier: string | null) {
+  setTickets({ selected: identifier });
+  writeHash();
+}
+
+/** Shows a ticket in Work's Tickets list, e.g. from a session started from it. */
+export function openTicket(identifier: string) {
+  setTickets({ selected: identifier });
+  showSidebarList('tickets');
+}
+
+/** Keeps the list row in step with a ticket just read or changed. */
+export function upsertTicket(t: TicketDetail | TicketSummary) {
+  setState((s) => {
+    const i = s.tickets.list.findIndex((x) => x.id === t.id);
+    if (i < 0) return {};
+    const list = [...s.tickets.list];
+    list[i] = { ...list[i], ...pickSummary(t) };
+    return { tickets: { ...s.tickets, list } };
+  });
+}
+
+function pickSummary(t: TicketSummary): TicketSummary {
+  const { id, identifier, title, url, state: st, priority, priorityLabel, assignee, team, project, labels, updatedAt } = t;
+  return { id, identifier, title, url, state: st, priority, priorityLabel, assignee, team, project, labels, updatedAt };
+}
+
+export async function loadTicketLinks() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const links = await api<TicketSessionLink[]>(`/projects/${projectId}/tickets/sessions`).catch(() => null);
+  if (links && state.projectId === projectId) setTickets({ links });
+}
+
+export async function loadTicketSkills() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const skills = await api<TicketSkill[]>(`/projects/${projectId}/tickets/skills`).catch(() => null);
+  if (skills && state.projectId === projectId) setTickets({ skills });
+}
+
+export async function setTicketSkills(names: string[]) {
+  await api('/preferences', { method: 'PUT', body: { ticketSkills: names } });
+  setState({ ticketSkills: names });
+}
+
+async function started(link: TicketSessionLink) {
+  setTickets({ links: [link, ...state.tickets.links] });
+  await goToSession(link.sessionId);
+}
+
+/** Refine with a skill: a separate session, in plan mode, opened in Work. */
+export async function refineTicket(identifier: string, skill: string) {
+  await started(await api<TicketSessionLink>(`/projects/${state.projectId}/tickets/${encodeURIComponent(identifier)}/refine`, { method: 'POST', body: { skill } }));
+}
+
+/** The handoff into development: a session tied to the ticket, with the person's notes and files. */
+export async function startTicketWork(identifier: string, input: { notes: string; skill?: string; mode?: string; attachments: Attachment[]; ticketImages: number }) {
+  await started(await api<TicketSessionLink>(`/projects/${state.projectId}/tickets/${encodeURIComponent(identifier)}/work`, { method: 'POST', body: input }));
 }

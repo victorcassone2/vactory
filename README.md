@@ -10,11 +10,11 @@ Vactory has three workspaces per project, chosen in the sidebar's navigation:
 
 | Workspace | Question it answers |
 | --- | --- |
-| **Work** | What is Claude Code doing now, and what needs me? (sessions, permissions, questions, activity, changes) |
+| **Work** | What goes into the work, what is Claude Code doing now, and what needs me? (tickets, sessions, permissions, questions, activity, changes) |
 | **System** | What shapes how Claude Code works here? (CLAUDE.md, rules, skills, hooks, permissions, MCP servers, specs, verification) |
 | **Improve** | What went wrong or felt wasteful, why, and did a change to the system actually help? |
 
-The navigation lists **Work**, with its **Sessions** and **Skills** under it, then **System** and **Improve**. Choosing one of those replaces the navigation with that list (the session list, the project's skills, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
+The navigation lists **Work**, with its **Tickets** and **Sessions** under it, then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
 
 Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you and a blue count of runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
 
@@ -56,9 +56,11 @@ Stopping Vactory (Ctrl+C) stops its Claude Code processes gracefully. Conversati
 **Start sessions in**: the permission mode Vactory starts or resumes Claude Code in, unless you choose a mode for that session in the composer. The default, *Claude Code’s own setting*, passes no flag, so your settings decide exactly as in a terminal. The setting is stored in `~/.factory/preferences.json` (`defaultPermissionMode`) and never changes Claude Code's settings. `bypassPermissions` is not accepted.
 
 **Linear issue links**: issue keys such as `ENG-1368` in replies and in your own messages link to the issue in Linear, opening in your browser.
-- **Automatic (default):** Vactory finds your workspace and team keys in the Linear issue URLs that already appear in your recent Claude Code sessions. It reads those files locally and never contacts Linear.
+- **Automatic (default):** Vactory finds your workspace and team keys in the Linear issue URLs that already appear in your recent Claude Code sessions. It reads those files locally, without contacting Linear.
 - **Your own:** you can set the workspace and team keys yourself, or turn links off.
 - **What is linked:** only keys of those teams, so text like `UTF-8` stays plain. Code and existing links are left alone. The setting is stored as `linear` in `preferences.json`.
+
+**Linear tickets**: whether Work › Tickets is connected to Linear, as whom, and **Disconnect**, which removes the API key from your keychain. See [Tickets](#tickets).
 
 `npm install` uses `legacy-peer-deps` (see `.npmrc`). npm 10.9 crashes while resolving vitest's optional peer dependencies, and every peer this project needs is a direct dependency anyway.
 
@@ -74,6 +76,7 @@ Stopping Vactory (Ctrl+C) stops its Claude Code processes gracefully. Conversati
 │                                                          ├─ JSONL event source        │
 │                                                          ├─ SystemService (read-only) │
 │                                                          ├─ ImproveStore              │
+│                                                          ├─ TicketStore, LinearClient ──▶ api.linear.app
 │                                                          └─ ClaudeCodeAdapter ──┐     │
 └─────────────────────────────────────────────────────────────────────────────────│─────┘
                                                       stdin/stdout (stream-json)  │
@@ -91,6 +94,7 @@ The System workspace reads Layer 2 and asks Layer 1 what is in effect. It never 
 shared/      protocol.ts  visualization protocol v1 (Zod schemas, types, reducer); no React
              session.ts   normalized session events, state reducer, status derivation
              system.ts    production-system categories, labels, observation vocabulary
+             tickets.ts   tickets, the Linear connection, sessions started from tickets
              api.ts       WebSocket message types
 server/      claude/      adapter interface, stream-json adapter, transcript reader, live-session check
              sessions.ts  SessionManager: one Claude Code process per session, state, broadcast
@@ -99,17 +103,21 @@ server/      claude/      adapter interface, stream-json adapter, transcript rea
                           detail.ts (relationships, procedures, observed use), prompts.ts
              systemApi.ts System and Improve endpoints
              improve.ts   ImproveStore: observations, experiments, linked sessions per project
+             linearClient.ts  Linear's API (tickets, descriptions, uploads, images); secrets.ts (keychain)
+             ticketsApi.ts, ticketPrompts.ts, tickets.ts (TicketStore: sessions started from tickets)
              jsonlSource.ts, git.ts, files.ts, skills.ts, store.ts
              security.ts, paths.ts, api.ts, ws.ts, app.ts, index.ts
 src/         React UI: Work (sidebar, conversation, composer, inspector, visual primitives),
+             components/tickets/ (list, ticket, description editor, refine, start work),
              components/system/ (map, artifact inspector), components/improve/ (inbox, records)
 scripts/     emit-sample-events.mjs
-test/        unit, adapter/manager (fake CLI), security, shutdown, system/improve, integration (real CLI)
+test/        unit, adapter/manager (fake CLI), security, shutdown, system/improve, tickets (fake Linear),
+             integration (real CLI; Linear's schema)
 ```
 
 The server and browser share one reducer (`shared/session.ts`). The server keeps the authoritative state; a browser gets a snapshot, then the same events. Status is always derived from events, never set by hand.
 
-The URL names what is on screen (`#work/<project>/<session>`, `#system/<project>/<category>/<artifact>`, `#improve/<project>/<observation>`), so a refresh or a pasted link returns to the same place.
+The URL names what is on screen (`#work/<project>/<session>`, `#work/<project>/tickets/<ENG-123>`, `#system/<project>/<category>/<artifact>`, `#improve/<project>/<observation>`), so a refresh or a pasted link returns to the same place.
 
 ---
 
@@ -259,9 +267,29 @@ In the conversation, each run of tool calls is one quiet line. While Claude work
 
 ---
 
+## Tickets
+
+**Work › Tickets** is the first phase of the work: a ticket is what goes into the factory. You hone it until it is ready, by hand or with a skill, then start work on it in a session that stays tied to it. Later phases will follow the same pattern: each session started from a ticket records which phase it served.
+
+**Connecting.** Tickets come from Linear. Until it is connected, Tickets shows how: create a personal API key in Linear (*Settings › Security & access*) with read and write access, and paste it. Vactory checks the key with Linear before keeping it, in your macOS login keychain as "Vactory Linear API key". It is never written to Vactory's files and never sent to the browser. The sidebar shows whether Linear is connected and as which workspace; if Linear later refuses the key (revoked) or cannot be reached, it says so and offers the same path. **Disconnect** is in Vactory settings.
+
+**The list.** Open tickets (not completed or canceled), most recently updated first: **Mine** (assigned to you, the default) or **Unassigned**. Search matches the ticket's content; an identifier such as `ENG-123` finds that ticket wherever it is. At most 50 are listed; search to find others. A ticket whose sessions in this project include work says *work started*; one with only refining sessions says *refining*.
+
+**A ticket** shows its status, priority, assignee, labels, project, parent and sub-issues, the description and the comments. **Assign to me** takes an unassigned ticket; if someone took it meanwhile, Vactory says so and leaves it with them. Images uploaded to Linear are shown in place: Vactory fetches them with your key, only from `uploads.linear.app`.
+
+**Editing the description.** *Edit* opens the Markdown with a preview. Paste, drop or add images: each is uploaded to Linear and inserted where the cursor is. The edit is kept in this browser until you save or discard it. **Save to Linear** writes it only if Linear's description is still the one you started from. If it changed meanwhile, for example a teammate or a refining session updated it, nothing is overwritten: you see Linear's version and choose **Replace it with mine** or **Discard mine**.
+
+**Refine with a skill.** Each button starts a separate session, in Plan mode, whose first message is `/<skill> ENG-123` with the ticket, asking Claude to review it (gaps, contradictions, questions only product can answer), check it against the code, and propose an improved description in full. Claude is told not to change files or the Linear issue unless you ask. The buttons are skills you can start in this project. Until you **Choose skills**, those whose name or description mentions tickets, specs or Linear are suggested. The choice is saved as `ticketSkills` in `preferences.json`.
+
+**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The new session's first message is the ticket as Linear has it at that moment, plus your notes, with the files attached. Images in the description are attached too, unless you remove them, so Claude sees them even without the Linear integration. The skill and mode you chose last are remembered in this browser.
+
+**Tied back.** A session started from a ticket shows the ticket's key in the top bar (*ENG-123 · Refine* or *· Work*); click it to return to the ticket. The ticket lists its sessions with their live status. When one of them finishes a turn, the ticket is read from Linear again, in case Claude updated it.
+
+---
+
 ## System workspace
 
-A read-only view of the production system: everything that shapes what Claude Code does in this project.
+A read-only view of the production system: everything that shapes what Claude Code does in this project. **Skills** in the navigation opens it on Procedures, where your skills, commands and agents are listed with who can start each one. To run a skill, type `/` in the message box.
 
 **The map** is conceptual: intent and specs flow through Claude Code into verification and outcomes, shaped by instructions, procedures, constraints, capabilities and interventions, and Improve feeds changes back into the system. Numbers count discovered artifacts. Arrows show the role each kind plays, never dependencies found in your files. Select a node to list its artifacts.
 
@@ -344,7 +372,8 @@ System and Improve link both ways: an artifact lists its observations, experimen
 - Git runs with fixed arguments, and fsmonitor, external diff and textconv are disabled.
 - Markdown renders without raw HTML, and remote images become links, so nothing is fetched from outside.
 - Attachments go straight to Claude Code as content blocks; Vactory writes nothing to disk and changes no permissions. The server checks each file's type against its leading bytes and enforces the size limits. Only the message route accepts a large body (45 MB); every other request is limited to 1 MB. Conversations keep attachment names, never contents.
-- No telemetry, no tokens stored. Vactory's files are created with mode `600`.
+- No telemetry. Vactory's own files hold no tokens and are created with mode `600`.
+- **Linear.** The API key you give Tickets is kept in your macOS login keychain. It is written through `security`'s standard input, so it never appears in a process list, and checked with Linear before it is kept. It is sent only to `api.linear.app` and `uploads.linear.app`. When Linear redirects an image to storage, the redirect is followed without the key. The page never receives the key. Images are fetched for the page only from `uploads.linear.app`, and only PNG, JPEG, GIF or WebP, judged by their leading bytes. Uploads are checked the same way.
 
 ---
 
@@ -352,7 +381,7 @@ System and Improve link both ways: an artifact lists its observations, experimen
 
 ```sh
 npm test                  # unit, protocol, state, security, path, adapter, manager, shutdown, system/improve (fake CLI)
-npm run test:integration  # real Claude Code in a throwaway repo — uses your subscription
+npm run test:integration  # real Claude Code in a throwaway repo — uses your subscription; Linear's live schema
 npm run typecheck
 ```
 
@@ -374,6 +403,16 @@ The fake CLI (`test/fake-claude.mjs`) speaks the same protocol observed from Cla
 - observations and experiments persist
 - both Claude actions start Plan-mode sessions
 - Flag observation reaches the inbox
+
+`test/tickets.test.ts` uses a stand-in for Linear (`test/fake-linear.ts`) and checks that:
+- a key Linear refuses is never kept, and the key never reaches the page or any host but Linear's
+- Mine and Unassigned ask Linear for the right tickets, and an identifier finds a ticket anywhere
+- a description that changed in Linear after editing began is never overwritten
+- a ticket someone else holds is never taken
+- refining starts a Plan-mode session with the skill and the ticket; starting work carries the notes, files and mode; both are linked to the ticket
+- the keychain stores, replaces and removes the key (in a throwaway keychain)
+
+The integration suite also sends each of Vactory's Linear requests to Linear without credentials. Linear validates a request before it checks authentication, so this catches a request that no longer matches Linear's schema without reading or changing anything.
 
 The integration suite runs against the real CLI:
 - new session and streaming
@@ -408,6 +447,7 @@ The integration suite runs against the real CLI:
 `~/.factory/` (or `$FACTORY_HOME`) contains:
 - `projects.json` and `preferences.json`
 - `improve/<project-id>.json`: observations, experiments and linked investigation sessions. Flags in an older `observations.jsonl` are imported once and the file is left in place.
+- `tickets/<project-id>.json`: which sessions were started from which ticket, and why (refine or work). Tickets themselves stay in Linear.
 - `decisions.jsonl`
 - `events/*.jsonl`
 
@@ -423,6 +463,7 @@ Conversations are never stored there.
 - **Concurrent use.** Vactory refuses to resume a session another process has open. It cannot stop a terminal from resuming a session Vactory currently has running.
 - **Other control requests.** Vactory registers no SDK hooks or MCP servers. Other control requests from the CLI (MCP elicitation, hook callbacks) are answered with an error, so those interactions are not available in Vactory yet.
 - **Composer.** Model and effort follow your Claude Code settings and aren't selectable in the UI.
+- **Tickets.** Only Linear, with a personal API key. The list shows at most 50 tickets; search finds others. What search matches is Linear's own `searchableContent`. Sessions are linked to tickets per project, so a ticket lists the sessions started from it in the current project.
 - **Attachments.** Only images (PNG, JPEG, GIF, WebP), PDFs and UTF-8 text files can be attached. Other formats (Word, Excel, archives, HEIC) are refused with a message; export them to PDF or text first. A browser never reveals a dropped file's path, so Vactory sends file contents rather than a path the way the terminal does. When a message with attachments starts with `/command`, Claude Code receives it as text, not as a command: Claude usually still runs a skill, but built-in commands such as `/compact` do not run.
 - **Edit attribution.** "Edited by Claude in this session" comes from Edit/Write tool calls only; shell commands that change files aren't attributed.
 - **Design reference.** The UI follows `factory-macos-mockup.html` (its light palette exactly, plus a derived dark theme that follows the system setting). Two mockup elements are deliberately left out because the requirements rule them out: the hard-coded stage stepper (Specification › Implementation › Verification › Review) and large pass/fail metric numbers. Checklists show a thin pass/fail bar instead.

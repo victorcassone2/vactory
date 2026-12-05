@@ -1,6 +1,21 @@
 import { ChevronDown, PanelRight, Settings } from 'lucide-react';
 import { useState } from 'react';
-import { loadLinear, needsYou, removeProject, selectProject, setDefaultPermissionMode, setInspector, setLinearPref, setState, toast, unreadCount, useStore, type AppState } from '../lib/store';
+import {
+  disconnectLinear,
+  loadLinear,
+  needsYou,
+  removeProject,
+  selectProject,
+  setDefaultPermissionMode,
+  setInspector,
+  setLinearPref,
+  setState,
+  showSidebarList,
+  toast,
+  unreadCount,
+  useStore,
+  type AppState,
+} from '../lib/store';
 import { MODES } from './Composer';
 import { SessionBar } from './SessionBar';
 
@@ -10,6 +25,9 @@ export function Header() {
   const sessionId = useStore((s) => s.activeSessionId);
   const inspectorOpen = useStore((s) => s.inspectorOpen);
   const workspace = useStore((s) => s.workspace);
+  const workList = useStore((s) => s.workList);
+  // The open session is on screen in Work, unless Work shows tickets.
+  const showingSession = workspace === 'work' && workList !== 'tickets' && !!sessionId;
   // The sidebar signals this project's sessions; the picker signals the others'.
   const elsewhere = useStore((s) => {
     const tones = s.projects.filter((p) => p.id !== s.projectId).map((p) => projectSignal(s, p.id));
@@ -72,9 +90,9 @@ export function Header() {
           </ul>
         ) : null}
       </div>
-      {workspace === 'work' && sessionId ? (
+      {showingSession ? (
         <>
-          <SessionBar key={sessionId} sessionId={sessionId} />
+          <SessionBar key={sessionId} sessionId={sessionId!} />
         </>
       ) : (
         <div className="spacer" />
@@ -85,7 +103,7 @@ export function Header() {
       <button
         className="secondary inspect-btn"
         aria-pressed={inspectorOpen}
-        disabled={!sessionId || workspace !== 'work'}
+        disabled={!showingSession}
         title="Toggle inspector"
         onClick={() => setInspector({ inspectorOpen: !inspectorOpen })}
       >
@@ -143,6 +161,7 @@ function SettingsSheet() {
           sessions are not changed. Bypassing permissions is never offered.
         </p>
         <LinearSetting />
+        <LinearConnectionSetting close={close} />
         <div className="sheet-actions">
           <button className="primary" onClick={close}>
             Done
@@ -219,12 +238,56 @@ function LinearSetting() {
               : ''}
         {mode === 'auto' ? (
           <>
-            Found in Linear links in your recent Claude Code sessions, read locally; Vactory never contacts Linear.{' '}
+            Found in Linear links in your recent Claude Code sessions, read locally without contacting Linear.{' '}
             <button className="link" onClick={() => void loadLinear(true)}>
               Look again
             </button>
           </>
         ) : null}
+      </p>
+    </div>
+  );
+}
+
+/** Work › Tickets reads and updates Linear with the person's API key, kept in the macOS keychain. */
+function LinearConnectionSetting({ close }: { close: () => void }) {
+  const conn = useStore((s) => s.tickets.connection);
+  const [busy, setBusy] = useState(false);
+  const connected = conn?.status === 'connected';
+  return (
+    <div className="setting-block">
+      <div className="setting">
+        <span className="setting-label">Linear tickets</span>
+        {conn && conn.status !== 'disconnected' ? (
+          <button
+            className="secondary bordered"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              await disconnectLinear().then(
+                () => toast('Disconnected. The API key was removed from your keychain.'),
+                (err) => toast(err.message, 'error'),
+              );
+              setBusy(false);
+            }}
+          >
+            Disconnect
+          </button>
+        ) : (
+          <button className="secondary bordered" onClick={() => (close(), showSidebarList('tickets'))}>
+            Connect…
+          </button>
+        )}
+      </div>
+      <p className="sheet-hint">
+        {connected
+          ? `Connected to ${conn.organization?.name ?? 'Linear'} as ${conn.viewer?.name ?? 'you'}. `
+          : conn?.status === 'rejected'
+            ? 'Linear no longer accepts the saved API key. '
+            : conn?.status === 'unreachable'
+              ? `${conn.error ?? 'Linear could not be reached.'} `
+              : 'Not connected. '}
+        Tickets under Work read and update your Linear tickets with a personal API key, kept in your macOS login keychain. Disconnect removes it.
       </p>
     </div>
   );

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ATTACHMENT_LIMITS, attachmentBytes, base64Bytes, IMAGE_TYPES, type Attachment } from '../shared/attachments';
+import { ATTACHMENT_LIMITS, attachmentBytes, base64Bytes, IMAGE_TYPES, type Attachment, type ImageType } from '../shared/attachments';
 import { badRequest } from './errors';
 
 const name = z.string().trim().min(1).max(255);
@@ -20,6 +20,11 @@ const MAGIC: Record<string, (b: Buffer) => boolean> = {
   'image/webp': (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
   'application/pdf': (b) => b.subarray(0, 5).toString('latin1') === '%PDF-',
 };
+
+/** Which supported image type these bytes are, judged by their leading bytes alone. */
+export function sniffImage(b: Buffer): ImageType | null {
+  return IMAGE_TYPES.find((t) => MAGIC[t](b)) ?? null;
+}
 
 /** Checks sizes and content types; the browser checks too, but the server never relies on it. */
 export function checkAttachments(list: Attachment[]): Attachment[] {

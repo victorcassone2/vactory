@@ -37,6 +37,8 @@ export const Preferences = z
       ])
       .nullable()
       .optional(),
+    /** Skills offered as buttons to refine a ticket. Absent: suggested from the skills' descriptions. */
+    ticketSkills: z.array(z.string().regex(/^[\w:.-]{1,100}$/)).max(50).optional(),
   })
   .strict();
 export type Preferences = z.infer<typeof Preferences>;

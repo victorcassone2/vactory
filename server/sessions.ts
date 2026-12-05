@@ -431,11 +431,11 @@ export class SessionManager {
     return [...this.entries.values()].filter((e) => e.project.id === projectId).map((e) => e.state);
   }
 
-  /** Starts a new session with a first message, in a mode chosen for this session (e.g. plan). */
-  async startWith(project: Project, text: string, mode?: PermissionMode): Promise<string> {
+  /** Starts a new session with a first message (and files), in a mode chosen for this session (e.g. plan). */
+  async startWith(project: Project, text: string, mode?: PermissionMode, attachments: Attachment[] = []): Promise<string> {
     const sessionId = this.create(project);
     if (mode) this.setPermissionMode(sessionId, mode);
-    await this.send(sessionId, text);
+    await this.send(sessionId, text, attachments);
     return sessionId;
   }
 

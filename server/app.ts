@@ -11,17 +11,22 @@ import type { ClaudeCodeAdapter } from './claude/adapter';
 import { StreamJsonAdapter } from './claude/streamJsonAdapter';
 import { JsonlEventSource } from './jsonlSource';
 import { ImproveStore } from './improve';
+import { LinearClient } from './linearClient';
+import { KeychainSecret, type SecretStore } from './secrets';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
 import { Store } from './store';
 import { createSystemApi, SystemService } from './systemApi';
+import { TicketStore } from './tickets';
+import { createTicketsApi } from './ticketsApi';
 import { attachWebSocket } from './ws';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const smallJson = express.json({ limit: '1mb' });
 const largeJson = express.json({ limit: '45mb' }); // ATTACHMENT_LIMITS.totalBytes as base64, plus text
-const MESSAGE_ROUTE = /^\/sessions\/[^/]+\/messages$/;
+/** Routes that carry files: messages and starting work (attachments), and images uploaded to Linear. */
+const LARGE_ROUTES = [/^\/sessions\/[^/]+\/messages$/, /^\/projects\/[^/]+\/tickets\/[^/]+\/work$/, /^\/tickets\/uploads$/];
 
 export interface FactoryOptions {
   port: number;
@@ -31,6 +36,8 @@ export interface FactoryOptions {
   adapter?: ClaudeCodeAdapter;
   /** Serve no UI (used by tests that only exercise the API). */
   apiOnly?: boolean;
+  /** Where the Linear API key is kept (default: the login keychain) and how Linear is reached (tests). */
+  linear?: { secret?: SecretStore; fetch?: typeof fetch };
 }
 
 export function claudeVersion(path = process.env.FACTORY_CLAUDE_PATH || 'claude'): Promise<string | null> {
@@ -57,6 +64,8 @@ export async function createFactory(o: FactoryOptions) {
   const store = new Store(o.home);
   await store.load();
   const improve = new ImproveStore(o.home);
+  const tickets = new TicketStore(o.home);
+  const linear = new LinearClient(o.linear?.secret ?? new KeychainSecret('Vactory Linear API key', 'linear'), o.linear?.fetch);
   const system = new SystemService();
   const adapter = o.adapter ?? new StreamJsonAdapter();
   const manager: SessionManager = new SessionManager(adapter, {
@@ -79,9 +88,10 @@ export async function createFactory(o: FactoryOptions) {
   app.use(
     '/api',
     apiGuard(token),
-    // Messages may carry attachments (base64); every other request stays small.
-    (req: express.Request, res: express.Response, next: express.NextFunction) => (MESSAGE_ROUTE.test(req.path) ? largeJson : smallJson)(req, res, next),
+    // Requests that carry files (base64) may be large; every other request stays small.
+    (req: express.Request, res: express.Response, next: express.NextFunction) => (LARGE_ROUTES.some((r) => r.test(req.path)) ? largeJson : smallJson)(req, res, next),
     createSystemApi({ store, manager, improve, adapter, system }),
+    createTicketsApi({ store, manager, linear, tickets, system }),
     createApi({ store, manager, improve, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).

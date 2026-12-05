@@ -3,6 +3,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { Header } from './components/Header';
 import { ImproveWorkspace } from './components/improve/ImproveWorkspace';
 import { SystemWorkspace } from './components/system/SystemWorkspace';
+import { TicketsWorkspace } from './components/tickets/TicketsWorkspace';
 import { Inspector } from './components/Inspector';
 import { ObservationDialog } from './components/Observation';
 import { SessionView } from './components/SessionView';
@@ -19,6 +20,7 @@ export function App() {
   const inspectorWidth = useStore((s) => s.inspectorWidth);
   const toastMsg = useStore((s) => s.toast);
   const workspace = useStore((s) => s.workspace);
+  const workList = useStore((s) => s.workList);
   const [bootError, setBootError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -51,6 +53,8 @@ export function App() {
         <SystemWorkspace />
       ) : workspace === 'improve' && projectId ? (
         <ImproveWorkspace />
+      ) : workList === 'tickets' && projectId ? (
+        <TicketsWorkspace />
       ) : (
       <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
         <WorkSidebar />

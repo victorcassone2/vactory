@@ -5,13 +5,14 @@
  */
 import { ATTACHMENT_LIMITS, IMAGE_TYPES, type Attachment, type ImageType } from '../../shared/attachments';
 
-export type Pending = Attachment & { id: string; bytes: number; note?: string };
+/** `source`: where it came from when not from the person's own files, e.g. an image in a ticket's description. */
+export type Pending = Attachment & { id: string; bytes: number; note?: string; source?: string };
 
 const MB = 1024 * 1024;
 const fmt = (n: number) => (n < 1024 ? `${n} B` : n < MB ? `${Math.round(n / 1024)} KB` : `${(n / MB).toFixed(1)} MB`);
 export { fmt as formatBytes };
 
-function toBase64(buf: ArrayBuffer): string {
+export function toBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let s = '';
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));

@@ -1,14 +1,17 @@
 /**
  * Safe Markdown: no raw HTML (react-markdown escapes it), links sanitized by
  * react-markdown's default URL transform and opened outside Vactory, and
- * images rendered as links so nothing is fetched from remote hosts.
+ * images rendered as links so nothing is fetched from remote hosts. A ticket's
+ * description may show images uploaded to Linear, which Vactory itself fetches.
  */
-import { createContext, memo, useContext, useMemo } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useState } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import remarkGfm from 'remark-gfm';
 import type { PluggableList } from 'unified';
+import { LINEAR_UPLOAD_PREFIX } from '../../shared/tickets';
 import { remarkLinearLinks } from '../lib/linear';
+import { linearImage } from '../lib/linearImages';
 import { useStore } from '../lib/store';
 import { MermaidDiagram } from './Mermaid';
 
@@ -34,14 +37,45 @@ const components: Components = {
       {children}
     </a>
   ),
-  img: ({ src, alt }) => (
-    <a className="md-image-link" href={typeof src === 'string' ? src : undefined} target="_blank" rel="noopener noreferrer nofollow">
-      {alt || 'image'}
-    </a>
-  ),
+  img: ({ src, alt }) => <ImageLink src={typeof src === 'string' ? src : undefined} alt={alt} />,
 };
 
-export const Markdown = memo(function Markdown({ text: raw, className, writing = false }: { text: string; className?: string; writing?: boolean }) {
+function ImageLink({ src, alt, title }: { src?: string; alt?: string; title?: string }) {
+  return (
+    <a className="md-image-link" href={src} target="_blank" rel="noopener noreferrer nofollow" title={title}>
+      {alt || 'image'}
+    </a>
+  );
+}
+
+/** An image uploaded to Linear, fetched through Vactory; anything else stays a link. */
+function LinearImage({ src, alt }: { src?: string; alt?: string }) {
+  const ok = !!src && src.startsWith(LINEAR_UPLOAD_PREFIX);
+  const [data, setData] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!ok) return;
+    let alive = true;
+    linearImage(src!).then(
+      (r) => alive && setData(`data:${r.mediaType};base64,${r.data}`),
+      (e: Error) => alive && setError(e.message),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [src, ok]);
+  if (!ok || error) return <ImageLink src={src} alt={alt} title={error ?? undefined} />;
+  if (!data) return <span className="linear-image loading">{alt || 'Image'}…</span>;
+  return (
+    <a href={src} target="_blank" rel="noopener noreferrer nofollow" title="Open in Linear">
+      <img className="linear-image" src={data} alt={alt ?? ''} />
+    </a>
+  );
+}
+
+const ticketComponents: Components = { ...components, img: ({ src, alt }) => <LinearImage src={typeof src === 'string' ? src : undefined} alt={alt} /> };
+
+export const Markdown = memo(function Markdown({ text: raw, className, writing = false, linearImages = false }: { text: string; className?: string; writing?: boolean; linearImages?: boolean }) {
   const linear = useStore((s) => s.linear);
   const remarkPlugins = useMemo<PluggableList>(() => (linear ? [remarkGfm, [remarkLinearLinks, linear]] : [remarkGfm]), [linear]);
   // YAML frontmatter (skills, rules, agents) is shown as data, not rendered as prose.
@@ -50,7 +84,7 @@ export const Markdown = memo(function Markdown({ text: raw, className, writing =
   return (
     <div className={`md ${className ?? ''}`}>
       <Writing.Provider value={writing}>
-        <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]} components={components}>
+        <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]} components={linearImages ? ticketComponents : components}>
           {text}
         </ReactMarkdown>
       </Writing.Provider>

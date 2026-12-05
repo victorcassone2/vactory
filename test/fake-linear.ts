@@ -1,0 +1,141 @@
+/**
+ * A stand-in for Linear's API (api.linear.app, uploads.linear.app, and the storage uploads go to),
+ * as a fetch function. It answers Vactory's own operations by name (DOCUMENTS in
+ * server/linearClient.ts); test/tickets.test.ts checks those documents against Linear's schema
+ * separately. It records every request so tests can see what Linear received.
+ */
+
+export const GOOD_KEY = `lin_api_${'a'.repeat(40)}`;
+
+type Issue = Record<string, any>;
+
+const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a1e0a6c40000000049454e44ae426082', 'hex');
+export const TINY_PNG = PNG;
+
+export function issue(n: number, fields: Partial<Issue> = {}): Issue {
+  return {
+    id: `issue-${n}`,
+    identifier: `ENG-${n}`,
+    title: `Ticket ${n}`,
+    url: `https://linear.app/acme/issue/ENG-${n}`,
+    priority: 2,
+    priorityLabel: 'High',
+    updatedAt: new Date(Date.UTC(2026, 11, 1, 0, n)).toISOString(),
+    state: { name: 'Todo', type: 'unstarted', color: '#e2e2e2' },
+    assignee: null,
+    team: { key: 'ENG', name: 'Engineering' },
+    project: null,
+    labels: { nodes: [] },
+    description: '',
+    createdAt: new Date(Date.UTC(2026, 10, 1)).toISOString(),
+    creator: { name: 'Pat Product' },
+    estimate: null,
+    dueDate: null,
+    cycle: null,
+    parent: null,
+    children: { nodes: [] },
+    comments: { nodes: [] },
+    ...fields,
+  };
+}
+
+export function fakeLinear() {
+  const viewer = { id: 'user-me', name: 'Me Myself', email: 'me@example.com' };
+  const state = {
+    keys: new Set([GOOD_KEY]),
+    viewer,
+    issues: [] as Issue[],
+    /** GraphQL operations received: name, variables and the Authorization header. */
+    operations: [] as { name: string; variables: any; auth: string | null }[],
+    /** Every request, with its Authorization header. */
+    requests: [] as { method: string; url: string; auth: string | null }[],
+    puts: [] as { url: string; headers: Record<string, string>; bytes: Buffer }[],
+    files: new Map<string, { bytes: Buffer; redirect?: string }>(),
+    /** Where each upload URL's file can be read once it has been put there. */
+    uploads: new Map<string, string>(),
+    unreachable: false,
+  };
+
+  const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const find = (id: string) => state.issues.find((i) => i.id === id || i.identifier === id);
+
+  function graphql(name: string, v: any) {
+    switch (name) {
+      case 'VactoryViewer':
+        return { viewer, organization: { name: 'Acme', urlKey: 'acme' } };
+      case 'VactoryTickets': {
+        const f = v.filter ?? {};
+        let list = state.issues.filter((i) => !(f.state?.type?.nin ?? []).includes(i.state.type));
+        if (f.assignee?.isMe?.eq) list = list.filter((i) => i.assignee?.id === viewer.id);
+        if (f.assignee?.null) list = list.filter((i) => !i.assignee);
+        const q = f.searchableContent?.contains;
+        if (q) list = list.filter((i) => `${i.title} ${i.description}`.toLowerCase().includes(String(q).toLowerCase()));
+        list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return { issues: { nodes: list.slice(0, v.first), pageInfo: { hasNextPage: list.length > v.first } } };
+      }
+      case 'VactoryTicket': {
+        const i = find(v.id);
+        if (!i) throw new Error('Entity not found: Issue');
+        return { issue: i };
+      }
+      case 'VactoryUpdateTicket': {
+        const i = find(v.id);
+        if (!i) throw new Error('Entity not found: Issue');
+        if ('description' in v.input) i.description = v.input.description;
+        if ('assigneeId' in v.input) i.assignee = v.input.assigneeId === viewer.id ? { id: viewer.id, name: viewer.name } : { id: v.input.assigneeId, name: 'Someone' };
+        i.updatedAt = new Date().toISOString();
+        return { issueUpdate: { success: true, issue: i } };
+      }
+      case 'VactoryUpload': {
+        const n = state.uploads.size + 1;
+        const uploadUrl = `https://storage.example.com/put/${n}?sig=1`;
+        const assetUrl = `https://uploads.linear.app/org/${n}/${encodeURIComponent(v.filename)}`;
+        state.uploads.set(uploadUrl, assetUrl);
+        return { fileUpload: { success: true, uploadFile: { uploadUrl, assetUrl, headers: [{ key: 'x-goog-content-length-range', value: `0,${v.size}` }] } } };
+      }
+    }
+    throw new Error(`Unknown operation ${name}`);
+  }
+
+  const fetch: typeof globalThis.fetch = async (input, init = {}) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const method = (init.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init.headers);
+    const auth = headers.get('authorization');
+    state.requests.push({ method, url, auth });
+    if (state.unreachable) throw new TypeError('fetch failed');
+
+    if (url === 'https://api.linear.app/graphql') {
+      const { query, variables } = JSON.parse(String(init.body));
+      const name = /^(?:query|mutation)\s+(\w+)/.exec(query)?.[1] ?? '?';
+      state.operations.push({ name, variables, auth });
+      if (!auth || !state.keys.has(auth)) return json(401, { errors: [{ message: 'Authentication required, not authenticated', extensions: { code: 'AUTHENTICATION_ERROR', type: 'authentication error' } }] });
+      try {
+        return json(200, { data: graphql(name, variables) });
+      } catch (err) {
+        return json(200, { errors: [{ message: (err as Error).message, extensions: { code: 'INVALID_INPUT' } }] });
+      }
+    }
+    if (url.startsWith('https://storage.example.com/put/') && method === 'PUT') {
+      const bytes = Buffer.from(new Uint8Array(await new Response(init.body as BodyInit).arrayBuffer()));
+      state.puts.push({ url, headers: Object.fromEntries(headers.entries()), bytes });
+      const asset = state.uploads.get(url);
+      if (asset) state.files.set(asset, { bytes });
+      return new Response(null, { status: 200 });
+    }
+    if (url.startsWith('https://uploads.linear.app/')) {
+      if (!auth || !state.keys.has(auth)) return new Response('unauthorized', { status: 401 });
+      const f = state.files.get(url);
+      if (!f) return new Response('not found', { status: 404 });
+      if (f.redirect) return new Response(null, { status: 302, headers: { location: f.redirect } });
+      return new Response(new Uint8Array(f.bytes), { status: 200, headers: { 'content-type': 'application/octet-stream' } });
+    }
+    if (url.startsWith('https://signed.example.com/')) {
+      const f = [...state.files.values()].find((x) => x.redirect === url);
+      return f ? new Response(new Uint8Array(f.bytes), { status: 200 }) : new Response('not found', { status: 404 });
+    }
+    return new Response('unexpected request', { status: 500 });
+  };
+
+  return { state, fetch };
+}
