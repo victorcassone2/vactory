@@ -4,6 +4,7 @@ import { useCheckout } from '../lib/checkout';
 import { useStore } from '../lib/store';
 import { Composer } from './Composer';
 import { Conversation } from './Conversation';
+import { StartReview } from './StartReview';
 
 export function SessionView({ sessionId }: { sessionId: string }) {
   const state = useStore((s) => s.sessionStates[sessionId]);
@@ -11,8 +12,10 @@ export function SessionView({ sessionId }: { sessionId: string }) {
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
   const skills = useStore((s) => s.projectSkills);
   const factoryDefault = useStore((s) => s.defaultPermissionMode);
-  // The branch of the checkout this session works in (its worktree, if it has one).
-  const [checkout] = useCheckout(project?.id, sessionId, state?.lastTurn?.ts);
+  const item = useStore((s) => s.work.items.find((i) => i.sessions.some((x) => x.sessionId === sessionId)));
+  // The checkout this session works in (its worktree, if it has one): the branch under the message
+  // box, and what Start Review needs. Read again after each turn and when its work changes phase.
+  const [checkout] = useCheckout(project?.id, sessionId, `${state?.lastTurn?.ts}|${item?.phase}`, true);
 
   if (error && !state) {
     return (
@@ -35,7 +38,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
   return (
     <div className="session">
       <Conversation state={state} projectName={project.name} />
-      <Composer sessionId={sessionId} status={status} live={isLive(state)} model={state.info?.model} commands={state.commands} projectSkills={skills} permissionMode={state.info?.permissionMode} factoryDefault={factoryDefault} tokens={state.tokens} checkout={checkout} />
+      <Composer sessionId={sessionId} status={status} live={isLive(state)} model={state.info?.model} commands={state.commands} projectSkills={skills} permissionMode={state.info?.permissionMode} factoryDefault={factoryDefault} tokens={state.tokens} checkout={checkout} actions={<StartReview state={state} item={item} git={checkout} />} />
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { ArrowUp, GitBranch, Paperclip, Square } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { CheckoutStatus } from '../../shared/api';
 import { isWorking, type Command, type SessionStatus } from '../../shared/session';
 import { api } from '../lib/api';
@@ -32,6 +32,7 @@ export function Composer({
   factoryDefault,
   tokens,
   checkout,
+  actions,
 }: {
   sessionId: string;
   status: SessionStatus;
@@ -43,6 +44,8 @@ export function Composer({
   factoryDefault?: string | null;
   tokens?: { context: number; output: number; window?: number };
   checkout?: CheckoutStatus | null;
+  /** The session's own actions, beside Stop (Start Review). */
+  actions?: ReactNode;
 }) {
   const branch = checkout?.isRepo ? checkout.branch : undefined;
   const worktree = checkout?.checkout.kind === 'worktree' ? checkout.checkout : null;
@@ -245,6 +248,7 @@ export function Composer({
             ))}
           </select>
           <div className="spacer" />
+          {actions}
           <button className="secondary" onClick={stop} disabled={!running} title="Stop (Esc)">
             <Square size={9} fill="currentColor" /> Stop
           </button>

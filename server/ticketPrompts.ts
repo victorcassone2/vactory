@@ -48,9 +48,26 @@ Ground rules:
 }
 
 /** The handoff into development: the ticket as honed, plus the person's own notes. */
-export function workTicketPrompt(t: TicketDetail, notes: string, skill?: string, ticketImagesAttached = 0): string {
+/** The branch work in the project's folder goes on (a worktree has its own): whether it exists, else what it starts from. */
+export interface FolderBranch {
+  name: string;
+  exists: boolean;
+  from: string;
+}
+
+/**
+ * Starting work on a ticket. In the project's folder, Claude is asked to put the work on its own
+ * branch first: Claude Code switches branches, never Vactory, and Vactory then records the branch
+ * the session works on (K6).
+ */
+export function workTicketPrompt(t: TicketDetail, notes: string, skill?: string, ticketImagesAttached = 0, branch?: FolderBranch): string {
   const head = skill ? `/${skill} ${t.identifier}\n\n` : '';
-  return `${head}Let's start work on Linear ticket ${t.identifier}.
+  const onBranch = branch
+    ? `\n\nThis work happens in the project's own folder (not a worktree), on its own branch, \`${branch.name}\`. Before you change any code, ${
+        branch.exists ? `switch to it (\`git switch ${branch.name}\`)` : `create it from \`${branch.from}\` (\`git switch -c ${branch.name} ${branch.from}\`)`
+      }, and stay on it for this work. If the folder has uncommitted changes, ask me what to do with them first: they would come along to the branch.`
+    : '';
+  return `${head}Let's start work on Linear ticket ${t.identifier}.${onBranch}
 
 ${ticketText(t, ticketImagesAttached)}${notes.trim() ? `\n\nNotes from me before you start:\n${notes.trim()}` : ''}`;
 }

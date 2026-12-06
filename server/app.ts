@@ -22,7 +22,7 @@ import { TicketStore } from './tickets';
 import { createTicketsApi } from './ticketsApi';
 import { WorkStore } from './work';
 import { workItemContext } from './review';
-import { createWorkApi } from './workApi';
+import { createWorkApi, recordFolderBranches } from './workApi';
 import { attachWebSocket } from './ws';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -88,6 +88,7 @@ export async function createFactory(o: FactoryOptions) {
     system,
     workContext: async (p, o) => (o.workItem ? workItemContext(p, await work.get(p.id, o.workItem.id), manager) : null),
   });
+  recordFolderBranches({ store, manager, work });
   const jsonl = new JsonlEventSource(
     o.eventsDir,
     (e) => manager.ingestExternal(e),
@@ -107,7 +108,7 @@ export async function createFactory(o: FactoryOptions) {
     createSystemApi({ store, manager, improve, adapter, system, investigate }),
     createTicketsApi({ store, manager, linear, tickets, system, work }),
     createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github: new GitHub(o.gh), adapter }),
-    createApi({ store, manager, improve, work, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
+    createApi({ store, manager, improve, work, tickets, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
     (_req: express.Request, res: express.Response) => res.status(404).json({ error: 'This Vactory server does not know that request. If Vactory was updated, restart it.' }),

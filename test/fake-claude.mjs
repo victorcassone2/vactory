@@ -60,10 +60,14 @@ if (flag('--session-id') && transcript && existsSync(transcript)) {
   process.stderr.write(`Error: Session ID ${sessionId} is already in use.\n`);
   process.exit(1);
 }
-function record(text) {
+function record(text, type = 'user') {
   if (!transcript) return;
   mkdirSync(transcriptDir, { recursive: true });
-  appendFileSync(transcript, JSON.stringify({ parentUuid: null, isSidechain: false, type: 'user', message: { role: 'user', content: text }, uuid: `u${Date.now()}`, timestamp: new Date().toISOString() }) + '\n');
+  // Like Claude Code, each entry records the folder and the branch checked out there at that moment
+  // (no gitBranch outside a git repository).
+  const gitBranch = tryGit('rev-parse', '--abbrev-ref', 'HEAD') ?? undefined;
+  const message = type === 'user' ? { role: 'user', content: text } : { role: 'assistant', content: [{ type: 'text', text }] };
+  appendFileSync(transcript, JSON.stringify({ parentUuid: null, isSidechain: false, type, message, uuid: `${type[0]}${Date.now()}`, timestamp: new Date().toISOString(), cwd, gitBranch }) + '\n');
 }
 
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
@@ -158,6 +162,15 @@ async function turn(text) {
   if (text.includes('```pr-title')) {
     // A pull request draft, following the answer contract; the body has its own code block.
     await streamText(mid, 'Here is the draft.\n```pr-title\nAdd name search to the scoreboard\n```\n```pr-body\n## Summary\nSearch players by name.\n\n```ts\nsearchPlayers("ann")\n```\n\n## Verification\nunknown\n```');
+    return finish();
+  }
+  const branch = /BRANCH:([\w./-]+)/.exec(text)?.[1];
+  if (branch) {
+    // Claude switches the folder to the work's branch (creating it if needed); the next entry records it.
+    if (tryGit('rev-parse', '--verify', '--quiet', `refs/heads/${branch}`) === null) gitOut('switch', '-q', '-c', branch);
+    else gitOut('switch', '-q', branch);
+    await streamText(mid, `On ${branch}.`);
+    record(`On ${branch}.`, 'assistant');
     return finish();
   }
   if (text.includes('commit the outstanding changes')) {

@@ -30,6 +30,11 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
   const factoryDefault = useStore((s) => s.defaultPermissionMode);
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
   const worktrees = useStore((s) => s.worktrees);
+  // In the project's folder the work goes on its own branch: the one its open work already has, else Linear's name for it.
+  const folderBranch = useStore((s) => {
+    const open = s.work.items.find((i) => i.phase !== 'done' && i.checkout.kind === 'main' && i.ticket?.id === ticket.id);
+    return (open?.checkout.kind === 'main' && open.checkout.branch) || ticket.branchName;
+  });
   const saved = drafts.get(ticket.id);
   const [notes, setNotes] = useState(saved?.notes ?? '');
   const pending = usePendingFiles(saved?.files ?? []);
@@ -191,7 +196,7 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
         {busy ? <LoaderCircle size={14} className="spin" /> : <Play size={13} fill="currentColor" />} Start work
       </button>
       <p className="card-note">
-        Starts a new session {inWorktree ? <>in its own worktree, from <code>{worktrees?.base ?? 'the base branch'}</code>,</> : <>in {project?.name ?? 'this project'}’s folder</>} with the ticket as Linear has it now
+        Starts a new session {inWorktree ? <>in its own worktree, from <code>{worktrees?.base ?? 'the base branch'}</code>,</> : <>in {project?.name ?? 'this project'}’s folder{worktrees?.available ? <>, asking Claude to put the work on {folderBranch ? <>the branch <code>{folderBranch}</code></> : 'a branch of its own'} first,</> : null}</>} with the ticket as Linear has it now
         {notes.trim() ? ', your notes' : ''}
         {pending.files.length ? ` and ${pending.files.length} file${pending.files.length > 1 ? 's' : ''}${fromTicket ? ` (${fromTicket} from the ticket)` : ''}` : ''}. The session stays linked to {ticket.identifier}.
       </p>

@@ -16,7 +16,7 @@ Vactory has three workspaces per project, chosen in the sidebar's navigation:
 
 The navigation lists **Work**, with its **Tickets**, **Sessions** and **Review** under it (the order of the work), then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
 
-Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you and a blue count of runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
+Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you (any kind of session) and a blue count of work runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
 
 ---
 
@@ -39,9 +39,11 @@ Open <http://127.0.0.1:4317>, add a project folder, and start or resume a sessio
 
 **Tokens.** Under the message box: how many tokens the conversation holds, as of the latest reply, e.g. "37k tokens (4% of 1M)". This is everything sent to the model, new and cached, plus its reply, as Claude Code reports it for each call. Sub-agents have their own context and are not counted. The context window comes from Claude Code once a turn has run in Vactory; for a session only loaded from its history, the count shows without it. Hover for exact numbers.
 
-**Unread runs.** When a run finishes in a session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. The tab counts all projects; **Sessions** in the navigation counts this project's. Opening the session marks it read; this browser remembers what you've seen across reloads.
+**Kinds of sessions.** Each session has one kind, from what Vactory recorded when it started it, never guessed from what the session says: **Work** (*Start work*, *New session* in a worktree, a follow-up sent back from Review), **Refine** (a ticket's skill button), **Check** (a check in Review), **Improve** (*Investigate with Claude*, *Improve the system*, *Reflect on this work*), or **Other**, when Vactory has no record: *New session* in the project's folder, sessions you start in a terminal, and sessions started before Vactory recorded kinds. **Work › Sessions** shows Work and Other sessions; the tabs above the list show **Checks**, **Refine**, **Improve** or **All** instead, and this browser remembers the choice. The others stay where they belong too: refine sessions under their ticket, checks in Review's Checks card, investigations and reflections in Improve. Whatever tab is chosen, the list includes a session that needs you and the session you have open. Each row says its kind and what it is about, e.g. *Refine · ENG-42* or *Check · /run-specs*; a work row shows its ticket.
 
-Times such as "4 min ago" stay current, and the list refreshes every minute while Vactory is visible, so sessions you run in a terminal appear too. The sidebar lists the 10 most recent sessions; **Show more** adds 10 at a time. A session Vactory has open, running or waiting for you is always listed, however old.
+**Unread runs.** When a run finishes in a Work or Other session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. The tab counts all projects; **Sessions** in the navigation counts this project's. Checks, refine and improvement sessions are not counted: you see their results where they belong (Review, the ticket, Improve). Opening the session marks it read; this browser remembers what you've seen across reloads.
+
+Times such as "4 min ago" stay current, and the list refreshes every minute while Vactory is visible, so sessions you run in a terminal appear too. The sidebar lists the 10 most recent sessions of the chosen kinds; **Show more** adds 10 at a time. A session of those kinds that Vactory has open, running or waiting for you is always listed, however old.
 
 Stopping Vactory (Ctrl+C) stops its Claude Code processes gracefully. Conversations are kept by Claude Code, so you can continue in the terminal with `claude --resume <session-id>`. The session menu (`…`) copies that command.
 
@@ -100,6 +102,7 @@ shared/      protocol.ts  visualization protocol v1 (Zod schemas, types, reducer
              api.ts       WebSocket message types, checkouts
 server/      claude/      adapter interface, stream-json adapter, transcript reader, live-session check
              sessions.ts  SessionManager: one Claude Code process per session, state, broadcast
+             sessionKinds.ts  each session's kind (Work, Refine, Check, Improve, Other) from Vactory's records
              nativeViz.ts derives protocol components from real Claude Code events
              system/      discovery.ts (files → artifacts), effective.ts (what Claude Code reports),
                           detail.ts (relationships, procedures, observed use), prompts.ts
@@ -288,7 +291,7 @@ In the conversation, each run of tool calls is one quiet line. While Claude work
 
 **Refine with a skill.** Each button starts a separate session, in Plan mode, whose first message is `/<skill> ENG-123` with the ticket, asking Claude to review it (gaps, contradictions, questions only product can answer), check it against the code, and propose an improved description in full. Claude is told not to change files or the Linear issue unless you ask. The buttons are skills you can start in this project. Until you **Choose skills**, those whose name or description mentions tickets, specs or Linear are suggested. The choice is saved as `ticketSkills` in `preferences.json`.
 
-**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The session works in a worktree of its own, named after the ticket (`cha-1367-scoreboard-name-search`), unless you tick *Work in the main checkout instead*; starting work on the same ticket again continues in its worktree. The new session's first message is the ticket as Linear has it at that moment, plus your notes, with the files attached. Images in the description are attached too, unless you remove them, so Claude sees them even without the Linear integration. The skill and mode you chose last are remembered in this browser.
+**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The session works in a worktree of its own, named after the ticket (`cha-1367-scoreboard-name-search`), unless you tick *Work in the main checkout instead*; starting work on the same ticket again continues in its worktree. In the main checkout, the first message asks Claude to put the work on its own branch before changing any code: Linear's name for the ticket's branch, created from the base branch, or the branch the ticket's work already has. Claude switches branches, never Vactory. When a run ends on a branch other than the base, Vactory records it on the work, so Review and the pull request use that branch even after the folder moves on to other work. The new session's first message is the ticket as Linear has it at that moment, plus your notes, with the files attached. Images in the description are attached too, unless you remove them, so Claude sees them even without the Linear integration. The skill and mode you chose last are remembered in this browser.
 
 **Tied back.** A session started from a ticket shows the ticket's key in the top bar (*ENG-123 · Refine* or *· Work*); click it to return to the ticket. The ticket lists its sessions with their live status. When one of them finishes a turn, the ticket is read from Linear again, in case Claude updated it.
 
@@ -308,7 +311,7 @@ A **work item** is one piece of work: one checkout (a worktree, or the project's
 
 ### Review
 
-**Start Review** is in a session's top bar, beside its work item (`CHA-1365 · Work`). It is there for any session with something to review: a worktree session, a terminal `claude -w` session, or a session in the project's folder on a branch other than the base. It does not stop Claude or send it anything. Disabled, it says why: nothing to review yet (no commits ahead of the base and nothing uncommitted), or the session is on the base branch itself. While Claude is still working, it asks first.
+**Start Review** is by the message box, next to **Stop**; the session's work item (`CHA-1365 · Work`) stays in the top bar. It is there for Work and Other sessions with something to review: a worktree session, a terminal `claude -w` session, or a session in the project's folder on a branch other than the base. A session in the project's folder is reviewed by its work's branch once that is recorded (work started from a ticket records it when Claude switches to it; one branch never belongs to two open pieces of work), else by the branch the session last worked on, as its transcript records it (Claude Code records the checked-out branch on every entry), never by whatever the folder has checked out now; that branch's uncommitted files are then unknown and not shown. If that branch no longer exists, Start Review says so rather than review another one. Refine and improvement sessions have no code of their own to review, so they have no Start Review; a check, and work already in Review or further, show **Open Review** instead. Start Review does not stop Claude or send it anything. Disabled, it says why: nothing to review yet (no commits ahead of the base and nothing uncommitted), or the session is on the base branch itself. While Claude is still working, it asks first.
 
 **Work › Review** lists work by phase. For each piece of work:
 - **The change**: the files changed against the merge-base with the base branch (the repository's `origin/HEAD`, e.g. `staging`), with diffs; the commits; and, flagged at the top, uncommitted files, which are not in a pull request until committed. *Update base* fetches the base branch from origin, only when you click it. All of it is read from git (*Observed*).
@@ -471,6 +474,15 @@ The integration suite also sends each of Vactory's Linear requests to Linear wit
 - a finding becomes an observation investigated with the work as context
 - uncommitted changes block Create PR, an existing pull request is adopted, a title with quotes, `$()` and backticks reaches `gh` as one argument, and no git command anyone ran used force or reset
 - Remove worktree refuses unpushed work and never forces
+
+`test/sessionKinds.test.ts` starts one session of each kind the way Vactory starts them (and one as a terminal would) and checks that:
+- each session's kind comes only from Vactory's records, and a session with none is Other; a check that is also recorded as work is a Check
+- a session waiting for a permission, and one whose recorded events need you, is listed under any tab
+- the tab applies before paging, so a page fills with matching sessions even when newer ones are of other kinds
+- a finished run counts as unread in a work session, not in a check, refine or improvement session
+- Start Review refuses refine and improvement sessions, and a check only opens its work's Review
+- a project-folder session is reviewed by the branch it worked on, without the folder's uncommitted files, and is refused once that branch is deleted
+- work started from a ticket in the project's folder asks Claude for the ticket's branch, records it when a run ends on it, keeps it after the folder moves on, records nothing while the work is on the base branch, and never gives one branch to two open pieces of work
 
 Each of these safeguards was broken once on purpose to confirm a test fails.
 

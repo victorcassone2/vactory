@@ -170,9 +170,10 @@ export async function summarize(path: string, sessionId: string, cwd: string): P
 
 /**
  * The most recent sessions across checkouts (a project's main checkout and its worktrees): Claude
- * Code keeps each cwd's transcripts in its own folder.
+ * Code keeps each cwd's transcripts in its own folder. `include`: only sessions it accepts are read
+ * and counted, so a page fills with matching sessions (K3).
  */
-export async function listTranscripts(cwds: string | string[], limit = 60): Promise<TranscriptSummary[]> {
+export async function listTranscripts(cwds: string | string[], limit = 60, include?: (sessionId: string) => boolean): Promise<TranscriptSummary[]> {
   const files: { path: string; id: string; cwd: string; m: number }[] = [];
   for (const cwd of new Set(typeof cwds === 'string' ? [cwds] : cwds)) {
     const dir = await projectTranscriptDir(cwd);
@@ -184,6 +185,7 @@ export async function listTranscripts(cwds: string | string[], limit = 60): Prom
   const out: TranscriptSummary[] = [];
   for (const f of files) {
     if (out.length >= limit) break;
+    if (include && !include(f.id)) continue;
     const s = await summarize(f.path, f.id, f.cwd).catch(() => null);
     if (s) out.push(s);
   }

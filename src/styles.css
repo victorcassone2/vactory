@@ -3001,6 +3001,14 @@ button.file-line:hover:not(:disabled) .p {
 .row-worktree svg {
   vertical-align: -1px;
 }
+/* Work · Checks · Refine · Improve · All, across the sidebar's width. */
+.mini-tabs.session-filter {
+  margin: 0 0 10px;
+}
+.mini-tabs.session-filter button {
+  flex: 1;
+  padding: 1px 2px;
+}
 .compose-worktree {
   color: var(--muted);
 }
@@ -3020,6 +3028,12 @@ button.file-line:hover:not(:disabled) .p {
   margin: 0 0 10px;
   font-size: 13px;
   line-height: 1.4;
+}
+/* By the message box, the confirmation opens upward, right-aligned with its button. */
+.composer .confirm-pop {
+  top: auto;
+  bottom: calc(100% + 4px);
+  right: 0;
 }
 
 /* Review */

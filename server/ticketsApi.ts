@@ -9,11 +9,12 @@ import type { TicketSessionLink, TicketSkill } from '../shared/tickets';
 import { AttachmentsInput, checkAttachments, sniffImage } from './attachments';
 import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
 import { badRequest, parseBody as body } from './errors';
+import { defaultBase, refExists } from './git';
 import { LinearClient, MAX_IMAGE_BYTES } from './linearClient';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
 import type { SystemService } from './systemApi';
-import { refineTicketPrompt, workTicketPrompt } from './ticketPrompts';
+import { refineTicketPrompt, workTicketPrompt, type FolderBranch } from './ticketPrompts';
 import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
 import { newWorktreeCheckout, ticketWorktreeName } from './worktrees';
@@ -44,6 +45,16 @@ const WorkInput = z
   .strict();
 
 /** Skills and commands the person can start with /name in this project: their own, as System lists them. */
+/**
+ * The branch `name` for work in the project's folder: whether it exists there, else the base it starts
+ * from. undefined where there is nothing to start a branch from (not a git repository, or no commits yet).
+ */
+async function folderBranch(projectPath: string, name: string): Promise<FolderBranch | undefined> {
+  const base = await defaultBase(projectPath);
+  if (!base || !(await refExists(projectPath, base.ref).catch(() => false))) return undefined;
+  return { name, exists: await refExists(projectPath, `refs/heads/${name}`).catch(() => false), from: base.ref };
+}
+
 export async function runnableSkills(system: SystemService, project: Project): Promise<TicketSkill[]> {
   const inv = await system.inventory(project);
   const out = new Map<string, TicketSkill>();
@@ -156,7 +167,10 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
       input.checkout === 'worktree'
         ? await newWorktreeCheckout(p.path, ticketWorktreeName(t.identifier, t.title), (name) => !items.some((i) => i.phase === 'done' && i.checkout.kind === 'worktree' && i.checkout.name === name))
         : null;
-    const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length)), input.mode, attachments, { worktree: wt?.name });
+    // In the project's folder, the work goes on its own branch: the one its open item already has, else Linear's name for it.
+    const open = items.find((i) => i.phase !== 'done' && i.checkout.kind === 'main' && i.ticket?.id === t.id);
+    const branch = wt ? undefined : await folderBranch(p.path, (open?.checkout.kind === 'main' && open.checkout.branch) || t.branchName || ticketWorktreeName(t.identifier, t.title));
+    const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length), branch), input.mode, attachments, { worktree: wt?.name });
     const ticket = { id: t.id, identifier: t.identifier, title: t.title, url: t.url, ...(t.branchName ? { branchName: t.branchName } : {}) };
     // One open item per worktree; in the project's folder, one open item per ticket.
     const item = await work.findOrCreate(

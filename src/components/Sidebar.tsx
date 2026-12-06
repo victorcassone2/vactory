@@ -11,6 +11,8 @@ import {
   newSession,
   openSession,
   presentStatus,
+  SESSION_FILTERS,
+  setSessionFilter,
   setState,
   setWorkspace,
   showMoreSessions,
@@ -161,13 +163,22 @@ function SessionList() {
   const more = useStore((s) => s.sessionsMore);
   const active = useStore((s) => s.activeSessionId);
   const statuses = useStore((s) => s.statuses);
+  const filter = useStore((s) => s.sessionFilter);
   return (
     <>
       <NewSessionButton disabled={!projectId} />
 
       <section>
         <p className="section-label">Sessions</p>
-        {projectId && !loading && sessions.length === 0 ? <p className="sidebar-note">No Claude Code sessions in this project yet.</p> : null}
+        {/* Work and sessions with no record by default; checks, refining and improving are also listed where they belong. */}
+        <div className="mini-tabs session-filter" role="tablist" aria-label="Which sessions">
+          {SESSION_FILTERS.map((f) => (
+            <button key={f.id} role="tab" aria-selected={filter === f.id} className={filter === f.id ? 'active' : ''} disabled={!projectId} onClick={() => filter !== f.id && void setSessionFilter(f.id)}>
+              {f.label}
+            </button>
+          ))}
+        </div>
+        {projectId && !loading && sessions.length === 0 ? <p className="sidebar-note">{SESSION_FILTERS.find((f) => f.id === filter)?.empty}</p> : null}
         {sessions.map((s) => (
           <SessionRow key={s.sessionId} s={s} live={statuses[s.sessionId]} active={s.sessionId === active} />
         ))}
@@ -226,6 +237,7 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
   const title = sessionTitle(s.title, live?.title);
   const unread = useStore((st) => isUnread(st, s.sessionId));
   const subtitle = p.label === 'Idle' ? relativeTime(s.lastModified) : `${p.label} · ${relativeTime(s.lastModified).toLowerCase()}`;
+  const kind = kindLabel(s);
   return (
     <button className={`item ${active ? 'active' : ''}`} onClick={() => openSession(s.sessionId)} title={title}>
       <i className={`status-dot ${unread && p.tone === 'gray' ? 'blue' : p.tone}`} aria-label={unread ? 'Finished since you last looked' : undefined} />
@@ -233,6 +245,7 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
         <span className="item-title">{title}</span>
         <small className="small">
           {subtitle}
+          {kind ? ` · ${kind}` : null}
           {s.checkout ? (
             <span className="row-worktree" title={`Works in the worktree ${s.checkout.name}${s.checkout.branch ? ` on ${s.checkout.branch}` : ''}`}>
               {' · '}
@@ -243,6 +256,23 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
       </span>
     </button>
   );
+}
+
+/** What Vactory recorded about why the session was started, for its row: "Refine · ENG-42", "Check · /run-specs", "Improve"; a work session's ticket. */
+function kindLabel(s: SessionListItem): string | null {
+  const ticket = s.about?.identifier;
+  switch (s.kind) {
+    case 'work':
+      return ticket ?? null;
+    case 'refine':
+      return ticket ? `Refine · ${ticket}` : 'Refine';
+    case 'check':
+      return s.about?.skill ? `Check · /${s.about.skill}` : 'Check';
+    case 'improve':
+      return 'Improve';
+    default:
+      return null;
+  }
 }
 
 function AddProject({ canCancel }: { canCancel: boolean }) {

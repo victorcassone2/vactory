@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import type { CheckoutInfo, CheckoutStatus, SessionListItem } from '../shared/api';
+import { SESSION_KINDS, type CheckoutInfo, type CheckoutStatus, type SessionKind, type SessionListItem } from '../shared/api';
 import { listTranscripts, SESSION_ID_RE } from './claude/transcripts';
 import { badRequest, HttpError, notFound, parseBody as body } from './errors';
 import { AttachmentsInput, checkAttachments } from './attachments';
@@ -13,10 +13,12 @@ import { detectLinear, type LinearLinks } from './linear';
 import { checkoutListed, checkoutName, defaultBase, gitDiff, gitStatus, projectCheckouts, worktreeSupport } from './git';
 import type { ImproveStore } from './improve';
 import type { SessionManager } from './sessions';
+import { kindOf, sessionKinds } from './sessionKinds';
 import { projectSkills } from './skills';
 import { Preferences, type Project, type Store } from './store';
+import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
-import { reviewFacts } from './review';
+import { NOT_REVIEWED, reviewBranch, reviewFacts } from './review';
 import { newWorktreeCheckout, sessionWorktreeName } from './worktrees';
 
 export interface ApiDeps {
@@ -24,8 +26,17 @@ export interface ApiDeps {
   manager: SessionManager;
   improve: ImproveStore;
   work: WorkStore;
+  tickets: TicketStore;
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
+}
+
+/** ?kinds=work,other: the kinds a session list asks for; absent, every kind. */
+function kindsParam(q: unknown): Set<SessionKind> | null {
+  if (q === undefined) return null;
+  const list = String(q).split(',');
+  if (!list.every((k) => (SESSION_KINDS as readonly string[]).includes(k))) throw badRequest(`kinds must be a comma-separated list of ${SESSION_KINDS.join(', ')}`);
+  return new Set(list as SessionKind[]);
 }
 
 function sessionParam(req: Request): string {
@@ -55,7 +66,7 @@ export async function requestCheckout(manager: SessionManager, project: Project,
   return { kind: 'worktree', path, name: checkoutName(path), exists: await checkoutListed(project.path, path) };
 }
 
-export function createApi({ store, manager, improve, work, claudeVersion, claudeAuth }: ApiDeps): Router {
+export function createApi({ store, manager, improve, work, tickets, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
   const existingCheckout = async (project: Project, session: unknown) => {
     const c = await requestCheckout(manager, project, session);
@@ -95,33 +106,61 @@ export function createApi({ store, manager, improve, work, claudeVersion, claude
   });
 
   /**
-   * The most recent `limit` sessions, plus every session Vactory holds in memory (open, running or
-   * waiting for the person), so paging never hides one that matters.
+   * The most recent `limit` sessions of the kinds asked for (?kinds=work,other; all when absent),
+   * plus every such session Vactory holds in memory (open, running or waiting for the person), so
+   * paging never hides one that matters. A session that needs the person is listed whatever its
+   * kind (K2), and so is the one the page has open (?open=…). The filter applies before paging, so a
+   * page holds up to `limit` matching sessions (K3).
+   *
+   * A session Vactory has just started can be listed as Other for a moment: the route that starts it
+   * writes its record (ticket link, work item, Improve link) right after.
    */
   api.get('/projects/:projectId/sessions', async (req, res) => {
     const project = store.getProject(req.params.projectId);
     const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 60));
+    const wanted = kindsParam(req.query.kinds);
+    const open = req.query.open === undefined ? null : String(req.query.open);
     const live = manager.statuses(project.id);
+    const kinds = await sessionKinds(project.id, { tickets, work, improve });
+    // The same sources the list shows as each session's attention: in memory, else its recorded events.
+    const needsPerson = (sessionId: string) => (live.has(sessionId) ? live.get(sessionId)!.attention : manager.externalAttention(sessionId)) !== null;
+    const listed = (sessionId: string) => !wanted || wanted.has(kindOf(kinds, sessionId).kind) || needsPerson(sessionId) || sessionId === open;
     // Claude Code keeps each checkout's transcripts apart: the project's folder and each worktree.
     const checkouts = await projectCheckouts(project.path);
     const checkoutRef = (cwd: string | undefined, gitBranch?: string): SessionListItem['checkout'] =>
       cwd && cwd !== project.path ? { name: checkoutName(cwd), branch: checkouts.find((c) => c.path === cwd)?.branch ?? gitBranch } : undefined;
-    const transcripts = await listTranscripts(checkouts.map((c) => c.path), limit + 1);
+    const transcripts = await listTranscripts(checkouts.map((c) => c.path), limit + 1, wanted ? listed : undefined);
     const hasMore = transcripts.length > limit;
     const list: SessionListItem[] = transcripts.slice(0, limit).map((t) => {
       const s = live.get(t.sessionId);
       live.delete(t.sessionId);
-      return { sessionId: t.sessionId, title: t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false, checkout: checkoutRef(t.cwd, t.gitBranch) };
+      return { sessionId: t.sessionId, title: t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false, checkout: checkoutRef(t.cwd, t.gitBranch), ...kindOf(kinds, t.sessionId) };
     });
     // Sessions Vactory started whose transcript is not on disk yet go first; older ones it holds go last.
     for (const [sessionId, s] of live) {
+      if (!listed(sessionId)) continue;
       const transcript = s.isNew ? null : await manager.transcriptOf(project, sessionId);
       const lastModified = transcript ? await stat(transcript).then((st) => st.mtimeMs, () => Date.now()) : Date.now();
-      const item: SessionListItem = { sessionId, title: s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live, checkout: checkoutRef(s.checkout) };
+      const item: SessionListItem = { sessionId, title: s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live, checkout: checkoutRef(s.checkout), ...kindOf(kinds, sessionId) };
       if (s.isNew) list.unshift(item);
       else list.push(item);
     }
     res.json({ sessions: list, hasMore });
+  });
+
+  /**
+   * The kind of every session Vactory holds in memory, in every project: the sessions the page has
+   * statuses for, whose finished runs it counts as unread only for Work and Other (K-D3).
+   */
+  api.get('/session-kinds', async (_req, res) => {
+    const out: Record<string, SessionKind> = {};
+    for (const project of store.listProjects()) {
+      const held = manager.statuses(project.id);
+      if (!held.size) continue;
+      const kinds = await sessionKinds(project.id, { tickets, work, improve });
+      for (const sessionId of held.keys()) out[sessionId] = kindOf(kinds, sessionId).kind;
+    }
+    res.json(out);
   });
 
   /** A new session, in a new worktree (checkout: "worktree") or in the project's own folder. */
@@ -155,8 +194,16 @@ export function createApi({ store, manager, improve, work, claudeVersion, claude
     ]);
     const status: CheckoutStatus = git ? { ...git, checkout } : { isRepo: false, files: [], checkout };
     if (session !== undefined && req.query.review === '1' && git?.isRepo) {
-      const r = await reviewFacts(project, checkout.path, await work.bySession(project.id, String(session)), git);
-      status.review = { baseRef: r.baseRef, aheadOfBase: r.facts?.ahead, onBase: r.facts?.onBase ?? false, blocked: r.blocked };
+      const sessionId = String(session);
+      const { kind } = kindOf(await sessionKinds(project.id, { tickets, work, improve }), sessionId);
+      if (kind === 'check' || NOT_REVIEWED[kind]) {
+        // A check opens its work's Review; refining and improving have nothing to review (K4).
+        status.review = { kind, onBase: false, blocked: NOT_REVIEWED[kind] ?? null };
+      } else {
+        const item = await work.bySession(project.id, sessionId);
+        const r = await reviewFacts(project, checkout.path, item, git, await reviewBranch(project, manager, checkout, item, sessionId));
+        status.review = { kind, branch: r.branch, baseRef: r.baseRef, aheadOfBase: r.facts?.ahead, onBase: r.facts?.onBase ?? false, blocked: r.blocked };
+      }
     }
     if (support) status.worktrees = support.available ? { available: true, base: base?.branch } : support;
     res.json(status);

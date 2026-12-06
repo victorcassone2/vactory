@@ -198,8 +198,9 @@ describe('Start Review', () => {
   });
 
   it('makes one item when clicked twice at once (I9)', async () => {
-    const { sessionId, worktree } = await runSession('main');
+    // The session works on its branch (its transcript records it), as Claude does.
     git(root, 'checkout', '-q', '-b', 'feature-twice');
+    const { sessionId, worktree } = await runSession('main');
     commit(root, 'twice.ts');
     const [a, b] = await Promise.all([review(sessionId), review(sessionId)]);
     git(root, 'checkout', '-q', 'staging');
@@ -249,8 +250,8 @@ describe('Start Review', () => {
   });
 
   it('reviews a session in the project’s folder on a feature branch, as that branch’s item', async () => {
-    const { sessionId } = await runSession('main');
     git(root, 'checkout', '-q', '-b', 'feature-main');
+    const { sessionId } = await runSession('main');
     commit(root, 'main-feature.ts');
     try {
       const r = await review(sessionId);
@@ -344,8 +345,8 @@ describe('Review: the change, and sending it back', () => {
   });
 
   it('measures a project-folder item by its own branch when another branch is checked out', async () => {
-    const { sessionId } = await runSession('main');
     git(root, 'checkout', '-q', '-b', 'feature-away');
+    const { sessionId } = await runSession('main');
     commit(root, 'away.ts');
     const item = (await review(sessionId)).body;
     git(root, 'checkout', '-q', 'staging');

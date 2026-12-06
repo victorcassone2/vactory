@@ -13,11 +13,12 @@ import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
 import { SESSION_ID_RE } from './claude/transcripts';
 import { badRequest, conflict, parseBody as body } from './errors';
-import { baseBranchOf, changedFiles, commits, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, safeRef } from './git';
+import { baseBranchOf, changedFiles, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, refExists, safeRef } from './git';
 import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub } from './github';
 import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
-import { itemBase, itemCheckout, itemHead, itemRoot, requireCheckout, reviewFacts } from './review';
+import { itemBase, itemCheckout, itemHead, itemRoot, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
+import { kindOf, sessionKinds } from './sessionKinds';
 import { checkPrompt, clip, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
@@ -515,19 +516,25 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   });
 
   /**
-   * Start Review, from any session with something to review (D8): the work item of the session's
-   * checkout, created if there is none, moves to Review. The session itself is left alone (D9).
-   * Idempotent: twice, or from another session in the same checkout, gives the same item (I9).
+   * Start Review, from a Work or Other session with something to review (D8, K4): the work item of
+   * the session's checkout, created if there is none, moves to Review. A check session opens its
+   * work's Review; refining and improvement sessions are refused. A session in the project's folder
+   * is reviewed by the branch it worked on, not what the folder has checked out now (K5). The session
+   * itself is left alone (D9). Idempotent: twice, or from another session in the same checkout, gives
+   * the same item (I9).
    */
   api.post('/projects/:projectId/sessions/:sessionId/review', async (req, res) => {
     const p = project(req);
     const sessionId = String(req.params.sessionId);
     if (!SESSION_ID_RE.test(sessionId)) throw badRequest('Invalid session id');
+    const { kind } = kindOf(await sessionKinds(p.id, { tickets, work, improve }), sessionId);
+    const refused = NOT_REVIEWED[kind];
+    if (refused) throw conflict(refused);
     const checkout = await requestCheckout(manager, p, sessionId);
     if (!checkout.exists) throw conflict('This session has not run yet, so there is nothing to review.');
     let item = await work.bySession(p.id, sessionId);
-    if (item && item.phase !== 'work') return res.json(item); // already in Review, or further: open it
-    const { baseRef, facts, blocked } = await reviewFacts(p, checkout.path, item);
+    if (item && (item.phase !== 'work' || kind === 'check')) return res.json(item); // already in Review or further, or a check: open it
+    const { baseRef, facts, blocked } = await reviewFacts(p, checkout.path, item, undefined, await reviewBranch(p, manager, checkout, item, sessionId));
     if (blocked) throw conflict(blocked);
     const branch = facts!.branch!;
 
@@ -547,13 +554,41 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       );
       if (item.phase !== 'work') return res.json(item);
     }
+    // Work started in the project's folder records its branch now, if its sessions have not yet (I9).
+    if (item.checkout.kind === 'main' && !item.checkout.branch) await work.claimBranch(p.id, item.id, branch);
     res.json(
       await work.update(p.id, item.id, (i) => {
-        if (i.checkout.kind === 'main' && !i.checkout.branch) i.checkout.branch = branch; // work started in the project's folder records its branch now
         if (i.phase === 'work') movePhase(i, 'review', 'you'); // else a request at the same moment already moved it
       }),
     );
   });
 
   return api;
+}
+
+/**
+ * Work in the project's folder is identified by its branch (K6). When a run of one of its work
+ * sessions ends on a branch other than the base, as the session's transcript records it (Claude Code
+ * records the checked-out branch on every entry), that branch is recorded on the item, once. From
+ * then on Review measures that branch, whatever the folder has checked out later. Observed only:
+ * Vactory never switches branches itself.
+ */
+export function recordFolderBranches({ store, manager, work }: Pick<WorkDeps, 'store' | 'manager' | 'work'>) {
+  const seen = new Map<string, string>();
+  async function record(projectId: string, sessionId: string) {
+    const item = await work.bySession(projectId, sessionId);
+    const role = item?.sessions.find((s) => s.sessionId === sessionId)?.role;
+    if (!item || item.phase === 'done' || item.checkout.kind !== 'main' || item.checkout.branch || (role !== 'work' && role !== 'follow-up')) return;
+    const p = store.getProject(projectId);
+    if ((await manager.checkoutOf(p, sessionId)) !== p.path) return;
+    const [branch, base] = await Promise.all([manager.branchOf(p, sessionId), defaultBase(p.path)]);
+    if (!branch || branch === base?.branch || !(await refExists(p.path, `refs/heads/${branch}`).catch(() => false))) return;
+    await work.claimBranch(projectId, item.id, branch);
+  }
+  manager.onGlobal((m) => {
+    if (m.type !== 'status' || !m.turnEndedAt || seen.get(m.sessionId) === m.turnEndedAt) return;
+    seen.set(m.sessionId, m.turnEndedAt);
+    // A branch another open item has is left unrecorded; Start Review says why.
+    void record(m.projectId, m.sessionId).catch(() => {});
+  });
 }

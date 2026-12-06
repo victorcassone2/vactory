@@ -371,6 +371,16 @@ export class SessionManager {
     return found ? (await summarize(found.path, sessionId, found.cwd).catch(() => null))?.title : undefined;
   }
 
+  /**
+   * The branch a session last worked on: the last gitBranch its transcript recorded (Claude Code
+   * records the checked-out branch on each entry). undefined without one, or on a detached HEAD.
+   */
+  async branchOf(project: Project, sessionId: string): Promise<string | undefined> {
+    const found = await this.findTranscript(project, sessionId, false);
+    const branch = found ? (await summarize(found.path, sessionId, found.cwd).catch(() => null))?.gitBranch : undefined;
+    return branch && branch !== 'HEAD' ? branch : undefined;
+  }
+
   /** A session's transcript, wherever Claude Code stored it. */
   async transcriptOf(project: Project, sessionId: string): Promise<string | null> {
     return (await this.findTranscript(project, sessionId))?.path ?? null;

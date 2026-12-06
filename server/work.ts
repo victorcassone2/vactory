@@ -148,6 +148,23 @@ export class WorkStore {
     return item;
   }
 
+  /**
+   * Records the branch of work in the project's folder, which identifies it there (I9): once, and
+   * refused when another open item in the folder already has that branch. Not a change to the work,
+   * so updatedAt stays.
+   */
+  async claimBranch(projectId: string, id: string, branch: string): Promise<WorkItem> {
+    const d = await this.load(projectId);
+    const item = d.items.find((i) => i.id === id);
+    if (!item) throw notFound('No such work item');
+    if (item.checkout.kind !== 'main' || item.checkout.branch) return item;
+    const other = d.items.find((i) => i !== item && i.phase !== 'done' && i.checkout.kind === 'main' && i.checkout.branch === branch);
+    if (other) throw conflict(`Another piece of work, “${other.title || 'untitled'}”, is already on ${branch}.`);
+    item.checkout.branch = branch;
+    await this.persist(projectId, d);
+    return item;
+  }
+
   /** Adds a session to an item; a session that already belongs to another item is refused (I3). */
   async addSession(projectId: string, id: string, session: Omit<WorkSession, 'createdAt'>): Promise<WorkItem> {
     const owner = ownerOf(await this.load(projectId), session.sessionId);

@@ -2,9 +2,10 @@
  * What git says about a work item's checkout: where its code is, what it is measured against, and
  * whether there is anything to review. All observed; nothing here changes the repository.
  */
+import type { CheckoutInfo, SessionKind } from '../shared/api';
 import { workSessionOf, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { conflict } from './errors';
-import { baseBranchOf, branchFacts, checkoutListed, defaultBase, diffStat, gitStatus, mergeBase, treeFingerprint, type BranchFacts } from './git';
+import { baseBranchOf, branchFacts, checkoutListed, defaultBase, diffStat, gitStatus, mergeBase, refExists, treeFingerprint, type BranchFacts } from './git';
 import { clip } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project } from './store';
@@ -67,14 +68,39 @@ export function notReviewable(facts: BranchFacts | null, baseRef: string | undef
   return null;
 }
 
+/** Sessions Start Review refuses (K4): they have no code of their own to review. */
+export const NOT_REVIEWED: Partial<Record<SessionKind, string>> = {
+  refine: 'This session refines a ticket; there is no code of its own to review.',
+  improve: 'This session works on the production system, not on code to review.',
+};
+
+/**
+ * The branch Start Review reviews for a session (K5). A worktree is the session's own, so it is what
+ * the worktree has checked out (undefined). The project's folder may have another branch checked out
+ * now: the work item's recorded branch, else the branch the session's transcript last recorded, else
+ * (no record of either) what the folder has checked out.
+ */
+export async function reviewBranch(project: Project, manager: SessionManager, checkout: Pick<CheckoutInfo, 'kind'>, item: WorkItem | undefined, sessionId: string): Promise<string | undefined> {
+  if (checkout.kind !== 'main') return undefined;
+  if (item?.checkout.kind === 'main' && item.checkout.branch) return item.checkout.branch;
+  return manager.branchOf(project, sessionId);
+}
+
 /**
  * What Start Review needs to know about a session's checkout: the base it is measured against (its
- * work item's, else the repository's default), git's facts, and why there is nothing to review, if so.
+ * work item's, else the repository's default), git's facts about `branch` (default: what is checked
+ * out), and why there is nothing to review, if so. A branch that is not checked out is measured
+ * without the folder's uncommitted files, which are not its own (branchFacts lists none then).
  */
-export async function reviewFacts(project: Project, checkoutPath: string, item: WorkItem | undefined, status?: Awaited<ReturnType<typeof gitStatus>>) {
+export async function reviewFacts(project: Project, checkoutPath: string, item: WorkItem | undefined, status?: Awaited<ReturnType<typeof gitStatus>>, branch?: string) {
   const baseRef = item ? await itemBase(project, item) : (await defaultBase(project.path))?.ref;
-  const facts = await branchFacts(checkoutPath, baseRef, undefined, status);
-  return { baseRef, facts, blocked: notReviewable(facts, baseRef) };
+  // Never measure another branch in its place (K-D5). A name from a transcript is data: one git
+  // would not be safely given (refExists refuses it) is reported, not an error.
+  const exists = branch ? await refExists(checkoutPath, `refs/heads/${branch}`).catch(() => null) : true;
+  if (exists === null) return { baseRef, branch, facts: null, blocked: `The branch this session worked on, ${branch}, has a name Vactory does not pass to git.` };
+  if (!exists) return { baseRef, branch, facts: null, blocked: `The branch this session worked on, ${branch}, no longer exists here.` };
+  const facts = await branchFacts(checkoutPath, baseRef, branch, status);
+  return { baseRef, branch: facts?.branch ?? branch, facts, blocked: notReviewable(facts, baseRef) };
 }
 
 /**

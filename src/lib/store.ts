@@ -4,7 +4,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { LinearLinks } from './linear';
-import type { CheckoutStatus, ServerMessage, SessionListItem } from '../../shared/api';
+import type { CheckoutStatus, ServerMessage, SessionKind, SessionListItem } from '../../shared/api';
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
 import type { LinearConnection, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketSummary } from '../../shared/tickets';
@@ -25,6 +25,16 @@ export type Workspace = 'work' | 'system' | 'improve';
 export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
 /** Work's lists, in the order of the work: tickets, then sessions, then review before a pull request. */
 export type WorkList = 'tickets' | 'sessions' | 'review';
+
+/** Which sessions Work › Sessions lists: work (with sessions Vactory has no record of), checks, refining, improving, or all. */
+export type SessionFilter = 'work' | 'checks' | 'refine' | 'improve' | 'all';
+export const SESSION_FILTERS: { id: SessionFilter; label: string; kinds: SessionKind[] | null; empty: string }[] = [
+  { id: 'work', label: 'Work', kinds: ['work', 'other'], empty: 'No work sessions in this project yet.' },
+  { id: 'checks', label: 'Checks', kinds: ['check'], empty: 'No check sessions in this project yet.' },
+  { id: 'refine', label: 'Refine', kinds: ['refine'], empty: 'No sessions refining tickets in this project yet.' },
+  { id: 'improve', label: 'Improve', kinds: ['improve'], empty: 'No improvement sessions in this project yet.' },
+  { id: 'all', label: 'All', kinds: null, empty: 'No Claude Code sessions in this project yet.' },
+];
 
 /** Where this browser remembers which finished runs the person has seen. */
 const SEEN_KEY = 'factory.seen';
@@ -49,6 +59,10 @@ export interface AppState {
   sessionsLimit: number;
   /** Whether older sessions exist beyond the limit. */
   sessionsMore: boolean;
+  /** Which kinds of sessions the list shows (remembered in this browser). */
+  sessionFilter: SessionFilter;
+  /** Each known session's kind, from Vactory's records (listed sessions, and every session Vactory holds). */
+  kinds: Record<string, SessionKind>;
   activeSessionId: string | null;
   sessionStates: Record<string, SessionState>;
   sessionErrors: Record<string, string>;
@@ -152,6 +166,7 @@ let state: AppState = {
   sessionsLoading: false,
   sessionsLimit: SESSIONS_PAGE,
   sessionsMore: false,
+  kinds: {},
   activeSessionId: null,
   sessionStates: {},
   sessionErrors: {},
@@ -193,21 +208,31 @@ function loadSeen(): Record<string, string> {
     return {};
   }
 }
-function loadSidebar(): Pick<AppState, 'sidebarNav' | 'workList'> {
+function loadSidebar(): Pick<AppState, 'sidebarNav' | 'workList' | 'sessionFilter'> {
   try {
     const v = JSON.parse(localStorage.getItem(SIDEBAR_KEY) ?? '{}');
-    return { sidebarNav: v.nav === true, workList: v.work === 'tickets' || v.work === 'review' ? v.work : 'sessions' };
+    return {
+      sidebarNav: v.nav === true,
+      workList: v.work === 'tickets' || v.work === 'review' ? v.work : 'sessions',
+      sessionFilter: SESSION_FILTERS.some((f) => f.id === v.filter) ? v.filter : 'work',
+    };
   } catch {
-    return { sidebarNav: false, workList: 'sessions' };
+    return { sidebarNav: false, workList: 'sessions', sessionFilter: 'work' };
   }
 }
 
 /** The session is on screen: Work shows sessions (not tickets or review), this one is open, and the page is visible. */
 const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.workList === 'sessions' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
 
-/** A run finished in this session since the person last had it open (in any project). */
+/**
+ * A run finished in this Work or Other session since the person last had it open (in any project).
+ * Checks, refining and improvement sessions are seen where they belong (Review, the ticket, Improve),
+ * so they are not counted here (K-D3). A session whose kind is not known yet counts as Other.
+ */
 export function isUnread(s: AppState, sessionId: string): boolean {
   const st = s.statuses[sessionId];
+  const kind = s.kinds[sessionId] ?? 'other';
+  if (kind !== 'work' && kind !== 'other') return false;
   // A turn that ended with work still running in the background is not done; Claude reports back later.
   return !!st?.turnEndedAt && !st.background && s.seen[sessionId] !== st.turnEndedAt && !viewing(s, sessionId);
 }
@@ -306,6 +331,9 @@ function onMessage(m: ServerMessage) {
     }
     case 'status': {
       const before = state.statuses[m.sessionId]?.status;
+      // A run ended in a session Vactory may have recorded since it was first seen (a check, a refine…).
+      const kind = state.kinds[m.sessionId];
+      if (m.turnEndedAt && m.turnEndedAt !== state.statuses[m.sessionId]?.turnEndedAt && (kind === undefined || kind === 'other')) void loadKinds();
       // A status change is activity now: the row's "x min ago" should say so before the list is next fetched.
       const changed = before !== undefined && before !== m.status;
       setState((s) => ({
@@ -337,6 +365,7 @@ function connect() {
     setState({ connection: 'open' });
     for (const [sessionId, projectId] of subscribed) send({ type: 'subscribe', projectId, sessionId });
     void refreshSessions();
+    void loadKinds();
     void refreshSkills();
     void loadWorktreeSupport();
     void loadWork();
@@ -458,17 +487,50 @@ export function showMoreSessions() {
   return refreshSessions();
 }
 
+/** Lists the sessions the filter asks for, plus the open one and any that needs the person (the server adds those). */
 export async function refreshSessions() {
-  const projectId = state.projectId;
+  const { projectId, sessionFilter, activeSessionId } = state;
   if (!projectId) return setState({ sessions: [] });
   setState({ sessionsLoading: true });
   try {
-    const r = await api<{ sessions: SessionListItem[]; hasMore: boolean }>(`/projects/${projectId}/sessions?limit=${state.sessionsLimit}`);
-    if (state.projectId === projectId) setState({ sessions: r.sessions, sessionsMore: r.hasMore, sessionsLoading: false });
+    const kinds = SESSION_FILTERS.find((f) => f.id === sessionFilter)?.kinds;
+    const query = `limit=${state.sessionsLimit}${kinds ? `&kinds=${kinds.join(',')}` : ''}${activeSessionId ? `&open=${activeSessionId}` : ''}`;
+    const r = await api<{ sessions: SessionListItem[]; hasMore: boolean }>(`/projects/${projectId}/sessions?${query}`);
+    // An answer for another project or another filter is no longer what the list shows.
+    if (state.projectId !== projectId || state.sessionFilter !== sessionFilter) return;
+    setState((s) => ({ sessions: r.sessions, sessionsMore: r.hasMore, sessionsLoading: false, kinds: { ...s.kinds, ...Object.fromEntries(r.sessions.map((x) => [x.sessionId, x.kind])) } }));
   } catch (err) {
     setState({ sessionsLoading: false });
     toast((err as Error).message, 'error');
   }
+}
+
+/** Shows another kind of sessions, from the first page. */
+export function setSessionFilter(sessionFilter: SessionFilter) {
+  setSidebar({ sessionFilter });
+  setState({ sessionsLimit: SESSIONS_PAGE, sessions: [] });
+  return refreshSessions();
+}
+
+/** The kind of every session Vactory holds (every project), for the unread counts. One request at a time; a later call runs once more. */
+let kindsLoading: Promise<void> | null = null;
+let kindsAgain = false;
+export function loadKinds(): Promise<void> {
+  if (kindsLoading) {
+    kindsAgain = true;
+    return kindsLoading;
+  }
+  kindsLoading = api<Record<string, SessionKind>>('/session-kinds')
+    .then((k) => setState((s) => ({ kinds: { ...s.kinds, ...k } })))
+    .catch(() => {}) // the counts keep treating unknown sessions as Other
+    .finally(() => {
+      kindsLoading = null;
+      if (kindsAgain) {
+        kindsAgain = false;
+        void loadKinds();
+      }
+    });
+  return kindsLoading;
 }
 
 export function selectProject(projectId: string) {
@@ -511,6 +573,8 @@ export function openSession(sessionId: string | null) {
   setState({ activeSessionId: sessionId, inspectorOpen: !!attention, ...(attention ? { inspectorTab: 'context' } : {}) });
   if (sessionId && state.projectId) subscribe(state.projectId, sessionId);
   writeHash();
+  // The open session is listed whatever the filter; one the list does not show yet is fetched with it.
+  if (sessionId && !state.sessions.some((x) => x.sessionId === sessionId)) void refreshSessions();
 }
 
 /**
@@ -601,9 +665,9 @@ export function writeHash() {
   history.replaceState(null, '', hash);
 }
 
-function setSidebar(patch: Partial<Pick<AppState, 'sidebarNav' | 'workList'>>) {
+function setSidebar(patch: Partial<Pick<AppState, 'sidebarNav' | 'workList' | 'sessionFilter'>>) {
   setState(patch);
-  localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ nav: state.sidebarNav, work: state.workList }));
+  localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ nav: state.sidebarNav, work: state.workList, filter: state.sessionFilter }));
 }
 
 function setTickets(patch: Partial<AppState['tickets']>) {
@@ -717,8 +781,8 @@ export async function patchExperiment(id: string, patch: Record<string, unknown>
 
 /** Opens a session in the Work workspace (it keeps running regardless of where you look). */
 export async function goToSession(sessionId: string) {
-  await refreshSessions();
-  // If the sidebar shows a list, it is the one with this session in it.
+  // If the sidebar shows a list, it is the one with this session in it: the open session is listed
+  // whatever the filter, and opening one the list does not show yet fetches the list again.
   setSidebar({ workList: 'sessions' });
   setWorkspace('work');
   openSession(sessionId);
