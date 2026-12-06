@@ -502,7 +502,8 @@ describe('Findings and the improvement loop (Step 5)', () => {
     expect(prompt).toContain("What Claude was asked: Let's start work on Linear ticket ENG-43.");
     expect(prompt).toContain('Changes against origin/staging:');
     expect(prompt).toContain('Skills that session used (observed): none observed');
-    expect(prompt).toContain('Checks run in Review: /run-specs');
+    expect(prompt).toContain(`Checks run in Review:\n- /run-specs: no verdict, session ${checkSession}`);
+    expect(prompt).toContain('Findings in Review:\n- [open] Empty search crashes\nnil.name in app/search.ts (from /run-specs)');
     expect(prompt).toContain('most likely originated');
     const obs = (await call(`/projects/${projectId}/improve`)).body.observations.find((o: any) => o.id === r.observation.id);
     expect(obs.status).toBe('investigating');

@@ -22,7 +22,7 @@ const suggestImprove = (s: ChoosableSkill) => /^(reflect|correct|retro|maintain-
 /** A finding being written: from a check's Found issues (pre-filled with Claude's report), or the person's own note. */
 type Draft = { text: string; checkId?: string };
 
-const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', check: 'Check', improve: 'Reflect' };
+const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', monitor: 'Monitor', check: 'Check', improve: 'Improve' };
 
 export function ReviewPanel({ item, changes }: { item: WorkItemListed; changes: WorkChanges | null }) {
   const [draft, setDraft] = useState<Draft | null>(null);

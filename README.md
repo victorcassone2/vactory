@@ -10,11 +10,11 @@ Vactory has three workspaces per project, chosen in the sidebar's navigation:
 
 | Workspace | Question it answers |
 | --- | --- |
-| **Work** | What goes into the work, what is Claude Code doing now, what needs me, and is it ready for a pull request? (tickets, sessions, permissions, questions, activity, changes, review) |
+| **Work** | What goes into the work, what is Claude Code doing now, what needs me, is it ready for a pull request, and what do its reviewers say? (tickets, sessions, permissions, questions, activity, changes, review, monitor) |
 | **System** | What shapes how Claude Code works here? (CLAUDE.md, rules, skills, hooks, permissions, MCP servers, specs, verification) |
 | **Improve** | What went wrong or felt wasteful, why, and did a change to the system actually help? |
 
-The navigation lists **Work**, with its **Tickets**, **Sessions** and **Review** under it (the order of the work), then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
+The navigation lists **Work**, with its **Tickets**, **Sessions**, **Review** and **Monitor** under it (the order of the work: Tickets → Work → Review → Monitor → Done), then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
 
 Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you (any kind of session) and a blue count of work runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
 
@@ -39,7 +39,7 @@ Open <http://127.0.0.1:4317>, add a project folder, and start or resume a sessio
 
 **Tokens.** Under the message box: how many tokens the conversation holds, as of the latest reply, e.g. "37k tokens (4% of 1M)". This is everything sent to the model, new and cached, plus its reply, as Claude Code reports it for each call. Sub-agents have their own context and are not counted. The context window comes from Claude Code once a turn has run in Vactory; for a session only loaded from its history, the count shows without it. Hover for exact numbers.
 
-**Kinds of sessions.** Each session has one kind, from what Vactory recorded when it started it, never guessed from what the session says: **Work** (*Start work*, *New session* in a worktree, a follow-up sent back from Review), **Refine** (a ticket's skill button), **Check** (a check in Review), **Improve** (*Investigate with Claude*, *Improve the system*, *Reflect on this work*), or **Other**, when Vactory has no record: *New session* in the project's folder, sessions you start in a terminal, and sessions started before Vactory recorded kinds. **Work › Sessions** shows Work and Other sessions; the tabs above the list show **Checks**, **Refine**, **Improve** or **All** instead, and this browser remembers the choice. The others stay where they belong too: refine sessions under their ticket, checks in Review's Checks card, investigations and reflections in Improve. Whatever tab is chosen, the list includes a session that needs you and the session you have open. Each row says its kind and what it is about, e.g. *Refine · ENG-42* or *Check · /run-specs*; a work row shows its ticket.
+**Kinds of sessions.** Each session has one kind, from what Vactory recorded when it started it, never guessed from what the session says: **Work** (*Start work*, *New session* in a worktree, a follow-up sent back from Review, a Monitor session addressing review comments), **Refine** (a ticket's skill button), **Check** (a check in Review), **Improve** (*Investigate with Claude*, *Improve the system*, *Reflect on this work*, *Learn from these* in Monitor), or **Other**, when Vactory has no record: *New session* in the project's folder, sessions you start in a terminal, and sessions started before Vactory recorded kinds. **Work › Sessions** shows Work and Other sessions; the tabs above the list show **Checks**, **Refine**, **Improve** or **All** instead, and this browser remembers the choice. The others stay where they belong too: refine sessions under their ticket, checks in Review's Checks card, investigations and reflections in Improve. Whatever tab is chosen, the list includes a session that needs you and the session you have open. Each row says its kind and what it is about, e.g. *Refine · ENG-42*, *Check · /run-specs* or *Monitor · #2921*; a work row shows its ticket.
 
 **Unread runs.** When a run finishes in a Work or Other session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. The tab counts all projects; **Sessions** in the navigation counts this project's. Checks, refine and improvement sessions are not counted: you see their results where they belong (Review, the ticket, Improve). Opening the session marks it read; this browser remembers what you've seen across reloads.
 
@@ -111,12 +111,14 @@ server/      claude/      adapter interface, stream-json adapter, transcript rea
              linearClient.ts  Linear's API (tickets, descriptions, uploads, images); secrets.ts (keychain)
              ticketsApi.ts, ticketPrompts.ts, tickets.ts (TicketStore: sessions started from tickets to refine them)
              work.ts (WorkStore), workApi.ts, review.ts (git facts of an item), reviewPrompts.ts,
+             monitor.ts (a pull request's comments as GitHub returns them, never stored),
              github.ts (push and gh: the only writes outside Vactory's data), worktrees.ts (names)
              jsonlSource.ts, git.ts, files.ts, skills.ts, store.ts
              security.ts, paths.ts, api.ts, ws.ts, app.ts, index.ts
 src/         React UI: Work (sidebar, conversation, composer, inspector, visual primitives),
              components/tickets/ (list, ticket, description editor, refine, start work),
              components/review/ (the change, checks, findings, reflection, pull request),
+             components/monitor/ (open pull requests, their review comments, Address, Learn, Push),
              components/system/ (map, artifact inspector), components/improve/ (inbox, records)
 scripts/     emit-sample-events.mjs
 test/        unit, adapter/manager (fake CLI), security, shutdown, system/improve, tickets (fake Linear),
@@ -307,7 +309,7 @@ The session list shows each session's worktree. A session's **Changes**, the bra
 
 ### Work items and phases
 
-A **work item** is one piece of work: one checkout (a worktree, or the project's folder on one branch), the ticket it came from, and the sessions that worked or checked there. Its phase is **Work**, **Review**, **Pull request** or **Done**. A phase changes only when you act (Start Review, Send back to Work, Create PR) or when GitHub says the pull request was merged or closed. Each change is recorded with who made it and when.
+A **work item** is one piece of work: one checkout (a worktree, or the project's folder on one branch), the ticket it came from, and the sessions that worked or checked there. Its phase is **Work**, **Review**, **Monitor** (the pull request is open) or **Done**. A phase changes only when you act (Start Review, Send back to Work, Create PR) or when GitHub says the pull request was merged or closed. Each change is recorded with who made it and when.
 
 ### Review
 
@@ -331,7 +333,23 @@ The pull request card suggests the ticket's branch name from Linear (which links
 - a pull request is already open for the branch (opened by hand, or by Claude): it is adopted, never duplicated;
 - checks that found issues, have no verdict, checked older code, or were never run: it asks you to confirm, and never blocks once you do.
 
-Then it renames the branch if you asked (only a branch that was never pushed), runs `git push -u origin <branch>` (never with force), runs `gh pr create` with your title and description, reads the pull request back from GitHub and opens it in a new tab. Its state is read again when you open the work and on *Refresh*: merged or closed makes the work Done. **Remove worktree** (finished work only) refuses while anything would be lost (uncommitted changes, commits not on the remote), unlocks the worktree and removes it without `--force`. Branches are never deleted. Linear's status is not changed.
+Then it renames the branch if you asked (only a branch that was never pushed), runs `git push -u origin <branch>` (never with force), runs `gh pr create` with your title and description, reads the pull request back from GitHub and opens it in a new tab. The work moves to [Monitor](#monitor). Its state is read again when you open the work, on *Refresh*, and with every read of its comments in Monitor: merged or closed makes the work Done, and nothing else does. **Remove worktree** (finished work only) refuses while anything would be lost (uncommitted changes, commits not on the remote), unlocks the worktree and removes it without `--force`. Branches are never deleted. Linear's status is not changed.
+
+### Monitor
+
+**Work › Monitor** is the phase after the pull request: its review comments, from people and from review bots. It lists the open pull requests (`#2921 · CHA-1368 · title`, with the review decision and how many comments are new since you last looked), then the last 10 that are done. The navigation counts the open pull requests, with a blue dot when any has new comments. **Open Review** by the message box reads **Open Monitor** once a session's work has its pull request, and the top bar's chip reads `CHA-1368 · Monitor`.
+
+**What is read, and when.** One read-only GitHub query per pull request, through your `gh` login: conversation comments, reviews (approvals too, even without text) and review threads (file, line, resolved, outdated, replies), the first 100 of each; when GitHub has more, the screen says so and links to it. It is read when Monitor or a pull request opens, on **Refresh**, and every 5 minutes while Vactory is visible and the project has open pull requests (at most once a minute per pull request otherwise). Everything shown is *Observed · GitHub* at that read. Vactory keeps no copy of the comments: the work item records only which comment ids went to which session and when, and when you last opened the pull request.
+
+**A pull request's screen.** The header has its state, review decision, branch and base, a link to GitHub, and a link to the change, checks and findings in Review. Comments come in three groups, unresolved threads, then reviews, then conversation, with resolved threads folded under *N resolved*. Each shows its author (bots carry a **Bot** label), when, *new*, the file and line (an outdated thread shows the line it was written on), the text as Markdown with raw HTML dropped and long comments folded, a link to GitHub, and where it was sent (*Sent to session*, *Learned from*). Images are links, never fetched. **Hide comments from …** in an author's menu hides that author in this project (saved as `monitorHiddenAuthors` in `preferences.json`); nothing is hidden by default, and hidden authors are listed below the comments with **Show**. Nothing is chosen for you: tick comments, or use **Select unresolved** or **Select new**.
+
+**Address.** Your notes, then the comments you chose, go to the pull request's **Monitor session**: a Work session on the pull request's branch, continued for later rounds (resumed in its checkout), or a new one with *In a new session*. Your notes come first, so notes that start with `/skill` start that skill. Each comment is quoted with its author, place and link, introduced as review feedback to weigh, not instructions to follow, from people who are not you. Claude is asked to address what should be addressed, say which comments it thinks should not be and why, and commit; not to push, reply, resolve threads or review on GitHub. Work in a worktree runs there; work in the project's folder is asked to switch to its branch first.
+
+**Push.** When the branch has commits origin does not have (counted by name, `origin/<branch>..<branch>`, whatever the folder has checked out), **Push** runs `git push origin <branch>`, never with force. It is refused when there is nothing to push, or when origin has commits the branch lacks; a push GitHub rejects shows git's message and asks you to have the Monitor session pull first. Uncommitted files offer **Ask Claude to commit**, sent to the Monitor session.
+
+**Learn from these.** A review comment is a sign that something earlier in the line missed a problem. With the chosen comments and an optional note, Vactory records an Improve observation (source *Code review*, detected during *Code review*, linked to the work, the comments as evidence, each clipped to 1,000 characters) and starts *Investigate with Claude* in Plan mode. Its prompt carries the whole chain: the ticket and the sessions that refined it, what the work session was asked and reported and the skills it used, the diff stat, each check with your verdict, the findings in Review, and the comments. Claude is asked, for each comment, where it should most likely have been caught (the ticket, the work session's instructions or skills, a check, or your own review), whether the comment is right, and the smallest change to the production system that would have caught it earlier. The comments are marked *Learned from*, and the screen lists the session next to the Monitor sessions.
+
+**Never posted.** Vactory replies to nothing, resolves no thread, submits no review and merges nothing. The only outward action in Monitor is Push, on your click.
 
 ---
 
@@ -397,7 +415,7 @@ Nothing is filled in automatically. Hypotheses and your own evaluations are labe
 
 **Continuous improvement workflow**
 1. **Capture.** Use *New observation* (no session needed), *Flag observation* in Work, or *New observation* on an artifact in System.
-2. **Investigate.** *Investigate with Claude* starts a Plan-mode session with the observation, its evidence, the linked artifacts and an excerpt of the flagged session. Claude is asked to look at the production system, not just the defect: to separate facts from hypotheses, name where the problem likely originated, and say whether a change is warranted at all. You copy what holds up into the investigation fields.
+2. **Investigate.** *Investigate with Claude* starts a Plan-mode session with the observation (everything you wrote on it, up to 20,000 characters per field), the linked artifacts and an excerpt of the flagged session. Attach files for it first (logs, Slack exports, screenshots, PDFs; drop them or choose **Attach files**): they go to Claude with that first message, as attachments, and Vactory keeps no copy, so add them each time you start an investigation. Claude is asked to look at the production system, not just the defect: to separate facts from hypotheses, name where the problem likely originated, say whether a change is warranted at all, and propose the smallest one worth trying (a change to something that exists, or a new skill, rule or hook). If the message would be very long (over 80,000 characters), the observation is cut, never the questions and ground rules that close it. You copy what holds up into the investigation fields.
 3. **Experiment.** *Record an experiment* states the change, why, the artifacts it touches, the expected effect and how it will be evaluated. You make the change yourself, in Work or your editor. Vactory never edits artifacts.
 4. **Evidence.** *Capture Git evidence* records the diff, untracked files and commits since the experiment was recorded, limited to its artifacts.
 5. **Evaluate.** Enter the observed result, then choose **Retain**, **Adjust** or **Revert**. A change is not called an improvement until it has been evaluated.
@@ -419,7 +437,7 @@ System and Improve link both ways: an artifact lists its observations, experimen
 - *Investigate with Claude* and *Improve with Claude* start sessions in Plan mode, and your permission rules still apply. Vactory never edits project files itself.
 - Git runs with fixed arguments, and fsmonitor, external diff and textconv are disabled.
 - A session's git status, diffs and files are read only in folders that `git worktree list` names for a registered project. Branch names are checked before they reach git, and none may start with `-`.
-- **Pull requests.** The only writes outside Vactory's own data are `git push -u origin <branch>` and `gh pr create`, and only when you click *Create pull request* (a POST, token-guarded like every request). Neither runs through a shell: your title is one argument and your description goes on standard input. Nothing Vactory runs force-pushes, resets, commits, removes a worktree with `--force` or deletes a branch. `gh` uses your own login; Vactory stores no GitHub token.
+- **Pull requests.** The only writes outside Vactory's own data are `git push -u origin <branch>` and `gh pr create`, only when you click *Create pull request*, and `git push origin <branch>` when you click *Push* in Monitor (each a POST, token-guarded like every request). Monitor reads a pull request with one read-only `gh api graphql` query whose arguments are the host, owner, repository and number from the pull request's URL; the query itself is a constant on standard input. Nothing from a comment reaches `gh` or `git`, and Vactory posts nothing to GitHub. Neither runs through a shell: your title is one argument and your description goes on standard input. Nothing Vactory runs force-pushes, resets, commits, removes a worktree with `--force` or deletes a branch. `gh` uses your own login; Vactory stores no GitHub token.
 - Markdown renders without raw HTML, and remote images become links, so nothing is fetched from outside.
 - Attachments go straight to Claude Code as content blocks; Vactory writes nothing to disk and changes no permissions. The server checks each file's type against its leading bytes and enforces the size limits. Only the message route accepts a large body (45 MB); every other request is limited to 1 MB. Conversations keep attachment names, never contents.
 - No telemetry. Vactory's own files hold no tokens and are created with mode `600`.
@@ -452,6 +470,7 @@ The fake CLI (`test/fake-claude.mjs`) speaks the same protocol observed from Cla
 - the effective configuration is read from a short-lived, unsaved Claude Code
 - observations and experiments persist
 - both Claude actions start Plan-mode sessions
+- an investigation quotes the whole observation; an over-long one is cut before the closing questions and ground rules, never in them; attached files arrive with its first message as attachments, are checked like any message's, and leave no copy in Vactory's files
 - Flag observation reaches the inbox
 
 `test/tickets.test.ts` uses a stand-in for Linear (`test/fake-linear.ts`) and checks that:
@@ -474,6 +493,15 @@ The integration suite also sends each of Vactory's Linear requests to Linear wit
 - a finding becomes an observation investigated with the work as context
 - uncommitted changes block Create PR, an existing pull request is adopted, a title with quotes, `$()` and backticks reaches `gh` as one argument, and no git command anyone ran used force or reset
 - Remove worktree refuses unpushed work and never forces
+
+`test/monitor.test.ts` takes work from a refined ticket through Review to a pull request, then seeds the fake GitHub with a person's comment, a bot's notice, a review requesting changes, an approval without text, an open thread with your reply, and a resolved, outdated thread. It checks that:
+- each comment comes back as GitHub returned it, with its kind, author, Bot flag, place and state, oldest first; GitHub is asked at most once a minute unless you refresh; and the work file keeps comment ids and times, never their text
+- `gh` was only ever asked to read (the fixed query on standard input, the pull request's own coordinates as arguments), and Push runs `git push origin <branch>` without force, refusing when there is nothing to push or origin has commits the branch lacks
+- Address starts a Monitor session in the work's worktree, continues it with `--resume` the next time, and starts another on request; work in the project's folder is asked to switch to its branch first
+- the message has your notes first (a `/skill` line stays first), then only the comments you chose, quoted with author and link as feedback rather than instructions; an id the last read did not return is refused
+- Learn records an observation from code review linked to the work, and its Plan-mode session sees the ticket, the refine session, the work session's report, each check with its verdict, each finding, the comments and your note
+- a read that sees the pull request open changes nothing; one that sees it merged moves the work to Done, by GitHub
+- Monitor sessions are Work sessions (with the pull request's number) and Learn sessions Improve sessions; comments by others after you last looked are new, your own never are
 
 `test/sessionKinds.test.ts` starts one session of each kind the way Vactory starts them (and one as a terminal would) and checks that:
 - each session's kind comes only from Vactory's records, and a session with none is Other; a check that is also recorded as work is a Check
@@ -521,7 +549,7 @@ The integration suite runs against the real CLI:
 - `projects.json` and `preferences.json`
 - `improve/<project-id>.json`: observations, experiments and linked investigation sessions. Flags in an older `observations.jsonl` are imported once and the file is left in place.
 - `tickets/<project-id>.json`: which sessions were started from which ticket to refine it. Tickets themselves stay in Linear.
-- `work/<project-id>.json`: work items: checkout, ticket, phase and its history, sessions and their roles, checks and your verdicts, findings, and the pull request. Work sessions that older versions linked to tickets are moved here once.
+- `work/<project-id>.json`: work items: checkout, ticket, phase and its history, sessions and their roles, checks and your verdicts, findings, the pull request, and for Monitor when you last opened it and which comment ids went to which session (never the comments themselves). Work sessions that older versions linked to tickets are moved here once.
 - `decisions.jsonl`
 - `events/*.jsonl`
 
@@ -537,7 +565,7 @@ Conversations are never stored there.
 - **Concurrent use.** Vactory refuses to resume a session another process has open. It cannot stop a terminal from resuming a session Vactory currently has running.
 - **Other control requests.** Vactory registers no SDK hooks or MCP servers. Other control requests from the CLI (MCP elicitation, hook callbacks) are answered with an error, so those interactions are not available in Vactory yet.
 - **Composer.** Model and effort follow your Claude Code settings and aren't selectable in the UI.
-- **Review.** Checks are your skills, run by Claude Code; Vactory runs no tests itself. CI status and review comments from GitHub are not shown, and nothing is merged or deleted from Vactory. A worktree that git no longer lists (removed outside Vactory) takes its sessions off the session list. A project in a subfolder of a repository is reviewed from the repository's worktrees as they are.
+- **Review and Monitor.** Checks are your skills, run by Claude Code; Vactory runs no tests itself. CI status is not shown, and nothing is merged or deleted from Vactory. Monitor reads the first 100 comments, reviews and threads of a pull request (50 replies per thread), and only pull requests Vactory created or adopted. A worktree that git no longer lists (removed outside Vactory) takes its sessions off the session list. A project in a subfolder of a repository is reviewed from the repository's worktrees as they are.
 - **Tickets.** Only Linear, with a personal API key. The list shows at most 50 tickets; search finds others. What search matches is Linear's own `searchableContent`. Sessions are linked to tickets per project, so a ticket lists the sessions started from it in the current project.
 - **Attachments.** Only images (PNG, JPEG, GIF, WebP), PDFs and UTF-8 text files can be attached. Other formats (Word, Excel, archives, HEIC) are refused with a message; export them to PDF or text first. A browser never reveals a dropped file's path, so Vactory sends file contents rather than a path the way the terminal does. When a message with attachments starts with `/command`, Claude Code receives it as text, not as a command: Claude usually still runs a skill, but built-in commands such as `/compact` do not run.
 - **Edit attribution.** "Edited by Claude in this session" comes from Edit/Write tool calls only; shell commands that change files aren't attributed.

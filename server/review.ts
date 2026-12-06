@@ -3,13 +3,14 @@
  * whether there is anything to review. All observed; nothing here changes the repository.
  */
 import type { CheckoutInfo, SessionKind } from '../shared/api';
-import { workSessionOf, type WorkGitSummary, type WorkItem } from '../shared/work';
+import { workSessionOf, type Check, type Finding, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { conflict } from './errors';
 import { baseBranchOf, branchFacts, checkoutListed, defaultBase, diffStat, gitStatus, mergeBase, refExists, treeFingerprint, type BranchFacts } from './git';
 import { clip } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project } from './store';
 import { skillsUsedIn } from './system/detail';
+import type { TicketStore } from './tickets';
 
 /** The folder an item's code is in, while it exists. */
 export async function itemRoot(project: Project, item: WorkItem): Promise<string | null> {
@@ -104,17 +105,25 @@ export async function reviewFacts(project: Project, checkoutPath: string, item: 
 }
 
 /**
- * What an investigation needs to know about the work a finding came from: the ticket (the intent),
- * what Claude was asked and what it said it did, the diff stat, and the skills the work session used.
+ * What an investigation needs to know about the work an observation came from, from the ticket to
+ * Review (M5): the ticket (the intent) and the sessions that refined it; what the work session was
+ * asked and what it said it did, and the skills it used; the diff stat; each check with my verdict;
+ * the findings in Review; the pull request.
  */
-export async function workItemContext(p: Project, item: WorkItem, manager: SessionManager): Promise<string> {
+export async function workItemContext(p: Project, item: WorkItem, manager: SessionManager, tickets: TicketStore): Promise<string> {
   const lines: string[] = [`Work: ${item.title || '(untitled)'}`];
-  if (item.ticket) lines.push(`Ticket (the intent): ${item.ticket.identifier}${item.ticket.title ? ` ${item.ticket.title}` : ''}${item.ticket.url ? ` ${item.ticket.url}` : ''}`);
+  if (item.ticket) {
+    lines.push(`Ticket (the intent): ${item.ticket.identifier}${item.ticket.title ? ` ${item.ticket.title}` : ''}${item.ticket.url ? ` ${item.ticket.url}` : ''}`);
+    const refines = (await tickets.sessions(p.id)).filter((l) => l.ticketId === item.ticket!.id);
+    const listed = await Promise.all(refines.map(async (l) => `- ${l.skill ? `/${l.skill}` : 'refine'}: session ${l.sessionId}${await manager.transcriptOf(p, l.sessionId).then((t) => (t ? `, transcript ${t}` : ''), () => '')}`));
+    lines.push(listed.length ? `Sessions that refined the ticket:\n${listed.join('\n')}` : 'No session refined the ticket in Vactory.');
+  }
   const [root, baseRef] = await Promise.all([itemRoot(p, item), itemBase(p, item)]);
   const head = itemHead(item);
   const mb = root && baseRef ? await mergeBase(root, baseRef, head).catch(() => null) : null;
   if (root && mb) lines.push(`Changes against ${baseRef}:\n${clip(await diffStat(root, mb, head), 2000)}`);
-  const workSession = workSessionOf(item);
+  // The work as it was done before the pull request, not a later Monitor session.
+  const workSession = workSessionOf(item, ['work', 'follow-up']);
   if (workSession) {
     try {
       const st = (await manager.load(p, workSession.sessionId)).state;
@@ -129,7 +138,12 @@ export async function workItemContext(p: Project, item: WorkItem, manager: Sessi
       lines.push(`Work session ${workSession.sessionId}: could not be read`);
     }
   }
-  const checks = item.checks.map((c) => `/${c.skill}${c.verdict ? ` (${c.verdict.result === 'passed' ? 'passed' : 'found issues'}, my verdict)` : ''}`);
-  if (checks.length) lines.push(`Checks run in Review: ${checks.join(', ')}`);
-  return clip(lines.join('\n'), 5000);
+  const verdict = (c: Check) => (c.verdict ? `${c.verdict.result === 'passed' ? 'passed' : 'found issues'} (my decision)` : 'no verdict');
+  lines.push(item.checks.length ? `Checks run in Review:\n${item.checks.map((c) => `- /${c.skill}: ${verdict(c)}, session ${c.sessionId}`).join('\n')}` : 'No checks were run in Review.');
+  if (item.findings.length) {
+    const from = (f: Finding) => (f.source === 'human-review' ? 'my review note' : `from /${item.checks.find((c) => c.id === f.checkId)?.skill ?? 'a check'}`);
+    lines.push(`Findings in Review:\n${item.findings.map((f) => `- [${f.status}] ${clip(f.text.trim(), 600)} (${from(f)}${f.file ? `, ${f.file}` : ''})`).join('\n')}`);
+  }
+  if (item.pr?.url) lines.push(`Pull request: ${item.pr.url}`);
+  return clip(lines.join('\n'), 8000);
 }

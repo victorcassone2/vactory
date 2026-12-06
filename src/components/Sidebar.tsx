@@ -8,6 +8,7 @@ import {
   addProject,
   isUnread,
   needsYou,
+  newComments,
   newSession,
   openSession,
   presentStatus,
@@ -74,6 +75,9 @@ function Navigation() {
   const mine = useStore((s) => s.tickets.mine);
   const openObservations = useStore((s) => s.improve.observations.filter((o) => o.status !== 'closed').length);
   const inReview = useStore((s) => s.work.items.filter((i) => i.phase === 'review').length);
+  const openPrs = useStore((s) => s.work.items.filter((i) => i.phase === 'pr').length);
+  // Any open pull request with comments newer than the person's last look (from authors they have not hidden).
+  const newOnPrs = useStore((s) => s.work.items.some((i) => i.phase === 'pr' && newComments(s, i).length > 0));
   const chevron = <ChevronRight size={14} className="nav-chevron" />;
   return (
     <nav className="sidebar-nav" aria-label="Workspace">
@@ -99,6 +103,14 @@ function Navigation() {
         <span className="item-title">Review</span>
         <span className="item-trail">
           {projectId && inReview ? <span className="item-count">{inReview}</span> : null}
+          {chevron}
+        </span>
+      </button>
+      <button className="item nav-child" disabled={!projectId} title="Phase 4: review comments on open pull requests, from people and bots" onClick={() => showSidebarList('monitor')}>
+        <span className="item-title">Monitor</span>
+        <span className="item-trail">
+          {projectId && newOnPrs ? <i className="status-dot blue" role="img" aria-label="New review comments since you last looked" title="New review comments since you last looked" /> : null}
+          {projectId && openPrs ? <span className="item-count">{openPrs}</span> : null}
           {chevron}
         </span>
       </button>
@@ -258,12 +270,12 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
   );
 }
 
-/** What Vactory recorded about why the session was started, for its row: "Refine · ENG-42", "Check · /run-specs", "Improve"; a work session's ticket. */
+/** What Vactory recorded about why the session was started, for its row: "Refine · ENG-42", "Check · /run-specs", "Monitor · #2921", "Improve"; a work session's ticket. */
 function kindLabel(s: SessionListItem): string | null {
   const ticket = s.about?.identifier;
   switch (s.kind) {
     case 'work':
-      return ticket ?? null;
+      return s.about?.pr ? `Monitor · #${s.about.pr}` : (ticket ?? null);
     case 'refine':
       return ticket ? `Refine · ${ticket}` : 'Refine';
     case 'check':

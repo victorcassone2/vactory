@@ -7,7 +7,9 @@ import { execFile } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
+import type { Attachment } from '../shared/attachments';
 import type { Item } from '../shared/session';
+import { AttachmentsInput, checkAttachments } from './attachments';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { badRequest, forbidden, notFound, parseBody as body } from './errors';
 import { gitSnapshot } from './git';
@@ -41,12 +43,16 @@ export class SystemService {
 
 const MAX_FILE = 512 * 1024;
 
+/** Where in the process review comments on a pull request are detected (one of PROCESS_POINTS). */
+export const CODE_REVIEW = 'Code review';
+
 /**
  * Investigate with Claude: a plan-mode session with the observation, its artifacts, an excerpt of the
- * session where it was flagged, and (for a finding from Review) the work it was found in. One path
- * for Improve's button and for "Improve the system" on a finding in Review.
+ * session where it was flagged, and (for a finding from Review, or review comments on a pull request)
+ * the work it was found in. One path for Improve's button, "Improve the system" on a finding in Review,
+ * and Monitor's "Learn from these".
  */
-export type Investigator = (p: Project, o: Observation) => Promise<string>;
+export type Investigator = (p: Project, o: Observation, attachments?: Attachment[]) => Promise<string>;
 
 export function makeInvestigator(deps: { manager: SessionManager; improve: ImproveStore; system: SystemService; workContext: (p: Project, o: Observation) => Promise<string | null> }): Investigator {
   const { manager, improve, system } = deps;
@@ -71,10 +77,14 @@ export function makeInvestigator(deps: { manager: SessionManager; improve: Impro
   }
 
 
-  return async (p, o) => {
+  return async (p, o, attachments = []) => {
     const inv = await system.inventory(p);
     const artifacts = inv.artifacts.filter((a) => o.artifacts.includes(a.id));
-    const sessionId = await manager.startWith(p, investigateObservationPrompt(o, artifacts, await sessionContext(p, o), await deps.workContext(p, o).catch(() => null)), 'plan');
+    // Raised on a pull request (Monitor's Learn) or found in Review: the same work context, asked about differently.
+    const stage = o.detectedIn === CODE_REVIEW ? 'pull-request' : 'review';
+    const prompt = investigateObservationPrompt(o, artifacts, await sessionContext(p, o), await deps.workContext(p, o).catch(() => null), stage, attachments.map((a) => a.name));
+    // Files go into the first message only, as content blocks: Vactory keeps no copy.
+    const sessionId = await manager.startWith(p, prompt, 'plan', attachments);
     await improve.linkSession(p.id, { sessionId, purpose: 'investigate-observation', artifactIds: o.artifacts, observationId: o.id });
     if (o.status === 'observed') await improve.updateObservation(p.id, o.id, { status: 'investigating' });
     return sessionId;
@@ -170,10 +180,12 @@ export function createSystemApi(deps: { store: Store; manager: SessionManager; i
     res.json(await improve.updateObservation(project(req).id, String(req.params.observationId), body(ObservationPatch, req)));
   });
 
+  /** Investigate with Claude, optionally with files (logs, exports, screenshots) for its first message. */
   api.post('/projects/:projectId/improve/observations/:observationId/investigate', async (req, res) => {
     const p = project(req);
+    const { attachments } = body(z.object({ attachments: AttachmentsInput }).strict(), req);
     const o = await improve.observation(p.id, String(req.params.observationId));
-    res.json({ sessionId: await deps.investigate(p, o) });
+    res.json({ sessionId: await deps.investigate(p, o, checkAttachments(attachments)) });
   });
 
   api.post('/projects/:projectId/improve/experiments', async (req, res) => {

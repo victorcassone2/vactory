@@ -9,7 +9,7 @@ import { PHASE_LABEL, workSessionOf, type WorkChanges, type WorkItemListed } fro
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
-import { loadWork, openTicket, selectWorkItem, startReview, toast, useStore } from '../../lib/store';
+import { loadWork, openMonitor, openTicket, selectWorkItem, showSidebarList, startReview, toast, useStore } from '../../lib/store';
 import { LETTER, LoadedDiff } from '../DiffView';
 import { Sidebar } from '../Sidebar';
 import { EvidenceLabel } from '../viz/Evidence';
@@ -79,9 +79,9 @@ function ReviewIntro() {
 
 // ------------------------------------------------------------------ the list
 
+/** Work with an open pull request is in Monitor; Review links there. */
 const GROUPS: { phase: WorkItemListed['phase']; label: string }[] = [
   { phase: 'review', label: 'In review' },
-  { phase: 'pr', label: 'Pull request open' },
   { phase: 'work', label: 'In work' },
   { phase: 'done', label: 'Done' },
 ];
@@ -92,9 +92,15 @@ function ReviewList() {
   const error = useStore((s) => s.work.error);
   // A worktree is created by the session's first message; work that never started is not listed.
   const shown = items.filter((i) => i.checkoutExists || i.phase !== 'work');
+  const prs = shown.filter((i) => i.phase === 'pr').length;
   return (
     <>
       {error ? <p className="sidebar-note form-error">{error}</p> : null}
+      {prs ? (
+        <button className="sidebar-note link review-to-monitor" onClick={() => showSidebarList('monitor')}>
+          {prs} pull request{prs === 1 ? '' : 's'} open: in Monitor →
+        </button>
+      ) : null}
       {shown.length === 0 ? <p className="sidebar-note">No work yet. Starting work on a ticket, or a new session, begins one; Start Review in a session brings it here.</p> : null}
       {GROUPS.map((g) => {
         const list = shown.filter((i) => i.phase === g.phase).slice(0, g.phase === 'done' ? 10 : undefined);
@@ -207,6 +213,15 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
           <EvidenceLabel evidence="observed" source={{ kind: 'git' }} />
         </div>
 
+        {item.phase === 'pr' ? (
+          <p className="notice">
+            Its pull request is open. Review comments, Push and the Monitor sessions are in{' '}
+            <button className="link" onClick={() => openMonitor(item.id)}>
+              Monitor
+            </button>
+            .
+          </p>
+        ) : null}
         {!changes ? <LoaderCircle size={16} className="spin" /> : null}
         {changes?.error ? <p className="form-error">{changes.error}</p> : null}
         {git?.checkedOutInstead ? (

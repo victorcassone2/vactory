@@ -137,13 +137,17 @@ export class WorkStore {
     return item;
   }
 
-  /** Changes an item. `fn` runs synchronously on the stored item, so concurrent changes cannot interleave. */
-  async update(projectId: string, id: string, fn: (item: WorkItem) => void): Promise<WorkItem> {
+  /**
+   * Changes an item. `fn` runs synchronously on the stored item, so concurrent changes cannot
+   * interleave. `touch: false`: a record that is not a change to the work (a read of GitHub that found
+   * nothing new, the person looking), so updatedAt stays.
+   */
+  async update(projectId: string, id: string, fn: (item: WorkItem) => void, { touch = true }: { touch?: boolean } = {}): Promise<WorkItem> {
     const d = await this.load(projectId);
     const item = d.items.find((i) => i.id === id);
     if (!item) throw notFound('No such work item');
     fn(item);
-    item.updatedAt = new Date().toISOString();
+    if (touch) item.updatedAt = new Date().toISOString();
     await this.persist(projectId, d);
     return item;
   }

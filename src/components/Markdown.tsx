@@ -75,9 +75,39 @@ function LinearImage({ src, alt }: { src?: string; alt?: string }) {
 
 const ticketComponents: Components = { ...components, img: ({ src, alt }) => <LinearImage src={typeof src === 'string' ? src : undefined} alt={alt} /> };
 
-export const Markdown = memo(function Markdown({ text: raw, className, writing = false, linearImages = false }: { text: string; className?: string; writing?: boolean; linearImages?: boolean }) {
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' };
+
+/** Raw HTML as plain text: comments and tags removed, the text between them kept. */
+export const htmlToText = (html: string) =>
+  html
+    .replace(/<!--[\s\S]*?(-->|$)/g, '')
+    .replace(/<\/?[a-zA-Z][^<>]*>/g, '')
+    .replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, e: string) => ENTITIES[e]);
+
+type MdNode = { type: string; value?: string; children?: MdNode[] };
+const FLOW = new Set(['root', 'blockquote', 'listItem', 'footnoteDefinition']);
+
+/**
+ * A remark step for text whose authors write in HTML (review bots): each raw HTML node becomes its
+ * text, so nothing renders as HTML and nothing readable is lost. Code keeps its `<` as written.
+ */
+function remarkHtmlAsText() {
+  const walk = (node: MdNode) => {
+    if (!node.children) return;
+    node.children = node.children.flatMap((c): MdNode[] => {
+      if (c.type !== 'html') return (walk(c), [c]);
+      const text = htmlToText(c.value ?? '');
+      if (!FLOW.has(node.type)) return text ? [{ type: 'text', value: text }] : [];
+      return text.trim() ? [{ type: 'paragraph', children: [{ type: 'text', value: text.trim() }] }] : [];
+    });
+  };
+  return (tree: MdNode) => walk(tree);
+}
+
+/** `htmlAsText`: raw HTML shows as its text, its tags dropped (review bots write most of their comments in HTML). */
+export const Markdown = memo(function Markdown({ text: raw, className, writing = false, linearImages = false, htmlAsText = false }: { text: string; className?: string; writing?: boolean; linearImages?: boolean; htmlAsText?: boolean }) {
   const linear = useStore((s) => s.linear);
-  const remarkPlugins = useMemo<PluggableList>(() => (linear ? [remarkGfm, [remarkLinearLinks, linear]] : [remarkGfm]), [linear]);
+  const remarkPlugins = useMemo<PluggableList>(() => [remarkGfm, ...(linear ? [[remarkLinearLinks, linear] as const] : []), ...(htmlAsText ? [remarkHtmlAsText] : [])] as PluggableList, [linear, htmlAsText]);
   // YAML frontmatter (skills, rules, agents) is shown as data, not rendered as prose.
   const fm = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/.exec(raw);
   const text = fm ? `\`\`\`yaml\n${fm[1]}\n\`\`\`\n\n${raw.slice(fm[0].length)}` : raw;

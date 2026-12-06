@@ -46,6 +46,8 @@ export const Preferences = z
     reviewSkills: SkillList,
     /** Skills offered to reflect on finished work (improve the system). Absent: suggested. */
     improveSkills: SkillList,
+    /** Monitor: GitHub authors whose comments are hidden, per project id (M-D4). Absent: none. */
+    monitorHiddenAuthors: z.record(z.string().max(100), z.array(z.string().min(1).max(100)).max(200)).optional(),
   })
   .strict();
 export type Preferences = z.infer<typeof Preferences>;

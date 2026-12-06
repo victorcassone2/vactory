@@ -18,7 +18,8 @@ export interface KindSources {
 /** When a session has several records (only with data from before kinds existed), the first kind here wins (K-D1). */
 const PRECEDENCE: SessionKind[] = ['check', 'improve', 'refine', 'work'];
 
-const ROLE_KIND: Record<WorkSessionRole, SessionKind> = { work: 'work', 'follow-up': 'work', check: 'check', improve: 'improve' };
+/** A Monitor session changes code on the pull request's branch: it is work (M7). */
+const ROLE_KIND: Record<WorkSessionRole, SessionKind> = { work: 'work', 'follow-up': 'work', monitor: 'work', check: 'check', improve: 'improve' };
 
 /** The kind of every session Vactory has a record of; a session missing from the map is Other. */
 export async function sessionKinds(projectId: string, { tickets, work, improve }: KindSources): Promise<Map<string, SessionKindInfo>> {
@@ -31,7 +32,8 @@ export async function sessionKinds(projectId: string, { tickets, work, improve }
   for (const l of refines) add(l.sessionId, { kind: 'refine', about: { identifier: l.identifier, ...(l.skill ? { skill: l.skill } : {}) } });
   for (const i of items) {
     for (const s of i.sessions) {
-      add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier } : {}), ...(s.skill ? { skill: s.skill } : {}) } });
+      const pr = s.role === 'monitor' && i.pr?.number ? { pr: i.pr.number } : {};
+      add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
     }
   }
   for (const l of improvements.sessions) add(l.sessionId, { kind: 'improve', ...(l.workItemId ? { about: { workItemId: l.workItemId } } : {}) });

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { join } from 'node:path';
@@ -260,6 +261,59 @@ describe('System and Improve API', () => {
     expect(detail.observations.map((o: any) => o.id)).toEqual([obs.id]);
     // Both sessions involve the skill: one was started from it, one from an observation linked to it.
     expect(detail.sessions.map((s: any) => s.sessionId).sort()).toEqual([s1, s2].sort());
+  });
+
+  describe('what an investigation receives', () => {
+    const firstMessage = (sessionId: string) => factory.manager.get(sessionId).state.items.find((i) => i.kind === 'user') as { text: string; attachments?: { kind: string; name: string }[] } | undefined;
+    const observe = async (fields: Record<string, unknown>) => (await call(`/projects/${projectId}/improve/observations`, { method: 'POST', body: { title: 'Checkout totals off by a cent', ...fields } })).body;
+    const investigate = async (id: string, attachments?: unknown[]) => {
+      const r = await call(`/projects/${projectId}/improve/observations/${id}/investigate`, { method: 'POST', body: attachments ? { attachments } : undefined });
+      if (r.status !== 200) return r;
+      await waitFor(() => firstMessage(r.body.sessionId), 8000, 'first message');
+      return { ...r, message: firstMessage(r.body.sessionId)! };
+    };
+    const RULES_END = 'Say "unknown" rather than guessing.';
+
+    it('quotes everything I wrote on the observation, not the first 1,500 characters', async () => {
+      const details = `${'Customer report from Slack. '.repeat(500)}END-OF-DETAILS`;
+      const evidence = `${'2026-12-06T10:00:00Z checkout total=10.01 expected=10.00\n'.repeat(300)}END-OF-EVIDENCE`;
+      const cause = `${'Rounding before discount. '.repeat(100)}END-OF-CAUSE`;
+      expect(details.length).toBeGreaterThan(13_000);
+      expect(evidence.length).toBeGreaterThan(16_000);
+      const o = await observe({ description: details, evidence, investigation: { cause } });
+      const r = (await investigate(o.id)) as { message: { text: string } };
+      expect(r.message.text).toContain(details);
+      expect(r.message.text).toContain(evidence);
+      expect(r.message.text).toContain(cause);
+      expect(r.message.text.trimEnd().endsWith(RULES_END)).toBe(true);
+    });
+
+    it('cuts an over-long observation, never the questions and ground rules that close the message', async () => {
+      const long = (tag: string) => `${tag} `.repeat(10_000).slice(0, 19_990);
+      const o = await observe({ description: long('d'), evidence: long('e'), investigation: { actual: long('a'), expected: long('x'), cause: long('c') } });
+      const r = (await investigate(o.id)) as { message: { text: string } };
+      expect(r.message.text.length).toBeLessThanOrEqual(80_000);
+      expect(r.message.text).toContain('…(truncated)');
+      expect(r.message.text).toContain('Please investigate:\n1. What actually happened');
+      expect(r.message.text.trimEnd().endsWith(RULES_END)).toBe(true);
+    });
+
+    it('sends the files I attach with the first message, as attachments, and keeps no copy', async () => {
+      const marker = `slack-export-${Date.now()}`;
+      const pdf = Buffer.from('%PDF-1.4\n%fake\n').toString('base64');
+      const o = await observe({ evidence: 'See the attached export.' });
+      const r = (await investigate(o.id, [
+        { kind: 'text', name: 'slack-export.txt', text: `#incidents ${marker}: totals off by a cent` },
+        { kind: 'pdf', name: 'incident.pdf', mediaType: 'application/pdf', data: pdf },
+      ])) as { message: { text: string; attachments?: unknown[] } };
+      expect(r.message.attachments).toEqual([{ kind: 'text', name: 'slack-export.txt' }, { kind: 'pdf', name: 'incident.pdf' }]);
+      expect(r.message.text).toContain('Files I attached to this message as evidence (logs, exports, screenshots): slack-export.txt, incident.pdf.');
+      // Vactory's own files never hold an attachment's contents.
+      expect(spawnSync('grep', ['-rl', marker, join(dir, 'api-home')]).status).toBe(1); // 1: no file matches
+      // The server checks files as it does for any message; without files, nothing is said about them.
+      expect((await investigate(o.id, [{ kind: 'pdf', name: 'x.pdf', mediaType: 'application/pdf', data: Buffer.from('nope').toString('base64') }])).status).toBe(400);
+      expect(((await investigate(o.id)) as { message: { text: string } }).message.text).not.toContain('Files I attached');
+    });
   });
 
   it('validates observation input and rejects unknown fields', async () => {

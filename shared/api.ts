@@ -21,7 +21,7 @@ export const SESSION_KINDS: readonly SessionKind[] = ['work', 'refine', 'check',
 export interface SessionKindInfo {
   kind: SessionKind;
   /** What the kind is about, for the row: a ticket identifier, a skill, a work item. */
-  about?: { identifier?: string; skill?: string; workItemId?: string };
+  about?: { identifier?: string; skill?: string; workItemId?: string; /** A Monitor session's pull request number. */ pr?: number };
 }
 
 export interface SessionListItem extends SessionKindInfo {

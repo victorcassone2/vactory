@@ -1,8 +1,9 @@
 /**
  * Vactory's only writes outside its own data: pushing a branch and creating a pull request, both on
- * the person's click (Create PR). Everything here runs with fixed argument lists and no shell; text
- * the person wrote reaches gh as one argument (the title) or on standard input (the body) (I8).
- * Nothing here force-pushes, resets, removes with --force or deletes a branch (I6).
+ * the person's click (Create PR, and Push in Monitor). Everything here runs with fixed argument lists
+ * and no shell; text the person wrote reaches gh as one argument (the title) or on standard input (the
+ * body) (I8). Nothing here force-pushes, resets, removes with --force or deletes a branch (I6), and
+ * nothing posts to a pull request (M2): comments are only read.
  *
  * gh runs with the person's own login; Vactory keeps no GitHub token.
  */
@@ -41,7 +42,31 @@ function facts(json: string): PrFacts | null {
   }
 }
 
+/** A pull request's URL, taken apart: where gh reads it from (M2: read-only queries name it explicitly). */
+export function prRef(url: string): { host: string; owner: string; repo: string; number: number } | null {
+  const m = /^https:\/\/([\w.-]+)\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)$/.exec(url);
+  return m ? { host: m[1], owner: m[2], repo: m[3], number: Number(m[4]) } : null;
+}
+
+/**
+ * A pull request's state, conversation comments, reviews and review threads (the first 100 of each,
+ * and 50 comments per thread). Read-only. Verified with gh 2.15.0 (docs/plans/monitor-phase.md §3).
+ */
+export const PR_ACTIVITY_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      number state isDraft url headRefName reviewDecision updatedAt
+      comments(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } createdAt url body } }
+      reviews(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } state submittedAt url body } }
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line originalLine
+        comments(first: 50) { nodes { id author { login __typename } createdAt url body } } } }
+    }
+  }
+}`;
+
 export class GitHub {
+  private you: string | undefined;
+
   /** The GitHub CLI: FACTORY_GH_PATH, else gh on PATH. */
   constructor(private readonly path = process.env.FACTORY_GH_PATH || 'gh') {}
 
@@ -61,7 +86,7 @@ export class GitHub {
 
   /** What GitHub says about a pull request now. */
   async view(cwd: string, url: string): Promise<PrFacts | null> {
-    if (!/^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url)) return null;
+    if (!prRef(url)) return null;
     const r = await gh(this.path, ['pr', 'view', url, '--json', 'url,number,state,isDraft'], cwd);
     return r.ok ? facts(r.stdout) : null;
   }
@@ -77,6 +102,39 @@ export class GitHub {
   /** git push -u origin <branch>. Never --force: a rejected push is reported, not overwritten. */
   async push(cwd: string, branch: string): Promise<GitRun> {
     return git(cwd, ['push', '-u', 'origin', safeRef(branch)], 120_000);
+  }
+
+  /**
+   * The pull request's activity, as GitHub returns it (the raw `pullRequest` object). The query is a
+   * constant on standard input; the only arguments are the host, owner, repository and number taken
+   * from the pull request's URL (I8). Nothing from a comment or the person goes into them.
+   */
+  async activity(cwd: string, url: string): Promise<{ ok: true; pr: Record<string, any> } | { ok: false; error: string }> {
+    const ref = prRef(url);
+    if (!ref) return { ok: false, error: 'This is not a pull request URL Vactory can read.' };
+    const args = ['api', 'graphql', '--hostname', ref.host, '-f', `owner=${ref.owner}`, '-f', `repo=${ref.repo}`, '-F', `number=${ref.number}`, '-F', 'query=@-'];
+    const r = await gh(this.path, args, cwd, PR_ACTIVITY_QUERY);
+    try {
+      const pr = JSON.parse(r.stdout)?.data?.repository?.pullRequest;
+      if (r.ok && pr) return { ok: true, pr };
+    } catch {
+      /* reported below */
+    }
+    return { ok: false, error: r.stderr.trim().slice(-600) || 'GitHub did not answer about this pull request. Is `gh` signed in?' };
+  }
+
+  /** The person's GitHub login (whose comments are theirs), once per process; null while gh cannot say. */
+  async login(cwd: string): Promise<string | null> {
+    if (this.you) return this.you;
+    const r = await gh(this.path, ['api', 'user', '--jq', '.login'], cwd);
+    const login = r.ok ? r.stdout.trim() : '';
+    if (/^[\w-]{1,100}$/.test(login)) this.you = login;
+    return this.you ?? null;
+  }
+
+  /** git push origin <branch>: Monitor's Push (M2). Never --force; a rejected push is reported. */
+  async pushBranch(cwd: string, branch: string): Promise<GitRun> {
+    return git(cwd, ['push', 'origin', safeRef(branch)], 120_000);
   }
 }
 

@@ -8,10 +8,11 @@ import type { ChangedFile } from './api';
 
 export type Phase = 'work' | 'review' | 'pr' | 'done';
 
-export const PHASE_LABEL: Record<Phase, string> = { work: 'Work', review: 'Review', pr: 'Pull request', done: 'Done' };
+/** The `pr` phase is Monitor: the pull request is open and its review comments are watched (M-D1). */
+export const PHASE_LABEL: Record<Phase, string> = { work: 'Work', review: 'Review', pr: 'Monitor', done: 'Done' };
 
-/** Why a session belongs to the item. */
-export type WorkSessionRole = 'work' | 'follow-up' | 'check' | 'improve';
+/** Why a session belongs to the item. monitor: addresses review comments on the pull request's branch. */
+export type WorkSessionRole = 'work' | 'follow-up' | 'check' | 'improve' | 'monitor';
 
 export type WorkCheckout =
   /** A worktree; baseRef is the branch it started from, e.g. "origin/staging", recorded when the item was created. */
@@ -99,6 +100,60 @@ export interface WorkItem {
   checks: Check[];
   findings: Finding[];
   pr?: PullRequestInfo;
+  monitor?: MonitorRecord;
+}
+
+/** What Monitor keeps about a pull request's comments: when the person last looked, and which comments went where (M1). */
+export interface MonitorRecord {
+  /** When the person last opened this pull request's Monitor screen: later comments are new. */
+  seenAt?: string;
+  /** Which comments went where; the comments themselves stay on GitHub. */
+  used: CommentUse[];
+}
+
+export interface CommentUse {
+  commentId: string;
+  sessionId: string;
+  purpose: 'address' | 'learn';
+  observationId?: string;
+  at: string;
+}
+
+export interface PrCommentReply {
+  author: string;
+  bot: boolean;
+  you: boolean;
+  createdAt: string;
+  url: string;
+  body: string;
+}
+
+/** A conversation comment, review or review thread on the pull request, as GitHub returned it (Observed). Never stored. */
+export interface PrComment extends PrCommentReply {
+  /** GitHub's node id (a thread's own id for a thread). */
+  id: string;
+  kind: 'comment' | 'review' | 'thread';
+  review?: { state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING' };
+  /** The thread's first comment is the entry's own author and body; the rest are replies. */
+  thread?: { path: string; line?: number; originalLine?: number; resolved: boolean; outdated: boolean; replies: PrCommentReply[] };
+}
+
+/** GET /projects/:id/work/:item/monitor: the pull request's comments as GitHub returned them at `readAt`. */
+export interface PrActivity {
+  pr: { number: number; url: string; state: 'open' | 'merged' | 'closed'; isDraft: boolean; reviewDecision?: string };
+  /** Oldest first. */
+  comments: PrComment[];
+  /** GitHub had more than the first 100 of some kind. */
+  truncated: boolean;
+  /** Commits on the branch that origin does not have (origin/<branch>..refs/heads/<branch>); null when origin has no such branch. */
+  unpushed: number | null;
+  readAt: string;
+}
+
+/** New since the person last looked (`seenAt`; never looked: everything is new): written, or replied to, by someone else since then. */
+export function isNewComment(c: PrComment, seenAt: string | undefined): boolean {
+  const others = [c, ...(c.thread?.replies ?? [])].filter((x) => !x.you);
+  return others.length > 0 && (!seenAt || others.some((x) => Date.parse(x.createdAt) > Date.parse(seenAt)));
 }
 
 /** What git says about an item's checkout now (GET /projects/:id/work/:item). All observed. */
@@ -120,9 +175,15 @@ export interface WorkGitSummary {
   tree?: string;
 }
 
-/** The session doing the work: the latest work or follow-up session (where a note or a commit request goes). */
-export function workSessionOf(item: Pick<WorkItem, 'sessions'>): WorkSession | undefined {
-  return [...item.sessions].reverse().find((s) => s.role === 'work' || s.role === 'follow-up');
+const WORKING: WorkSessionRole[] = ['work', 'follow-up', 'monitor'];
+
+/**
+ * The session doing the work now, where a note or a commit request goes: the latest work, follow-up or
+ * Monitor session. `roles`: only those, e.g. ['work', 'follow-up'] for the work as it was done before
+ * the pull request.
+ */
+export function workSessionOf(item: Pick<WorkItem, 'sessions'>, roles: WorkSessionRole[] = WORKING): WorkSession | undefined {
+  return [...item.sessions].reverse().find((s) => roles.includes(s.role));
 }
 
 /** A check's verdict applies to the code it checked: stale once HEAD or the working tree differs (I5). */

@@ -29,8 +29,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const smallJson = express.json({ limit: '1mb' });
 const largeJson = express.json({ limit: '45mb' }); // ATTACHMENT_LIMITS.totalBytes as base64, plus text
-/** Routes that carry files: messages and starting work (attachments), and images uploaded to Linear. */
-const LARGE_ROUTES = [/^\/sessions\/[^/]+\/messages$/, /^\/projects\/[^/]+\/tickets\/[^/]+\/work$/, /^\/tickets\/uploads$/];
+/** Routes that carry files: messages, starting work and investigating (attachments), and images uploaded to Linear. */
+const LARGE_ROUTES = [/^\/sessions\/[^/]+\/messages$/, /^\/projects\/[^/]+\/tickets\/[^/]+\/work$/, /^\/projects\/[^/]+\/improve\/observations\/[^/]+\/investigate$/, /^\/tickets\/uploads$/];
 
 export interface FactoryOptions {
   port: number;
@@ -81,12 +81,12 @@ export async function createFactory(o: FactoryOptions) {
     externalEvents: (id) => jsonl.eventsFor(id),
     defaultPermissionMode: () => store.getPreferences().defaultPermissionMode ?? undefined,
   });
-  // An observation from a finding in Review is investigated with the work it was found in.
+  // An observation from a finding in Review, or from review comments on a pull request, is investigated with the work it was found in.
   const investigate = makeInvestigator({
     manager,
     improve,
     system,
-    workContext: async (p, o) => (o.workItem ? workItemContext(p, await work.get(p.id, o.workItem.id), manager) : null),
+    workContext: async (p, o) => (o.workItem ? workItemContext(p, await work.get(p.id, o.workItem.id), manager, tickets) : null),
   });
   recordFolderBranches({ store, manager, work });
   const jsonl = new JsonlEventSource(

@@ -1,8 +1,10 @@
-import { Flag, GitCommitHorizontal, LoaderCircle, Plus, X } from 'lucide-react';
+import { Flag, GitCommitHorizontal, LoaderCircle, Paperclip, Plus, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useClock } from '../../lib/clock';
 import { KIND_LABEL, PROCESS_POINTS, SOURCE_LABEL, STATUS_LABEL, STATUSES, type Artifact, type Experiment, type Observation } from '../../../shared/system';
+import { toPayload } from '../../lib/attachments';
 import { relativeTime } from '../../lib/format';
+import { AttachmentList, usePendingFiles } from '../Attachments';
 import {
   createExperiment,
   createObservation,
@@ -202,6 +204,59 @@ function AutoField({ label, tag, value, placeholder, rows = 2, onSave }: { label
   );
 }
 
+/**
+ * Investigate with Claude, with files for its first message: logs, Slack exports, screenshots, PDFs.
+ * They go to Claude as attachments and are not kept by Vactory, so they are added here, each time.
+ */
+function InvestigateWithFiles({ busy, onInvestigate }: { busy: boolean; onInvestigate: (files: ReturnType<typeof usePendingFiles>['files']) => void }) {
+  const pending = usePendingFiles();
+  const picker = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  return (
+    <div
+      className={`investigate-files ${dragging ? 'dropping' : ''}`}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        setDragging(true);
+      }}
+      onDragLeave={(e) => !e.currentTarget.contains(e.relatedTarget as Node) && setDragging(false)}
+      onDrop={(e) => {
+        if (!e.dataTransfer.files.length) return;
+        e.preventDefault();
+        setDragging(false);
+        void pending.add([...e.dataTransfer.files]);
+      }}
+    >
+      <div className="detail-actions">
+        <button className="primary" disabled={busy || pending.reading > 0} onClick={() => onInvestigate(pending.files)}>
+          {busy ? <LoaderCircle size={14} className="spin" /> : null} Investigate with Claude
+        </button>
+        <span className="small">
+          Starts a session in Plan mode with this observation (all of it), its linked artifacts{pending.files.length ? ' and the files below' : ''}. Claude looks at the production system, not just the defect, separates facts from hypotheses, and proposes changes for you to approve.
+        </span>
+      </div>
+      <AttachmentList files={pending.files} reading={pending.reading} onRemove={(f) => pending.remove(f.id)} />
+      <div className="flex">
+        <button className="secondary bordered tiny" onClick={() => picker.current?.click()}>
+          <Paperclip size={12} /> Attach files
+        </button>
+        <span className="small">Logs, Slack exports, screenshots or PDFs, for the investigation. Drop them here. They go to Claude with its first message; Vactory keeps no copy.</span>
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            void pending.add([...(e.target.files ?? [])]);
+            e.target.value = '';
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 const Hyp = () => <span className="tag-hyp">Hypothesis</span>;
 const Yours = () => <span className="tag-human">Your evaluation</span>;
 
@@ -212,10 +267,10 @@ function ObservationDetail({ o }: { o: Observation }) {
   const inv = (k: string) => (v: string) => save({ investigation: { [k]: v || undefined } });
   const top = (k: string) => (v: string) => save({ [k]: v || undefined });
 
-  async function investigate() {
+  async function investigate(files: Parameters<typeof toPayload>[0][] = []) {
     setBusy(true);
     try {
-      await investigateObservation(o.id);
+      await investigateObservation(o.id, files.map(toPayload));
     } catch (err) {
       toast((err as Error).message, 'error');
     } finally {
@@ -252,12 +307,7 @@ function ObservationDetail({ o }: { o: Observation }) {
       </div>
       {o.status === 'closed' ? <AutoField label="Why it was closed" value={o.closedReason} placeholder="e.g. Isolated occurrence; no change to the system needed" onSave={top('closedReason')} rows={1} /> : null}
 
-      <div className="detail-actions">
-        <button className="primary" disabled={busy} onClick={() => void investigate()}>
-          {busy ? <LoaderCircle size={14} className="spin" /> : null} Investigate with Claude
-        </button>
-        <span className="small">Starts a session in Plan mode with this observation, its evidence and linked artifacts. Claude is asked to look at the production system, not just the defect, and to separate facts from hypotheses.</span>
-      </div>
+      <InvestigateWithFiles key={o.id} busy={busy} onInvestigate={(files) => void investigate(files)} />
 
       <section className="detail-section">
         <h2>Observation</h2>

@@ -7,22 +7,23 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { checkIsStale, workSessionOf, type CheckReport, type ReviewSkill, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
+import { checkIsStale, workSessionOf, type CheckReport, type PrActivity, type ReviewSkill, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
 import { requestCheckout } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
 import { SESSION_ID_RE } from './claude/transcripts';
 import { badRequest, conflict, parseBody as body } from './errors';
 import { baseBranchOf, changedFiles, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, refExists, safeRef } from './git';
-import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub } from './github';
+import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
 import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
+import { branchVsOrigin, PrActivityCache } from './monitor';
 import { itemBase, itemCheckout, itemHead, itemRoot, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
-import { checkPrompt, clip, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
+import { checkPrompt, clip, learnEvidence, monitorPrompt, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
-import type { Investigator, SystemService } from './systemApi';
+import { CODE_REVIEW, type Investigator, type SystemService } from './systemApi';
 import { runnableSkills, SKILL_NAME } from './ticketsApi';
 import type { TicketStore } from './tickets';
 import { movePhase, type WorkStore } from './work';
@@ -62,6 +63,20 @@ function refuse(res: Response, code: string, error: string, extra: Record<string
 /** New sessions for an item work in its worktree (Claude Code reopens it by name), or the project's folder. */
 const inCheckout = (item: WorkItem) => (item.checkout.kind === 'worktree' ? { worktree: item.checkout.name } : {});
 
+/** Comment ids from the last read of a pull request (GitHub node ids). */
+const COMMENT_IDS = z.array(z.string().min(1).max(200)).max(100);
+
+const BEHIND = 'The remote has commits this branch does not. Ask the Monitor session to pull them first.';
+
+/** A comment's first line of text, for an observation's title: without HTML (bots' comments are full of it) or Markdown marks. */
+const firstLine = (text: string) =>
+  text
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<[^>]*>/g, '')
+    .split('\n')
+    .map((l) => l.replace(/^[\s#>*_`-]+|[*_`\s]+$/g, ''))
+    .find(Boolean) ?? '';
+
 /**
  * Skills that can run in Review: the person's own (System's list); the skills of their enabled
  * plugins, by the name Claude Code gives them (`plugin:skill`); then commands Claude Code itself
@@ -84,6 +99,7 @@ export async function reviewSkills(system: SystemService, manager: SessionManage
 
 export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, adapter }: WorkDeps): Router {
   const api = Router();
+  const prs = new PrActivityCache(github);
   const project = (req: Request) => store.getProject(String(req.params.projectId));
   const itemParam = (req: Request) => {
     const id = String(req.params.item);
@@ -312,7 +328,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     if (!f) throw badRequest('No such finding');
     if (f.observationId) throw conflict('This finding is already an observation in Improve.');
     const check = f.checkId ? item.checks.find((c) => c.id === f.checkId) : undefined;
-    const refSession = check?.sessionId ?? workSessionOf(item)?.sessionId;
+    const refSession = check?.sessionId ?? workSessionOf(item, ['work', 'follow-up'])?.sessionId;
     const source = f.source === 'human-review' ? 'human-correction' : /review/i.test(check?.skill ?? '') ? 'code-review' : 'verification-failure';
     const o = await improve.createObservation(p.id, {
       title: f.text.trim().split('\n')[0].slice(0, 300),
@@ -471,7 +487,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     res.json({ item: updated, url: created.url, steps });
   });
 
-  /** Ask Claude to commit: a message to the work session, which commits in its own checkout (D3: Vactory never commits). */
+  /** Ask Claude to commit: a message to the session doing the work (a Monitor session, once there is one), which commits in its own checkout (D3: Vactory never commits). */
   api.post('/projects/:projectId/work/:item/ask-commit', async (req, res) => {
     const p = project(req);
     const item = await work.get(p.id, itemParam(req));
@@ -479,24 +495,160 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     if (!target) throw conflict('This work has no work session to ask.');
     const [{ git }] = await Promise.all([itemCheckout(p, item), manager.load(p, target.sessionId)]);
     const files = git.uncommitted.map((f) => `- ${f.path} (${f.status})`).join('\n');
-    await manager.send(target.sessionId, `Before the pull request, please commit the outstanding changes in this checkout, with a clear message. Leave out anything that should not be in the pull request and tell me what you left out. Do not push.\n\nUncommitted now:\n${files || '(none listed)'}`);
+    await manager.send(target.sessionId, `${item.phase === 'pr' ? 'Before I push' : 'Before the pull request'}, please commit the outstanding changes in this checkout, with a clear message. Leave out anything that should not be in the pull request and tell me what you left out. Do not push.\n\nUncommitted now:\n${files || '(none listed)'}`);
     res.json({ sessionId: target.sessionId });
   });
 
-  /** What GitHub says about the pull request now; merged or closed makes the work done (I4: by GitHub). */
+  /**
+   * What GitHub says about the pull request's state, observed (M6, I4): merged or closed makes the work
+   * done, by GitHub; nothing else moves it. Every read of the pull request goes through here. A read
+   * that changes nothing is not a change to the work.
+   */
+  async function observePr(projectId: string, item: WorkItem, facts: Pick<PrFacts, 'state' | 'isDraft'>): Promise<WorkItem> {
+    const ends = (facts.state === 'merged' || facts.state === 'closed') && item.phase !== 'done';
+    const changed = ends || item.pr?.state !== facts.state || item.pr?.draft !== facts.isDraft;
+    return work.update(
+      projectId,
+      item.id,
+      (i) => {
+        i.pr = { ...i.pr!, state: facts.state, draft: facts.isDraft, readAt: new Date().toISOString() };
+        if ((facts.state === 'merged' || facts.state === 'closed') && i.phase !== 'done') movePhase(i, 'done', 'github', `Pull request ${facts.state}`);
+      },
+      { touch: changed },
+    );
+  }
+
+  /** What GitHub says about the pull request now. */
   api.post('/projects/:projectId/work/:item/pr/refresh', async (req, res) => {
     const p = project(req);
-    const id = itemParam(req);
-    const item = await work.get(p.id, id);
+    const item = await work.get(p.id, itemParam(req));
     if (!item.pr?.url) throw conflict('This work has no pull request yet.');
     const facts = await github.view((await itemRoot(p, item)) ?? p.path, item.pr.url);
     if (!facts) throw conflict('GitHub did not answer about this pull request. Is `gh` signed in?');
-    res.json(
-      await work.update(p.id, id, (i) => {
-        i.pr = { ...i.pr!, state: facts.state, draft: facts.isDraft, readAt: new Date().toISOString() };
-        if ((facts.state === 'merged' || facts.state === 'closed') && i.phase !== 'done') movePhase(i, 'done', 'github', `Pull request ${facts.state}`);
-      }),
-    );
+    res.json(await observePr(p.id, item, facts));
+  });
+
+  // ---------------------------------------------------------------- Monitor: the pull request's review comments
+
+  /**
+   * The pull request's comments, reviews and threads as GitHub returned them (M1), at most a minute
+   * old unless `refresh`, and the commits origin does not have yet. A read that asked GitHub also
+   * observes the pull request's state (M6).
+   */
+  async function activityOf(p: Project, item: WorkItem, refresh = false): Promise<{ activity: PrActivity; item: WorkItem }> {
+    if (!item.pr?.url) throw conflict('This work has no pull request yet.');
+    const root = await itemRoot(p, item);
+    const r = await prs.read(p.id, item, root ?? p.path, refresh).catch((err: Error) => {
+      throw conflict(`GitHub did not answer about this pull request: ${err.message}`);
+    });
+    const counted = root ? await branchVsOrigin(root, item.pr.branch).catch(() => null) : null;
+    return { activity: { ...r.read, unpushed: counted?.ahead ?? null }, item: r.fresh ? await observePr(p.id, item, r.read.pr) : item };
+  }
+
+  /** The comments the person chose, in GitHub's order, from the last read (M4): an id that read did not return is refused. */
+  async function chosenComments(p: Project, item: WorkItem, ids: string[]) {
+    const read = await activityOf(p, item);
+    const unknown = ids.filter((x) => !read.activity.comments.some((c) => c.id === x));
+    if (unknown.length) throw badRequest(`GitHub did not return ${unknown.length === 1 ? 'this comment' : 'these comments'} at the last read: ${unknown.join(', ')}. Refresh and choose again.`);
+    return { ...read, comments: read.activity.comments.filter((c) => ids.includes(c.id)) };
+  }
+
+  /** Records which comments went to which session (M1: ids and times only, never their text). */
+  function recordUse(projectId: string, id: string, ids: string[], use: { sessionId: string; purpose: 'address' | 'learn'; observationId?: string }) {
+    const at = new Date().toISOString();
+    return work.update(projectId, id, (i) => {
+      i.monitor = { used: [], ...i.monitor };
+      for (const commentId of new Set(ids)) i.monitor.used.push({ commentId, ...use, at });
+    });
+  }
+
+  api.get('/projects/:projectId/work/:item/monitor', async (req, res) => {
+    const p = project(req);
+    res.json(await activityOf(p, await work.get(p.id, itemParam(req)), req.query.refresh === '1'));
+  });
+
+  /** The person opened the pull request's Monitor screen: comments until now are no longer new. */
+  api.post('/projects/:projectId/work/:item/monitor/seen', async (req, res) => {
+    const p = project(req);
+    const id = itemParam(req);
+    if (!(await work.get(p.id, id)).pr?.url) throw conflict('This work has no pull request yet.');
+    res.json(await work.update(p.id, id, (i) => void (i.monitor = { used: [], ...i.monitor, seenAt: new Date().toISOString() }), { touch: false }));
+  });
+
+  /**
+   * Address comments: the chosen comments and the person's notes go to the item's Monitor session,
+   * resumed in its checkout (M-D6), or to a new one in the work's worktree or the project's folder
+   * (M3). It works on the pull request's branch and commits; Vactory pushes on the person's click.
+   */
+  api.post('/projects/:projectId/work/:item/monitor/address', async (req, res) => {
+    const p = project(req);
+    const id = itemParam(req);
+    const input = body(z.object({ comments: COMMENT_IDS, notes: z.string().max(20_000).default(''), newSession: z.boolean().default(false) }).strict(), req);
+    if (!input.comments.length && !input.notes.trim()) throw badRequest('Choose comments, or write what Claude should do.');
+    const before = await work.get(p.id, id);
+    if (before.phase !== 'pr') throw conflict('Comments are addressed while the pull request is open, in Monitor.');
+    const { item, comments, activity } = await chosenComments(p, before, input.comments);
+    if (item.phase !== 'pr') throw conflict(`The pull request was ${item.pr?.state ?? 'closed'} meanwhile.`);
+    if (!(await itemRoot(p, item))) throw conflict('This work’s checkout no longer exists.');
+    const text = monitorPrompt(item, activity.pr.number, comments, input.notes, item.checkout.kind === 'main' ? item.pr!.branch : undefined);
+    const target = input.newSession ? undefined : workSessionOf(item, ['monitor']);
+    let sessionId: string;
+    if (target) {
+      sessionId = target.sessionId;
+      await manager.load(p, sessionId);
+      await manager.send(sessionId, text);
+    } else {
+      sessionId = await manager.startWith(p, text, undefined, [], inCheckout(item));
+      await work.addSession(p.id, id, { sessionId, role: 'monitor' });
+    }
+    res.json({ item: await recordUse(p.id, id, input.comments, { sessionId, purpose: 'address' }), sessionId });
+  });
+
+  /**
+   * Learn from comments (M5): an Improve observation (code review, detected in Code review, linked to
+   * the work) with the comments as evidence, then Investigate with Claude in Plan mode over the whole
+   * chain, from the ticket to the comments.
+   */
+  api.post('/projects/:projectId/work/:item/monitor/learn', async (req, res) => {
+    const p = project(req);
+    const id = itemParam(req);
+    const input = body(z.object({ comments: COMMENT_IDS.min(1, 'Choose the comments to learn from'), notes: z.string().max(20_000).default('') }).strict(), req);
+    const { item, comments, activity } = await chosenComments(p, await work.get(p.id, id), input.comments);
+    const notes = input.notes.trim();
+    const o = await improve.createObservation(p.id, {
+      title: (firstLine(notes) || firstLine(comments[0].body) || `Review comment from ${comments[0].author}`).slice(0, 300),
+      ...(notes ? { description: notes } : {}),
+      source: 'code-review',
+      detectedIn: CODE_REVIEW,
+      evidence: learnEvidence(activity.pr.number, activity.pr.url, comments),
+      workItem: { id: item.id, title: (item.title || 'untitled').slice(0, 300) },
+      status: 'observed',
+      artifacts: [],
+      investigation: {},
+    });
+    const sessionId = await investigate(p, o);
+    await work.addSession(p.id, id, { sessionId, role: 'improve' });
+    res.json({ item: await recordUse(p.id, id, input.comments, { sessionId, purpose: 'learn', observationId: o.id }), observation: o, sessionId });
+  });
+
+  /**
+   * Push (M2): git push origin <branch>, the work's own branch, on the person's click, never with
+   * force. Refused when origin already has every commit, or (as this repository last saw it) has
+   * commits the branch lacks; a push the remote rejects is reported with git's message.
+   */
+  api.post('/projects/:projectId/work/:item/monitor/push', async (req, res) => {
+    const p = project(req);
+    const item = await work.get(p.id, itemParam(req));
+    if (item.phase !== 'pr' || !item.pr?.url) return refuse(res, 'phase', 'Push is for work in Monitor, while its pull request is open.');
+    const root = await itemRoot(p, item);
+    if (!root) throw conflict('This work’s checkout no longer exists.');
+    const branch = item.pr.branch;
+    const before = await branchVsOrigin(root, branch);
+    if (before?.ahead === 0) return refuse(res, 'nothing', `Nothing to push: origin already has every commit on ${branch}.`);
+    if (before && before.behind > 0) return refuse(res, 'behind', BEHIND);
+    const r = await github.pushBranch(root, branch);
+    if (!r.ok) return refuse(res, 'push', `git push was refused: ${r.stderr.trim().slice(-600)}${/non-fast-forward|fetch first|\[rejected\]/i.test(r.stderr) ? `\n\n${BEHIND}` : ''}`);
+    res.json({ ok: true, unpushed: (await branchVsOrigin(root, branch))?.ahead ?? null });
   });
 
   /** Remove a finished worktree: never with --force, never with unsaved or unpushed work, and the branch is kept. */

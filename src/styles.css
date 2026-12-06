@@ -3212,3 +3212,117 @@ textarea.field.mono {
   margin-top: 6px;
   text-decoration: none;
 }
+
+/* Monitor */
+.monitor-read {
+  margin: -8px 0 14px;
+}
+.monitor-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+  margin-bottom: 6px;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line-soft);
+}
+.monitor-group {
+  margin-bottom: 14px;
+}
+details.monitor-group > summary {
+  cursor: pointer;
+}
+.comment-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+  margin: 6px 0 8px;
+  font-size: 13px;
+}
+.comment-card.chosen {
+  border-color: var(--blue);
+}
+.comment-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.comment-head input[type='checkbox'] {
+  margin: 0 2px 0 0;
+}
+.bot-label,
+.new-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 16px;
+}
+.bot-label {
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.new-label {
+  color: var(--blue);
+  border: 1px solid var(--blue);
+}
+.comment-where {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+.comment-body {
+  margin: 6px 0 2px;
+  overflow-wrap: anywhere;
+}
+.comment-body.folded {
+  max-height: 18em; /* about 12 lines */
+  overflow: hidden;
+  mask-image: linear-gradient(#000 75%, transparent);
+}
+.comment-reply {
+  border-left: 2px solid var(--line);
+  margin: 8px 0 0 4px;
+  padding-left: 10px;
+}
+.comment-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.use-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+.review-to-monitor {
+  display: block;
+  text-align: left;
+}
+.push-refused p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.investigate-files {
+  border-radius: 10px;
+}
+.investigate-files.dropping {
+  outline: 2px dashed var(--blue);
+  outline-offset: 4px;
+}
+.investigate-files > .flex {
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.investigate-files > .flex > .secondary {
+  flex: none;
+  white-space: nowrap;
+}

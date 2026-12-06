@@ -9,10 +9,10 @@ import { attentionOf, deriveStatus, isLive } from '../../shared/session';
 import { PHASE_LABEL, type WorkSessionRole } from '../../shared/work';
 import { api } from '../lib/api';
 import { sessionTitle } from '../lib/format';
-import { openReview, openTicket, presentStatus, toast, useStore } from '../lib/store';
+import { openTicket, openWork, presentStatus, toast, useStore } from '../lib/store';
 import { flag } from './Observation';
 
-const ROLE: Record<WorkSessionRole, string> = { work: 'the work', 'follow-up': 'a follow-up', check: 'a check', improve: 'improving the system' };
+const ROLE: Record<WorkSessionRole, string> = { work: 'the work', 'follow-up': 'a follow-up', monitor: 'addressing review comments on the pull request', check: 'a check', improve: 'improving the system' };
 
 export function SessionBar({ sessionId }: { sessionId: string }) {
   const state = useStore((s) => s.sessionStates[sessionId]);
@@ -31,7 +31,7 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
   return (
     <div className="session-bar">
       {item ? (
-        <button className="ticket-chip" title={`This session is ${ROLE[item.sessions.find((x) => x.sessionId === sessionId)?.role ?? 'work']} of “${item.title || 'this work'}”. Open it in Review`} onClick={() => openReview(item.id)}>
+        <button className="ticket-chip" title={`This session is ${ROLE[item.sessions.find((x) => x.sessionId === sessionId)?.role ?? 'work']} of “${item.title || 'this work'}”. Open it in ${item.phase === 'pr' ? 'Monitor' : 'Review'}`} onClick={() => openWork(item)}>
           {item.ticket?.identifier ?? 'Work'} · {PHASE_LABEL[item.phase]}
         </button>
       ) : ticket ? (
