@@ -1,7 +1,7 @@
 import { ArrowDown, Ban, Check, ChevronRight, CircleHelp, FileText, Image as ImageIcon, LoaderCircle, Square, X } from 'lucide-react';
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import type { DecisionPayload, VizComponent } from '../../shared/protocol';
-import { deriveStatus, type BackgroundTask, type Item, type SessionState } from '../../shared/session';
+import { deriveStatus, isWorking, type BackgroundTask, type Item, type SessionState } from '../../shared/session';
 import { describeTool, describeToolInProgress } from '../lib/format';
 import { linkifyIssues } from '../lib/linear';
 import { setInspector, useStore } from '../lib/store';
@@ -56,7 +56,7 @@ export function Conversation({ state, projectName }: { state: SessionState; proj
     return m;
   }, [state.items]);
   const status = deriveStatus(state);
-  const live = status === 'running' || status === 'starting' || status === 'waiting_permission' || status === 'waiting_input';
+  const live = isWorking(status);
   const root = state.info?.cwd;
 
   // Follows new output only while the person is at the bottom. Any upward scroll stops following at

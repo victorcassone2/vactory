@@ -10,15 +10,19 @@ import { apiErrorHandler, createApi } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { StreamJsonAdapter } from './claude/streamJsonAdapter';
 import { JsonlEventSource } from './jsonlSource';
+import { GitHub } from './github';
 import { ImproveStore } from './improve';
 import { LinearClient } from './linearClient';
 import { KeychainSecret, type SecretStore } from './secrets';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
 import { Store } from './store';
-import { createSystemApi, SystemService } from './systemApi';
+import { createSystemApi, makeInvestigator, SystemService } from './systemApi';
 import { TicketStore } from './tickets';
 import { createTicketsApi } from './ticketsApi';
+import { WorkStore } from './work';
+import { workItemContext } from './review';
+import { createWorkApi } from './workApi';
 import { attachWebSocket } from './ws';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -38,6 +42,8 @@ export interface FactoryOptions {
   apiOnly?: boolean;
   /** Where the Linear API key is kept (default: the login keychain) and how Linear is reached (tests). */
   linear?: { secret?: SecretStore; fetch?: typeof fetch };
+  /** The GitHub CLI (default: FACTORY_GH_PATH, else gh on PATH). */
+  gh?: string;
 }
 
 export function claudeVersion(path = process.env.FACTORY_CLAUDE_PATH || 'claude'): Promise<string | null> {
@@ -65,6 +71,7 @@ export async function createFactory(o: FactoryOptions) {
   await store.load();
   const improve = new ImproveStore(o.home);
   const tickets = new TicketStore(o.home);
+  const work = new WorkStore(o.home, tickets);
   const linear = new LinearClient(o.linear?.secret ?? new KeychainSecret('Vactory Linear API key', 'linear'), o.linear?.fetch);
   const system = new SystemService();
   const adapter = o.adapter ?? new StreamJsonAdapter();
@@ -73,6 +80,13 @@ export async function createFactory(o: FactoryOptions) {
     factoryHome: o.home,
     externalEvents: (id) => jsonl.eventsFor(id),
     defaultPermissionMode: () => store.getPreferences().defaultPermissionMode ?? undefined,
+  });
+  // An observation from a finding in Review is investigated with the work it was found in.
+  const investigate = makeInvestigator({
+    manager,
+    improve,
+    system,
+    workContext: async (p, o) => (o.workItem ? workItemContext(p, await work.get(p.id, o.workItem.id), manager) : null),
   });
   const jsonl = new JsonlEventSource(
     o.eventsDir,
@@ -90,9 +104,10 @@ export async function createFactory(o: FactoryOptions) {
     apiGuard(token),
     // Requests that carry files (base64) may be large; every other request stays small.
     (req: express.Request, res: express.Response, next: express.NextFunction) => (LARGE_ROUTES.some((r) => r.test(req.path)) ? largeJson : smallJson)(req, res, next),
-    createSystemApi({ store, manager, improve, adapter, system }),
-    createTicketsApi({ store, manager, linear, tickets, system }),
-    createApi({ store, manager, improve, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
+    createSystemApi({ store, manager, improve, adapter, system, investigate }),
+    createTicketsApi({ store, manager, linear, tickets, system, work }),
+    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github: new GitHub(o.gh), adapter }),
+    createApi({ store, manager, improve, work, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
     (_req: express.Request, res: express.Response) => res.status(404).json({ error: 'This Vactory server does not know that request. If Vactory was updated, restart it.' }),
@@ -135,6 +150,7 @@ export async function createFactory(o: FactoryOptions) {
     token,
     manager,
     store,
+    work,
     /**
      * Shutdown must not depend on clients disconnecting: stop accepting
      * connections first (so a reloading page cannot load from a dying server),

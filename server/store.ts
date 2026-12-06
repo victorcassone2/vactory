@@ -14,6 +14,9 @@ import { validateProjectDir } from './paths';
 export const Project = z.object({ id: z.string(), name: z.string(), path: z.string(), addedAt: z.string() });
 export type Project = z.infer<typeof Project>;
 
+/** Skill names a card offers as buttons (a preference). Absent: suggested from the skills' descriptions. */
+const SkillList = z.array(z.string().regex(/^[\w:.-]{1,100}$/)).max(50).optional();
+
 export const Preferences = z
   .object({
     lastProjectId: z.string().max(100).optional(),
@@ -38,7 +41,11 @@ export const Preferences = z
       .nullable()
       .optional(),
     /** Skills offered as buttons to refine a ticket. Absent: suggested from the skills' descriptions. */
-    ticketSkills: z.array(z.string().regex(/^[\w:.-]{1,100}$/)).max(50).optional(),
+    ticketSkills: SkillList,
+    /** Skills offered as checks in Review. Absent: suggested from the skills' descriptions. */
+    reviewSkills: SkillList,
+    /** Skills offered to reflect on finished work (improve the system). Absent: suggested. */
+    improveSkills: SkillList,
   })
   .strict();
 export type Preferences = z.infer<typeof Preferences>;
@@ -52,7 +59,8 @@ async function readJson<T>(path: string, schema: z.ZodType<T>, fallback: T): Pro
   }
 }
 
-async function writeJsonAtomic(path: string, value: unknown) {
+/** Writes a JSON file all at once (a reader never sees half of it), readable only by the person. */
+export async function writeJsonAtomic(path: string, value: unknown) {
   const tmp = `${path}.${process.pid}.tmp`;
   await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
   await rename(tmp, path);

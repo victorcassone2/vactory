@@ -18,6 +18,7 @@ import {
   deriveStatus,
   emptySession,
   isLive,
+  isWorking,
   reduceSession,
   type Item,
   type SessionEvent,
@@ -27,8 +28,9 @@ import {
 } from '../shared/session';
 import { ALLOWED_PERMISSION_MODES, type ClaudeCodeAdapter, type ClaudeCodeProcess, type PermissionMode } from './claude/adapter';
 import { findForeignProcess, type ForeignProcess } from './claude/liveSessions';
-import { readHistory, SESSION_ID_RE, transcriptPath } from './claude/transcripts';
+import { findTranscript, readHistory, SESSION_ID_RE, summarize } from './claude/transcripts';
 import { badRequest, conflict, forbidden, notFound } from './errors';
+import { forgetCheckouts, projectCheckouts } from './git';
 import type { Malformed } from './jsonlSource';
 import { NativeVisualizer, permissionComponentId } from './nativeViz';
 import type { Project } from './store';
@@ -47,6 +49,15 @@ interface Entry {
   permissionMode?: PermissionMode;
   starting?: Promise<void>;
   lastStatusKey?: string;
+  /** The worktree Claude Code creates this session in (new sessions only). */
+  worktree?: string;
+  /** The folder the session works in, as far as Vactory has seen: where its transcript is, or Claude Code's reported cwd. */
+  checkout?: string;
+}
+
+/** Where Claude Code puts a worktree it creates with --worktree <name> (verified with 2.1.333). */
+export function worktreePath(projectPath: string, name: string): string {
+  return join(projectPath, '.claude', 'worktrees', name);
 }
 
 export interface ManagerOptions {
@@ -70,12 +81,46 @@ export class SessionManager {
 
   // ------------------------------------------------------------ lifecycle
 
-  /** Creates a new, not-yet-started session. Nothing is written until the first message. */
-  create(project: Project): string {
+  /**
+   * Creates a new, not-yet-started session. Nothing is written until the first message. With a
+   * worktree, Claude Code creates (or reopens) `.claude/worktrees/<name>` and works there.
+   */
+  create(project: Project, opts: { worktree?: string } = {}): string {
     const sessionId = randomUUID();
-    this.entries.set(sessionId, this.newEntry(project, emptySession(sessionId, project.id), true));
-    this.broadcastStatus(this.entries.get(sessionId)!);
+    const entry = this.newEntry(project, emptySession(sessionId, project.id), true);
+    if (opts.worktree) {
+      entry.worktree = opts.worktree;
+      entry.checkout = worktreePath(project.path, opts.worktree);
+    }
+    this.entries.set(sessionId, entry);
+    this.broadcastStatus(entry);
     return sessionId;
+  }
+
+  /**
+   * Where Claude Code stored this session's transcript: under the project's folder or one of its
+   * worktrees. On a miss the worktree list is read again (`retry`), since it is cached and Claude Code
+   * may have created the worktree moments ago.
+   */
+  private async findTranscript(project: Project, sessionId: string, retry = true) {
+    const paths = async () => (await projectCheckouts(project.path)).map((c) => c.path);
+    const found = await findTranscript(await paths(), sessionId);
+    if (found || !retry) return found;
+    forgetCheckouts();
+    return findTranscript(await paths(), sessionId);
+  }
+
+  /** The folder a session works in: Claude Code's reported cwd, else where its transcript is, else where it will be. */
+  async checkoutOf(project: Project, sessionId: string): Promise<string> {
+    if (!SESSION_ID_RE.test(sessionId)) throw badRequest('Invalid session id');
+    const e = this.entries.get(sessionId);
+    if (e) {
+      if (e.project.id !== project.id) throw forbidden('Session belongs to another project');
+      return e.state.info?.cwd ?? e.checkout ?? project.path;
+    }
+    const found = await this.findTranscript(project, sessionId);
+    if (!found) throw notFound('Session not found in this project');
+    return found.cwd;
   }
 
   private newEntry(project: Project, state: SessionState, isNew: boolean): Entry {
@@ -93,8 +138,9 @@ export class SessionManager {
     const inflight = this.loading.get(sessionId);
     if (inflight) return inflight;
     const p = (async () => {
-      const path = await transcriptPath(project.path, sessionId);
-      if (!path) throw notFound('Session not found in this project');
+      const found = await this.findTranscript(project, sessionId);
+      if (!found) throw notFound('Session not found in this project');
+      const { path } = found;
       let state = emptySession(sessionId, project.id);
       try {
         const { events, title } = await readHistory(path);
@@ -109,6 +155,7 @@ export class SessionManager {
         state = reduceSession(state, { t: 'notice', level: 'warning', text: `History could not be read (${(err as Error).message}). You can still continue the session.`, ts: new Date().toISOString() });
       }
       const entry = this.newEntry(project, state, false);
+      entry.checkout = found.cwd;
       for (const ev of this.opts.externalEvents?.(sessionId) ?? []) entry.state = reduceSession(entry.state, { t: 'viz', event: ev });
       this.entries.set(sessionId, entry);
       this.broadcastStatus(entry); // e.g. replayed events that need the person
@@ -139,8 +186,9 @@ export class SessionManager {
     if (entry.starting) return entry.starting;
     entry.starting = (async () => {
       const sessionId = entry.state.sessionId;
-      // Ground truth for create-vs-resume is the transcript on disk, not what we think happened.
-      const resume = (await transcriptPath(entry.project.path, sessionId)) !== null;
+      // Ground truth for create-vs-resume is the transcript on disk, wherever Claude Code stored it
+      // (a worktree session's is under the worktree's folder), not what we think happened.
+      const resume = (await this.findTranscript(entry.project, sessionId)) !== null;
       if (resume) {
         const foreign = await (this.opts.findForeign ?? findForeignProcess)(sessionId, this.ownPids());
         if (foreign) {
@@ -174,6 +222,7 @@ export class SessionManager {
           resume,
           // A mode chosen for this session wins; otherwise Vactory's preference; otherwise Claude Code decides.
           permissionMode: entry.permissionMode ?? this.opts.defaultPermissionMode?.(),
+          worktree: entry.worktree,
           env: { FACTORY_SESSION_ID: sessionId, FACTORY_EVENTS_FILE: join(this.opts.eventsDir, `${sessionId}.jsonl`) },
         },
         (ev) => this.onProcessEvent(entry, handle, ev),
@@ -188,7 +237,10 @@ export class SessionManager {
   }
 
   private onProcessEvent(entry: Entry, handle: { proc?: ClaudeCodeProcess }, ev: SessionEvent) {
-    if (ev.t === 'init') entry.isNew = false; // the transcript now exists
+    if (ev.t === 'init') {
+      entry.isNew = false; // the transcript now exists
+      if (ev.info.cwd) entry.checkout = ev.info.cwd;
+    }
     if (ev.t === 'request_resolved') entry.partialAnswers.delete(ev.requestId);
     this.emit(entry, ev);
     if (ev.t === 'process' && ev.state === 'exited' && entry.proc === handle.proc) entry.proc = undefined;
@@ -294,12 +346,34 @@ export class SessionManager {
   }
 
   /** Live status for sessions of a project that are in memory (others are idle by definition). */
-  statuses(projectId: string): Map<string, { status: SessionStatus; attention: Attention; live: boolean; title?: string; isNew: boolean }> {
+  statuses(projectId: string): Map<string, { status: SessionStatus; attention: Attention; live: boolean; title?: string; isNew: boolean; checkout?: string }> {
     const out = new Map();
     for (const e of this.entries.values()) {
-      if (e.project.id === projectId) out.set(e.state.sessionId, { ...this.statusOf(e), title: e.state.title, isNew: e.isNew });
+      if (e.project.id === projectId) out.set(e.state.sessionId, { ...this.statusOf(e), title: e.state.title, isNew: e.isNew, checkout: e.state.info?.cwd ?? e.checkout });
     }
     return out;
+  }
+
+  /** A session's last reply (Reported by Claude), and whether it has finished its turn. Opens the session if needed. */
+  async lastReply(project: Project, sessionId: string): Promise<{ text?: string; finished: boolean }> {
+    const e = await this.load(project, sessionId).catch(() => null);
+    if (!e) return { finished: false };
+    const text = [...e.state.items].reverse().find((i): i is Extract<Item, { kind: 'text' }> => i.kind === 'text' && !i.streaming)?.text;
+    return { text, finished: !isWorking(deriveStatus(e.state)) && !!text };
+  }
+
+  /** A session's title: the live one Vactory holds, else the one its transcript gives. */
+  async titleOf(project: Project, sessionId: string): Promise<string | undefined> {
+    const live = this.entries.get(sessionId)?.state.title;
+    if (live) return live;
+    // Asked for every untitled work item in a list: a session that never ran is not looked for twice.
+    const found = await this.findTranscript(project, sessionId, false);
+    return found ? (await summarize(found.path, sessionId, found.cwd).catch(() => null))?.title : undefined;
+  }
+
+  /** A session's transcript, wherever Claude Code stored it. */
+  async transcriptOf(project: Project, sessionId: string): Promise<string | null> {
+    return (await this.findTranscript(project, sessionId))?.path ?? null;
   }
 
   // ------------------------------------------------------------ actions
@@ -431,9 +505,9 @@ export class SessionManager {
     return [...this.entries.values()].filter((e) => e.project.id === projectId).map((e) => e.state);
   }
 
-  /** Starts a new session with a first message (and files), in a mode chosen for this session (e.g. plan). */
-  async startWith(project: Project, text: string, mode?: PermissionMode, attachments: Attachment[] = []): Promise<string> {
-    const sessionId = this.create(project);
+  /** Starts a new session with a first message (and files), in a mode chosen for this session (e.g. plan), optionally in a worktree. */
+  async startWith(project: Project, text: string, mode?: PermissionMode, attachments: Attachment[] = [], opts: { worktree?: string } = {}): Promise<string> {
+    const sessionId = this.create(project, opts);
     if (mode) this.setPermissionMode(sessionId, mode);
     await this.send(sessionId, text, attachments);
     return sessionId;

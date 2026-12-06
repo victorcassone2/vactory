@@ -30,6 +30,8 @@ export interface TicketSummary {
 export interface TicketDetail extends TicketSummary {
   /** Markdown, as Linear stores it. */
   description: string;
+  /** The git branch name Linear suggests (e.g. "victor/eng-123-fix-rounding"); its identifier links a pull request to the ticket. */
+  branchName?: string;
   createdAt: string;
   creator: string | null;
   estimate: number | null;

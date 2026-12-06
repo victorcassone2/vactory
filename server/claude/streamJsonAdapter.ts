@@ -18,6 +18,7 @@ import type { ActivityEntry, Command, Question, SessionEvent } from '../../share
 import {
   ALLOWED_PERMISSION_MODES,
   CONFIG_QUERIES,
+  WORKTREE_NAME_RE,
   type ClaudeCodeAdapter,
   type ConfigQuery,
   type ClaudeCodeProcess,
@@ -70,6 +71,11 @@ export function buildArgs(o: StartOptions): string[] {
     '--permission-prompt-tool', 'stdio',
   ];
   args.push(o.resume ? '--resume' : '--session-id', o.sessionId);
+  // Resuming from the main checkout re-enters the session's worktree (verified with 2.1.333).
+  if (o.worktree !== undefined && !o.resume) {
+    if (!WORKTREE_NAME_RE.test(o.worktree)) throw new Error(`Invalid worktree name: ${o.worktree}`);
+    args.push('--worktree', o.worktree);
+  }
   if (o.ephemeral) args.push('--no-session-persistence');
   if (o.permissionMode) {
     if (!(ALLOWED_PERMISSION_MODES as readonly string[]).includes(o.permissionMode)) {

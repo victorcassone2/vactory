@@ -4,6 +4,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The error's JSON body, for refusals the page acts on (e.g. { code: 'uncommitted', files }). */
+    readonly data?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -22,7 +24,7 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   });
   const data = await res.json().catch(() => undefined);
   if (res.status === 401) onStale?.();
-  if (!res.ok) throw new ApiError(res.status, (data as { error?: string } | undefined)?.error ?? `Request failed (${res.status})`);
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string } | undefined)?.error ?? `Request failed (${res.status})`, data as Record<string, unknown> | undefined);
   // Every Vactory endpoint answers with JSON. Anything else is not an empty result: it usually means
   // this page is newer than the running server.
   if (data === undefined) throw new ApiError(res.status, 'Vactory’s server sent an unexpected answer. If Vactory was updated, restart it.');

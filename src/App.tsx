@@ -3,6 +3,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { Header } from './components/Header';
 import { ImproveWorkspace } from './components/improve/ImproveWorkspace';
 import { SystemWorkspace } from './components/system/SystemWorkspace';
+import { ReviewWorkspace } from './components/review/ReviewWorkspace';
 import { TicketsWorkspace } from './components/tickets/TicketsWorkspace';
 import { Inspector } from './components/Inspector';
 import { ObservationDialog } from './components/Observation';
@@ -55,6 +56,8 @@ export function App() {
         <ImproveWorkspace />
       ) : workList === 'tickets' && projectId ? (
         <TicketsWorkspace />
+      ) : workList === 'review' && projectId ? (
+        <ReviewWorkspace />
       ) : (
       <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
         <WorkSidebar />

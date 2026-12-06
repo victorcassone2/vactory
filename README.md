@@ -10,11 +10,11 @@ Vactory has three workspaces per project, chosen in the sidebar's navigation:
 
 | Workspace | Question it answers |
 | --- | --- |
-| **Work** | What goes into the work, what is Claude Code doing now, and what needs me? (tickets, sessions, permissions, questions, activity, changes) |
+| **Work** | What goes into the work, what is Claude Code doing now, what needs me, and is it ready for a pull request? (tickets, sessions, permissions, questions, activity, changes, review) |
 | **System** | What shapes how Claude Code works here? (CLAUDE.md, rules, skills, hooks, permissions, MCP servers, specs, verification) |
 | **Improve** | What went wrong or felt wasteful, why, and did a change to the system actually help? |
 
-The navigation lists **Work**, with its **Tickets** and **Sessions** under it, then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
+The navigation lists **Work**, with its **Tickets**, **Sessions** and **Review** under it (the order of the work), then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
 
 Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you and a blue count of runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
 
@@ -50,6 +50,7 @@ Stopping Vactory (Ctrl+C) stops its Claude Code processes gracefully. Conversati
 | `FACTORY_PORT` | `4317` | Port (always bound to 127.0.0.1) |
 | `FACTORY_HOME` | `~/.factory` | Vactory's own data (see below) |
 | `FACTORY_CLAUDE_PATH` | `claude` on `PATH` | Claude Code executable |
+| `FACTORY_GH_PATH` | `gh` on `PATH` | GitHub CLI, for pull requests |
 
 **Vactory settings** (gear icon in the header):
 
@@ -95,7 +96,8 @@ shared/      protocol.ts  visualization protocol v1 (Zod schemas, types, reducer
              session.ts   normalized session events, state reducer, status derivation
              system.ts    production-system categories, labels, observation vocabulary
              tickets.ts   tickets, the Linear connection, sessions started from tickets
-             api.ts       WebSocket message types
+             work.ts      work items: phases, checks, findings, pull requests
+             api.ts       WebSocket message types, checkouts
 server/      claude/      adapter interface, stream-json adapter, transcript reader, live-session check
              sessions.ts  SessionManager: one Claude Code process per session, state, broadcast
              nativeViz.ts derives protocol components from real Claude Code events
@@ -104,11 +106,14 @@ server/      claude/      adapter interface, stream-json adapter, transcript rea
              systemApi.ts System and Improve endpoints
              improve.ts   ImproveStore: observations, experiments, linked sessions per project
              linearClient.ts  Linear's API (tickets, descriptions, uploads, images); secrets.ts (keychain)
-             ticketsApi.ts, ticketPrompts.ts, tickets.ts (TicketStore: sessions started from tickets)
+             ticketsApi.ts, ticketPrompts.ts, tickets.ts (TicketStore: sessions started from tickets to refine them)
+             work.ts (WorkStore), workApi.ts, review.ts (git facts of an item), reviewPrompts.ts,
+             github.ts (push and gh: the only writes outside Vactory's data), worktrees.ts (names)
              jsonlSource.ts, git.ts, files.ts, skills.ts, store.ts
              security.ts, paths.ts, api.ts, ws.ts, app.ts, index.ts
 src/         React UI: Work (sidebar, conversation, composer, inspector, visual primitives),
              components/tickets/ (list, ticket, description editor, refine, start work),
+             components/review/ (the change, checks, findings, reflection, pull request),
              components/system/ (map, artifact inspector), components/improve/ (inbox, records)
 scripts/     emit-sample-events.mjs
 test/        unit, adapter/manager (fake CLI), security, shutdown, system/improve, tickets (fake Linear),
@@ -117,7 +122,7 @@ test/        unit, adapter/manager (fake CLI), security, shutdown, system/improv
 
 The server and browser share one reducer (`shared/session.ts`). The server keeps the authoritative state; a browser gets a snapshot, then the same events. Status is always derived from events, never set by hand.
 
-The URL names what is on screen (`#work/<project>/<session>`, `#work/<project>/tickets/<ENG-123>`, `#system/<project>/<category>/<artifact>`, `#improve/<project>/<observation>`), so a refresh or a pasted link returns to the same place.
+The URL names what is on screen (`#work/<project>/<session>`, `#work/<project>/tickets/<ENG-123>`, `#work/<project>/review/<item>`, `#system/<project>/<category>/<artifact>`, `#improve/<project>/<observation>`), so a refresh or a pasted link returns to the same place.
 
 ---
 
@@ -130,7 +135,7 @@ Vactory spawns your installed CLI in the project directory:
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose \
        --include-partial-messages --permission-prompt-tool stdio \
-       (--session-id <uuid> | --resume <uuid>) [--permission-mode <mode>]
+       (--session-id <uuid> [--worktree <name>] | --resume <uuid>) [--permission-mode <mode>]
 ```
 
 These are the flags the official Agent SDK uses to drive the CLI. One long-lived process serves one session across turns.
@@ -157,7 +162,9 @@ These are the flags the official Agent SDK uses to drive the CLI. One long-lived
 **Why not the Agent SDK package?** Its defaults do not load filesystem settings or use the Claude Code system prompt, and it downloads its own ~410 MB native binary. Driving your installed CLI directly keeps behaviour identical to the terminal. Everything sits behind `ClaudeCodeAdapter` (`server/claude/adapter.ts`), so another mechanism (the SDK, or a PTY for some future interaction) can be added without touching the rest.
 
 **Sessions.** Vactory uses Claude Code's session IDs and transcripts (`~/.claude/projects/<cwd>/<id>.jsonl`) and keeps no copy of conversations.
-- **New vs. resume:** new sessions get `--session-id <uuid>`. Whether to create or resume is decided by whether the transcript exists on disk.
+- **New vs. resume:** new sessions get `--session-id <uuid>`. Whether to create or resume is decided by whether the transcript exists on disk, wherever Claude Code stored it: a worktree session's transcript is under the worktree's folder, not the project's. Vactory looks in the project's folder and in every worktree `git worktree list` names.
+- **Worktrees:** a new session can work in a worktree that Claude Code creates (`--worktree <name>`: `.claude/worktrees/<name>` on a new branch `worktree-<name>`, from `origin/HEAD`, or from the current commit when there is no `origin/HEAD`). Because Claude Code creates it, your `.worktreeinclude` and `WorktreeCreate` hooks apply. Resuming never passes `--worktree`: `--resume` from the project's folder returns to the session's worktree. A new session with the same name reopens the worktree as it is, uncommitted changes included. Verified with 2.1.333.
+- **Long paths:** Claude Code shortens a transcript folder name over 200 characters and adds a hash of the path. A project's checkouts often share those 200 characters, so Vactory computes the hash rather than matching the prefix.
 - **No duplicate processes:** browsers only subscribe to sessions, so refreshing or reconnecting never starts another process. There is at most one process per session.
 - **Sessions open elsewhere:** before resuming, Vactory checks `~/.claude/sessions/*.json`. If another live Claude Code process (for example a terminal) has that session open, Vactory refuses to resume it and shows why.
 
@@ -258,7 +265,7 @@ The inspector stays out of the way while a session runs normally. It opens by it
 In the conversation, each run of tool calls is one quiet line. While Claude works, it is the live status ("Thinking…", "Running npm test"); afterwards it reads "4 steps". Click it to see each step, and a step to see its input and output. Waiting for permission and failed steps stay visible on the line.
 
 - **Activity**: every tool call (with input and raw output), hook result, background task, retry and process message, newest first. An "Errors only" filter is available.
-- **Changes**: the branch and working-tree changes (read-only diffs), shown separately from **files Claude edited in this session**. The latter is observed from Edit/Write/NotebookEdit tool calls; changes made by shell commands are not attributed.
+- **Changes**: the branch and working-tree changes (read-only diffs) of the checkout the session works in (its worktree, if it has one), shown separately from **files Claude edited in this session**. The latter is observed from Edit/Write/NotebookEdit tool calls; changes made by shell commands are not attributed.
 - **Artifacts**: files referenced through `artifact` events, plus documents Claude wrote in this session, with a read-only viewer.
 
 **Attachments.** Drop files anywhere in a session, paste a copied screenshot or file into the message box, or use the paperclip. You can attach images (PNG, JPEG, GIF, WebP), PDFs and text files of any kind (code, logs, CSV, JSON, Markdown). Limits: 10 files per message and 30 MB in total. Images are at most 5 MB; larger ones are scaled to 1568 px on the long edge (Claude scales them to that anyway). PDFs are at most 20 MB, and text files at most 500,000 characters. Sent messages show their attachments as chips, including after a resume, because Claude Code's transcript keeps them.
@@ -269,7 +276,7 @@ In the conversation, each run of tool calls is one quiet line. While Claude work
 
 ## Tickets
 
-**Work › Tickets** is the first phase of the work: a ticket is what goes into the factory. You hone it until it is ready, by hand or with a skill, then start work on it in a session that stays tied to it. Later phases will follow the same pattern: each session started from a ticket records which phase it served.
+**Work › Tickets** is the first phase of the work: a ticket is what goes into the factory. You hone it until it is ready, by hand or with a skill, then start work on it in a session that stays tied to it. Work then goes on in Sessions, and on to [Review](#review).
 
 **Connecting.** Tickets come from Linear. Until it is connected, Tickets shows how: create a personal API key in Linear (*Settings › Security & access*) with read and write access, and paste it. Vactory checks the key with Linear before keeping it, in your macOS login keychain as "Vactory Linear API key". It is never written to Vactory's files and never sent to the browser. The sidebar shows whether Linear is connected and as which workspace; if Linear later refuses the key (revoked) or cannot be reached, it says so and offers the same path. **Disconnect** is in Vactory settings.
 
@@ -281,9 +288,47 @@ In the conversation, each run of tool calls is one quiet line. While Claude work
 
 **Refine with a skill.** Each button starts a separate session, in Plan mode, whose first message is `/<skill> ENG-123` with the ticket, asking Claude to review it (gaps, contradictions, questions only product can answer), check it against the code, and propose an improved description in full. Claude is told not to change files or the Linear issue unless you ask. The buttons are skills you can start in this project. Until you **Choose skills**, those whose name or description mentions tickets, specs or Linear are suggested. The choice is saved as `ticketSkills` in `preferences.json`.
 
-**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The new session's first message is the ticket as Linear has it at that moment, plus your notes, with the files attached. Images in the description are attached too, unless you remove them, so Claude sees them even without the Linear integration. The skill and mode you chose last are remembered in this browser.
+**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The session works in a worktree of its own, named after the ticket (`cha-1367-scoreboard-name-search`), unless you tick *Work in the main checkout instead*; starting work on the same ticket again continues in its worktree. The new session's first message is the ticket as Linear has it at that moment, plus your notes, with the files attached. Images in the description are attached too, unless you remove them, so Claude sees them even without the Linear integration. The skill and mode you chose last are remembered in this browser.
 
 **Tied back.** A session started from a ticket shows the ticket's key in the top bar (*ENG-123 · Refine* or *· Work*); click it to return to the ticket. The ticket lists its sessions with their live status. When one of them finishes a turn, the ticket is read from Linear again, in case Claude updated it.
+
+---
+
+## Worktrees and Review
+
+### Worktrees
+
+Every piece of work gets a checkout of its own, so work in progress stays apart: **New session** and **Start work** create a git worktree by default (Claude Code creates it with the session's first message). The arrow next to *New session* chooses the project's own folder instead. Where Claude Code cannot make a worktree (not a git repository, or no commits yet), Vactory says why and works in the project's folder. Sessions you start in a terminal with `claude -w` are listed too.
+
+The session list shows each session's worktree. A session's **Changes**, the branch under the message box, its diffs and its files are those of its own checkout, never the project folder's. Git runs only in folders `git worktree list` names for the project.
+
+### Work items and phases
+
+A **work item** is one piece of work: one checkout (a worktree, or the project's folder on one branch), the ticket it came from, and the sessions that worked or checked there. Its phase is **Work**, **Review**, **Pull request** or **Done**. A phase changes only when you act (Start Review, Send back to Work, Create PR) or when GitHub says the pull request was merged or closed. Each change is recorded with who made it and when.
+
+### Review
+
+**Start Review** is in a session's top bar, beside its work item (`CHA-1365 · Work`). It is there for any session with something to review: a worktree session, a terminal `claude -w` session, or a session in the project's folder on a branch other than the base. It does not stop Claude or send it anything. Disabled, it says why: nothing to review yet (no commits ahead of the base and nothing uncommitted), or the session is on the base branch itself. While Claude is still working, it asks first.
+
+**Work › Review** lists work by phase. For each piece of work:
+- **The change**: the files changed against the merge-base with the base branch (the repository's `origin/HEAD`, e.g. `staging`), with diffs; the commits; and, flagged at the top, uncommitted files, which are not in a pull request until committed. *Update base* fetches the base branch from origin, only when you click it. All of it is read from git (*Observed*).
+- **Checks**: your verification and review skills, one button each. A check is its own Claude Code session in the work's worktree, in your default permission mode (checks run tests), told to report findings with severity and evidence and not to modify tracked files, commit or push. Claude's reply is *Reported by Claude*; **Passed** or **Found issues** is *Your decision*. A verdict shows as stale once the code changes (a commit, or any uncommitted change, since the check started). Offered: your own skills, your enabled plugins' skills by the name Claude Code gives them (for example `/wiremap:wiremap`), and commands Claude Code itself reported in this project's sessions (such as `/code-review`). Until you **Choose skills**, those whose name or description mentions verifying, reviewing, specs, tests, linting, pull requests and similar are suggested. The choice is saved as `reviewSkills` in `preferences.json`.
+- **Findings**: from a check (*Found issues* opens one pre-filled with Claude's report) or your own review note, optionally about a file. You set each one's status: open, addressed, not fixing. **Fix in Work** sends it back; **Improve the system** turns it into an Improve observation (detected during *Review*, linked to the check session and the work) and starts *Investigate with Claude*, whose prompt includes the ticket, what the work session was asked and reported, the diff stat and the skills it used, and asks where the defect originated and what change to the production system would have prevented it.
+- **Send back to Work**: your note and the open findings you choose go to the session that did the work, resumed in its worktree, or to a new follow-up session in the same worktree. The work moves back to Work.
+- **Reflect on this work**: your improvement skills (suggested: `reflect`, `correct`, `maintain-verification-skill`; saved as `improveSkills`), run over the work's sessions and transcripts in Plan mode, linked in Improve.
+
+### Pull request
+
+The pull request card suggests the ticket's branch name from Linear (which links the pull request to the ticket) while the branch has never been pushed, the base branch, a title and a description (Markdown, with a preview), and *Create as a draft* (remembered in this browser). **Draft with Claude** runs one Plan-mode turn of Claude Code that saves no session, in the work's worktree, with the diff stat, the commits, the ticket, the work session's last report and the repository's pull request template; its answer is marked *Drafted by Claude* until you edit it.
+
+**Create pull request** checks first, and says what to do if it cannot go on:
+- uncommitted changes: they would not be in the pull request. *Ask Claude to commit* asks the work session to commit them; Vactory never commits.
+- nothing committed ahead of the base;
+- the GitHub CLI is not signed in: run `gh auth login` in a terminal;
+- a pull request is already open for the branch (opened by hand, or by Claude): it is adopted, never duplicated;
+- checks that found issues, have no verdict, checked older code, or were never run: it asks you to confirm, and never blocks once you do.
+
+Then it renames the branch if you asked (only a branch that was never pushed), runs `git push -u origin <branch>` (never with force), runs `gh pr create` with your title and description, reads the pull request back from GitHub and opens it in a new tab. Its state is read again when you open the work and on *Refresh*: merged or closed makes the work Done. **Remove worktree** (finished work only) refuses while anything would be lost (uncommitted changes, commits not on the remote), unlocks the worktree and removes it without `--force`. Branches are never deleted. Linear's status is not changed.
 
 ---
 
@@ -370,6 +415,8 @@ System and Improve link both ways: an artifact lists its observations, experimen
 - Secrets are masked before settings or MCP configuration leave the server: values under keys such as `env`, `token`, `secret`, `key`, `authorization`, `headers`, and URL query strings. The effective configuration keeps no MCP server configuration.
 - *Investigate with Claude* and *Improve with Claude* start sessions in Plan mode, and your permission rules still apply. Vactory never edits project files itself.
 - Git runs with fixed arguments, and fsmonitor, external diff and textconv are disabled.
+- A session's git status, diffs and files are read only in folders that `git worktree list` names for a registered project. Branch names are checked before they reach git, and none may start with `-`.
+- **Pull requests.** The only writes outside Vactory's own data are `git push -u origin <branch>` and `gh pr create`, and only when you click *Create pull request* (a POST, token-guarded like every request). Neither runs through a shell: your title is one argument and your description goes on standard input. Nothing Vactory runs force-pushes, resets, commits, removes a worktree with `--force` or deletes a branch. `gh` uses your own login; Vactory stores no GitHub token.
 - Markdown renders without raw HTML, and remote images become links, so nothing is fetched from outside.
 - Attachments go straight to Claude Code as content blocks; Vactory writes nothing to disk and changes no permissions. The server checks each file's type against its leading bytes and enforces the size limits. Only the message route accepts a large body (45 MB); every other request is limited to 1 MB. Conversations keep attachment names, never contents.
 - No telemetry. Vactory's own files hold no tokens and are created with mode `600`.
@@ -414,6 +461,19 @@ The fake CLI (`test/fake-claude.mjs`) speaks the same protocol observed from Cla
 
 The integration suite also sends each of Vactory's Linear requests to Linear without credentials. Linear validates a request before it checks authentication, so this catches a request that no longer matches Linear's schema without reading or changing anything.
 
+`test/worktrees.test.ts`, `test/work.test.ts` and `test/pr.test.ts` use throwaway repositories whose `origin` is a local bare repository with HEAD on `staging`, so worktrees, pushes and pull requests really happen, locally. The fake CLI creates worktrees as Claude Code does, and `test/fake-gh.mjs` stands in for the GitHub CLI, recording every call. They check that:
+- a worktree session resumes with `--resume` after a restart, never a second `--session-id`, including when its worktree is newer than the cached list
+- a session's changes, diffs and files are its own checkout's; another checkout inside the project is not a change there
+- old ticket links become work items once; a session belongs to one work item; Start Review twice, at the same moment, or from a check session in the same worktree gives one item
+- phases change only through your actions and GitHub's state
+- Start Review adopts a terminal `claude -w` session and a project-folder session on a feature branch, refuses on the base branch or with nothing to review, and sends the session nothing
+- a check runs in the work's worktree in your default mode, and its verdict goes stale after a commit or any uncommitted change
+- a finding becomes an observation investigated with the work as context
+- uncommitted changes block Create PR, an existing pull request is adopted, a title with quotes, `$()` and backticks reaches `gh` as one argument, and no git command anyone ran used force or reset
+- Remove worktree refuses unpushed work and never forces
+
+Each of these safeguards was broken once on purpose to confirm a test fails.
+
 The integration suite runs against the real CLI:
 - new session and streaming
 - Allow, and Deny with feedback (the file must not exist afterwards)
@@ -422,6 +482,7 @@ The integration suite runs against the real CLI:
 - skill invocation
 - an image, a PDF and a text file read correctly, and their names shown again after a resume
 - resume after a Vactory restart
+- a worktree session (`test/integration/real-worktrees.test.ts`): created by Claude Code, resumed in its worktree after a restart, and a check session opening the same worktree with uncommitted work intact
 
 ---
 
@@ -447,7 +508,8 @@ The integration suite runs against the real CLI:
 `~/.factory/` (or `$FACTORY_HOME`) contains:
 - `projects.json` and `preferences.json`
 - `improve/<project-id>.json`: observations, experiments and linked investigation sessions. Flags in an older `observations.jsonl` are imported once and the file is left in place.
-- `tickets/<project-id>.json`: which sessions were started from which ticket, and why (refine or work). Tickets themselves stay in Linear.
+- `tickets/<project-id>.json`: which sessions were started from which ticket to refine it. Tickets themselves stay in Linear.
+- `work/<project-id>.json`: work items: checkout, ticket, phase and its history, sessions and their roles, checks and your verdicts, findings, and the pull request. Work sessions that older versions linked to tickets are moved here once.
 - `decisions.jsonl`
 - `events/*.jsonl`
 
@@ -463,10 +525,11 @@ Conversations are never stored there.
 - **Concurrent use.** Vactory refuses to resume a session another process has open. It cannot stop a terminal from resuming a session Vactory currently has running.
 - **Other control requests.** Vactory registers no SDK hooks or MCP servers. Other control requests from the CLI (MCP elicitation, hook callbacks) are answered with an error, so those interactions are not available in Vactory yet.
 - **Composer.** Model and effort follow your Claude Code settings and aren't selectable in the UI.
+- **Review.** Checks are your skills, run by Claude Code; Vactory runs no tests itself. CI status and review comments from GitHub are not shown, and nothing is merged or deleted from Vactory. A worktree that git no longer lists (removed outside Vactory) takes its sessions off the session list. A project in a subfolder of a repository is reviewed from the repository's worktrees as they are.
 - **Tickets.** Only Linear, with a personal API key. The list shows at most 50 tickets; search finds others. What search matches is Linear's own `searchableContent`. Sessions are linked to tickets per project, so a ticket lists the sessions started from it in the current project.
 - **Attachments.** Only images (PNG, JPEG, GIF, WebP), PDFs and UTF-8 text files can be attached. Other formats (Word, Excel, archives, HEIC) are refused with a message; export them to PDF or text first. A browser never reveals a dropped file's path, so Vactory sends file contents rather than a path the way the terminal does. When a message with attachments starts with `/command`, Claude Code receives it as text, not as a command: Claude usually still runs a skill, but built-in commands such as `/compact` do not run.
 - **Edit attribution.** "Edited by Claude in this session" comes from Edit/Write tool calls only; shell commands that change files aren't attributed.
-- **Design reference.** The UI follows `factory-macos-mockup.html` (its light palette exactly, plus a derived dark theme that follows the system setting). Two mockup elements are deliberately left out because the requirements rule them out: the hard-coded stage stepper (Specification › Implementation › Verification › Review) and large pass/fail metric numbers. Checklists show a thin pass/fail bar instead.
+- **Design reference.** The UI follows `factory-macos-mockup.html` (its light palette exactly, plus a derived dark theme that follows the system setting). Large pass/fail metric numbers are left out; checklists show a thin pass/fail bar instead. The mockup's hard-coded stage stepper is not used either: work has phases now (Work, Review, Pull request, Done), but only your actions and GitHub's observed state move them.
 - **Discovery is static.** System shows what the files say and, separately, what Claude Code reports as in effect. It does not evaluate rule `paths:` against your files or decide which nested CLAUDE.md a given task will load. `@imports` are followed four hops deep, as Claude Code does.
 - **Not visible in files.** MCP servers from claude.ai connectors, MDM or server-managed policy, and command-line flags appear only in the effective configuration, if at all. Hooks declared in a skill's or sub-agent's frontmatter are noted on that artifact, not listed as separate hooks.
 - **Conventions.** Specs and verification are recognised by common names (see the table above). A project with other names shows fewer, and Vactory says these are inferred. Nested CLAUDE.md files are searched five directory levels deep.

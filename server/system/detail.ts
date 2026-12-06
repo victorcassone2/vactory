@@ -239,6 +239,23 @@ function observedUse(a: Artifact, states: SessionState[]): ObservedUse[] {
   return out.sort((x, y) => y.at.localeCompare(x.at)).slice(0, 20);
 }
 
+/** Skills a session used, as observed: ones the person ran with /name, and ones Claude ran through the Skill tool. */
+export function skillsUsedIn(s: SessionState): string[] {
+  const used = new Set<string>();
+  for (const it of s.items) {
+    if (it.kind === 'user') {
+      const m = /^\/([\w:.-]+)(\s|$)/.exec(it.text);
+      if (m) used.add(m[1]);
+    }
+    if (it.kind === 'tool' && it.name === 'Skill') {
+      const input = (it.input ?? {}) as Record<string, unknown>;
+      const name = input.skill ?? input.command;
+      if (typeof name === 'string') used.add(name);
+    }
+  }
+  return [...used];
+}
+
 function toolOutcome(t: Extract<Item, { kind: 'tool' }>): ObservedUse['outcome'] {
   return t.status === 'success' ? 'ok' : t.status === 'error' ? 'error' : t.status === 'denied' ? 'warning' : undefined;
 }

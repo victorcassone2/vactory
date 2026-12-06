@@ -63,6 +63,8 @@ const ObservationFields = {
   closedReason: text(2000).optional(),
   artifacts: z.array(z.string().max(500)).max(100),
   investigation: Investigation,
+  /** The work item in Review where it was found. */
+  workItem: z.object({ id: z.string().max(40), title: text(300) }).strict().optional(),
 };
 
 export const ObservationCreate = z
@@ -124,9 +126,11 @@ export interface Experiment extends z.infer<typeof ExperimentPatch> {
 
 export interface SessionLink {
   sessionId: string;
-  purpose: 'investigate-artifact' | 'improve-artifact' | 'investigate-observation';
+  /** reflect-work: the person's improvement skills, run on a finished piece of work's sessions. */
+  purpose: 'investigate-artifact' | 'improve-artifact' | 'investigate-observation' | 'reflect-work';
   artifactIds: string[];
   observationId?: string;
+  workItemId?: string;
   createdAt: string;
 }
 

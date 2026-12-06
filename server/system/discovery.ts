@@ -49,6 +49,8 @@ export interface Artifact {
    * organization. Absent means the person's own. Read from Claude Code's files; skills are never marked.
    */
   provider?: 'anthropic' | 'plugin' | 'organization';
+  /** For a plugin's procedures: the plugin's name. Claude Code runs them as /<plugin>:<name> (observed with 2.1.333). */
+  plugin?: string;
   /**
    * Skills and commands: who can start it, per its frontmatter. "both": Claude may use it on its own
    * when its description fits, and the person can run /name; "manual": only /name
@@ -546,9 +548,11 @@ async function plugins(ctx: Ctx, settings: SettingsSource[]) {
     ctx.roots.add(dir);
     if (!on) continue;
     const label = `${SCOPE_LABEL.plugin} · ${name}`;
+    const before = ctx.artifacts.length;
     await skillsIn(ctx, join(dir, 'skills'), 'plugin', label, undefined, `plugin-${name}`);
     await commandsIn(ctx, join(dir, 'commands'), 'plugin', label, `plugin-${name}`);
     await agentsIn(ctx, join(dir, 'agents'), 'plugin', label, `plugin-${name}`);
+    for (const a of ctx.artifacts.slice(before)) a.plugin = name;
     const hooksFile = join(dir, 'hooks', 'hooks.json');
     const hooks = JSON.parse((await read(hooksFile)) ?? '{}')?.hooks;
     hookArtifacts(ctx, hooks, { scope: 'plugin', scopeLabel: label, path: hooksFile, idPrefix: `plugin-${name}`, definedIn: `${name} plugin (hooks/hooks.json)` });

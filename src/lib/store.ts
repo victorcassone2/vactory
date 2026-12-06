@@ -4,11 +4,12 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { LinearLinks } from './linear';
-import type { ServerMessage, SessionListItem } from '../../shared/api';
+import type { CheckoutStatus, ServerMessage, SessionListItem } from '../../shared/api';
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
 import type { LinearConnection, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketSummary } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
+import type { ReviewSkill, WorkItem, WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -22,8 +23,8 @@ const PERSISTED_TABS = new Set(['context', 'activity', 'changes', 'artifacts']);
 export type Workspace = 'work' | 'system' | 'improve';
 /** What the System map has selected: a category, the engine (effective configuration), outcomes, or the improvement loop. */
 export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
-/** Work's lists. Tickets come first: they are the first phase of the work, before sessions. */
-export type WorkList = 'tickets' | 'sessions';
+/** Work's lists, in the order of the work: tickets, then sessions, then review before a pull request. */
+export type WorkList = 'tickets' | 'sessions' | 'review';
 
 /** Where this browser remembers which finished runs the person has seen. */
 const SEEN_KEY = 'factory.seen';
@@ -122,6 +123,21 @@ export interface AppState {
   };
   /** Skills offered to refine a ticket (a preference); null: suggested from their descriptions. */
   ticketSkills: string[] | null;
+  /** Whether new sessions in this project can work in a worktree (null: not known yet). */
+  worktrees: NonNullable<CheckoutStatus['worktrees']> | null;
+  /** Skills offered as checks in Review, and to reflect on finished work (preferences); null: suggested. */
+  reviewSkills: string[] | null;
+  improveSkills: string[] | null;
+  /** Skills and commands that can run in Review, in this project. */
+  reviewSkillList: ReviewSkill[];
+  /** Work items: each piece of work in progress, from its sessions to its pull request. */
+  work: {
+    items: WorkItemListed[];
+    loaded: boolean;
+    error: string | null;
+    /** The item Review shows. */
+    selected: string | null;
+  };
 }
 
 let state: AppState = {
@@ -160,6 +176,11 @@ let state: AppState = {
   improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
   tickets: { connection: null, scope: 'mine', query: '', list: [], more: false, loading: false, loaded: false, error: null, mine: null, selected: null, links: [], skills: [] },
   ticketSkills: null,
+  worktrees: null,
+  work: { items: [], loaded: false, error: null, selected: null },
+  reviewSkills: null,
+  improveSkills: null,
+  reviewSkillList: [],
 };
 const listeners = new Set<() => void>();
 
@@ -175,14 +196,14 @@ function loadSeen(): Record<string, string> {
 function loadSidebar(): Pick<AppState, 'sidebarNav' | 'workList'> {
   try {
     const v = JSON.parse(localStorage.getItem(SIDEBAR_KEY) ?? '{}');
-    return { sidebarNav: v.nav === true, workList: v.work === 'tickets' ? 'tickets' : 'sessions' };
+    return { sidebarNav: v.nav === true, workList: v.work === 'tickets' || v.work === 'review' ? v.work : 'sessions' };
   } catch {
     return { sidebarNav: false, workList: 'sessions' };
   }
 }
 
-/** The session is on screen: Work shows sessions (not tickets), this one is open, and the page is visible. */
-const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.workList !== 'tickets' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
+/** The session is on screen: Work shows sessions (not tickets or review), this one is open, and the page is visible. */
+const viewing = (s: AppState, sessionId: string) => s.workspace === 'work' && s.workList === 'sessions' && s.activeSessionId === sessionId && document.visibilityState === 'visible';
 
 /** A run finished in this session since the person last had it open (in any project). */
 export function isUnread(s: AppState, sessionId: string): boolean {
@@ -317,6 +338,8 @@ function connect() {
     for (const [sessionId, projectId] of subscribed) send({ type: 'subscribe', projectId, sessionId });
     void refreshSessions();
     void refreshSkills();
+    void loadWorktreeSupport();
+    void loadWork();
   };
   ws.onmessage = (e) => onMessage(JSON.parse(e.data));
   ws.onclose = () => {
@@ -364,6 +387,8 @@ export async function boot() {
     linearPref: prefs.linear === undefined ? 'auto' : prefs.linear,
     inspectorTab: prefs.inspectorTab ?? 'context',
     ticketSkills: prefs.ticketSkills ?? null,
+    reviewSkills: prefs.reviewSkills ?? null,
+    improveSkills: prefs.improveSkills ?? null,
   });
   connect();
   if (projectId && projectId === hashProject) applyHash();
@@ -379,8 +404,8 @@ export async function boot() {
 }
 
 /**
- * #work/<project>/<session>, #work/<project>/tickets/<identifier>, #system/<project>/<selection>/<artifact>,
- * #improve/<project>/<observation>; the older #<project>/<session> still works.
+ * #work/<project>/<session>, #work/<project>/tickets/<identifier>, #work/<project>/review/<item>,
+ * #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>; the older #<project>/<session> still works.
  */
 function readHash() {
   const parts = location.hash.slice(1).split('/').map(decodeURIComponent);
@@ -397,8 +422,11 @@ function applyHash() {
   if (h.workspace === 'work' && h.a === 'tickets') {
     setSidebar({ workList: 'tickets' });
     setTickets({ selected: h.b });
+  } else if (h.workspace === 'work' && h.a === 'review') {
+    setSidebar({ workList: 'review' });
+    setWork({ selected: h.b });
   } else if (h.workspace === 'work') {
-    if (state.workList === 'tickets') setSidebar({ workList: 'sessions' });
+    if (state.workList !== 'sessions') setSidebar({ workList: 'sessions' });
     if (h.a !== state.activeSessionId) openSession(h.a);
   }
   if (h.workspace === 'system') setState((s) => ({ system: { ...s.system, selection: h.a as SystemSelection | null, artifactId: h.a ? h.b : null } }));
@@ -408,6 +436,14 @@ function applyHash() {
 
 export function savePreferences(patch: Record<string, unknown>) {
   void api('/preferences', { method: 'PUT', body: patch }).catch(() => {});
+}
+
+/** Whether this project can have worktrees (a git repository with a commit), and the branch they start from. */
+export async function loadWorktreeSupport() {
+  const projectId = state.projectId;
+  if (!projectId) return setState({ worktrees: null });
+  const g = await api<CheckoutStatus>(`/projects/${projectId}/git`).catch(() => null);
+  if (state.projectId === projectId) setState({ worktrees: g?.worktrees ?? null });
 }
 
 export async function refreshSkills() {
@@ -444,11 +480,13 @@ export function selectProject(projectId: string) {
     sessionsLimit: SESSIONS_PAGE,
     sessionsMore: false,
     projectSkills: [],
+    worktrees: null,
     inspectorOpen: false,
     system: { ...s.system, inventory: null, effective: null, selection: null, artifactId: null, error: null },
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
     tickets: { ...s.tickets, links: [], skills: [] },
+    work: { items: [], loaded: false, error: null, selected: null },
   }));
   writeHash();
   void loadTicketLinks(); // a session's link to its ticket shows in Work, not only under Tickets
@@ -457,6 +495,8 @@ export function selectProject(projectId: string) {
   savePreferences({ lastProjectId: projectId });
   void refreshSessions();
   void refreshSkills();
+  void loadWorktreeSupport();
+  void loadWork();
 }
 
 /**
@@ -473,9 +513,14 @@ export function openSession(sessionId: string | null) {
   writeHash();
 }
 
-export async function newSession() {
+/**
+ * A new session. By default it works in a worktree of its own, which Claude Code creates with the
+ * first message; "main" works in the project's own folder.
+ */
+export async function newSession(checkout: 'worktree' | 'main' = state.worktrees?.available ? 'worktree' : 'main') {
   if (!state.projectId) return;
-  const { sessionId } = await api<{ sessionId: string }>(`/projects/${state.projectId}/sessions`, { method: 'POST' });
+  const { sessionId } = await api<{ sessionId: string }>(`/projects/${state.projectId}/sessions`, { method: 'POST', body: { checkout } });
+  if (checkout === 'worktree') void loadWork();
   await refreshSessions();
   openSession(sessionId);
 }
@@ -550,7 +595,9 @@ export function writeHash() {
         ? `#improve/${s.projectId}${seg(s.improve.selectedId)}`
         : s.workList === 'tickets'
           ? `#work/${s.projectId}/tickets${seg(s.tickets.selected)}`
-          : `#work/${s.projectId}${seg(s.activeSessionId)}`;
+          : s.workList === 'review'
+            ? `#work/${s.projectId}/review${seg(s.work.selected)}`
+            : `#work/${s.projectId}${seg(s.activeSessionId)}`;
   history.replaceState(null, '', hash);
 }
 
@@ -561,6 +608,10 @@ function setSidebar(patch: Partial<Pick<AppState, 'sidebarNav' | 'workList'>>) {
 
 function setTickets(patch: Partial<AppState['tickets']>) {
   setState((s) => ({ tickets: { ...s.tickets, ...patch } }));
+}
+
+function setWork(patch: Partial<AppState['work']>) {
+  setState((s) => ({ work: { ...s.work, ...patch } }));
 }
 
 /** Back to the sidebar's navigation; what the main area shows stays as it is. */
@@ -779,13 +830,15 @@ export async function loadTicketSkills() {
   if (skills && state.projectId === projectId) setTickets({ skills });
 }
 
-export async function setTicketSkills(names: string[]) {
-  await api('/preferences', { method: 'PUT', body: { ticketSkills: names } });
-  setState({ ticketSkills: names });
+/** Which skills a card offers as buttons: refining tickets, checks in Review, or reflecting on work. */
+export async function setSkillPref(key: 'ticketSkills' | 'reviewSkills' | 'improveSkills', names: string[]) {
+  await api('/preferences', { method: 'PUT', body: { [key]: names } });
+  setState({ [key]: names });
 }
 
 async function started(link: TicketSessionLink) {
   setTickets({ links: [link, ...state.tickets.links] });
+  void loadWork(); // starting work makes (or continues) a work item
   await goToSession(link.sessionId);
 }
 
@@ -795,6 +848,99 @@ export async function refineTicket(identifier: string, skill: string) {
 }
 
 /** The handoff into development: a session tied to the ticket, with the person's notes and files. */
-export async function startTicketWork(identifier: string, input: { notes: string; skill?: string; mode?: string; attachments: Attachment[]; ticketImages: number }) {
+export async function startTicketWork(identifier: string, input: { notes: string; skill?: string; mode?: string; attachments: Attachment[]; ticketImages: number; checkout: 'worktree' | 'main' }) {
   await started(await api<TicketSessionLink>(`/projects/${state.projectId}/tickets/${encodeURIComponent(identifier)}/work`, { method: 'POST', body: input }));
+}
+
+// ------------------------------------------------------------------ work items and Review (phase 3 of the work)
+
+export async function loadWork() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  try {
+    const items = await api<WorkItemListed[]>(`/projects/${projectId}/work`);
+    if (state.projectId === projectId) setWork({ items, loaded: true, error: null });
+  } catch (err) {
+    if (state.projectId === projectId) setWork({ error: (err as Error).message });
+  }
+}
+
+/** Keeps the list in step with an item an action just changed. */
+export function upsertWorkItem(item: WorkItem) {
+  setState((s) => {
+    const prev = s.work.items.find((x) => x.id === item.id);
+    const listed: WorkItemListed = { ...item, checkoutExists: prev?.checkoutExists ?? true };
+    return { work: { ...s.work, items: prev ? s.work.items.map((x) => (x.id === item.id ? listed : x)) : [listed, ...s.work.items] } };
+  });
+}
+
+export function selectWorkItem(id: string | null) {
+  setWork({ selected: id });
+  writeHash();
+}
+
+/** Opens Review on an item. */
+export function openReview(id: string) {
+  setWork({ selected: id });
+  showSidebarList('review');
+}
+
+/**
+ * Start Review: the session's checkout becomes (or already is) a work item in Review, and Review opens
+ * on it. The session itself is left alone.
+ */
+export async function startReview(sessionId: string) {
+  const item = await api<WorkItem>(`/projects/${state.projectId}/sessions/${sessionId}/review`, { method: 'POST' });
+  upsertWorkItem(item);
+  void loadWork();
+  openReview(item.id);
+  return item;
+}
+
+/** Send back to Work: the note (and chosen findings) go to the work session, or a new follow-up session; that session opens. */
+export async function sendBack(id: string, input: { note: string; findings: string[]; newSession: boolean }) {
+  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${id}/send-back`, { method: 'POST', body: input });
+  upsertWorkItem(r.item);
+  await goToSession(r.sessionId);
+}
+
+export async function loadReviewSkills() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const list = await api<ReviewSkill[]>(`/projects/${projectId}/review/skills`).catch(() => null);
+  if (list && state.projectId === projectId) setState({ reviewSkillList: list });
+}
+
+/** A check: the skill in its own session in the work's checkout. Review stays open; the session is listed there. */
+export async function runCheck(itemId: string, skill: string) {
+  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/checks`, { method: 'POST', body: { skill } });
+  upsertWorkItem(r.item);
+  return r;
+}
+
+export async function setCheckVerdict(itemId: string, checkId: string, result: 'passed' | 'issues', note?: string) {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/checks/${checkId}/verdict`, { method: 'POST', body: { result, note } }));
+}
+
+export async function addFinding(itemId: string, input: { text: string; source: 'check' | 'human-review'; checkId?: string; file?: string }) {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings`, { method: 'POST', body: input }));
+}
+
+export async function setFindingStatus(itemId: string, findingId: string, status: 'open' | 'addressed' | 'not-fixing') {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings/${findingId}`, { method: 'PATCH', body: { status } }));
+}
+
+/** Improve the system: the finding becomes an observation, and Claude investigates where it originated (plan mode). */
+export async function improveFromFinding(itemId: string, findingId: string) {
+  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/findings/${findingId}/improve`, { method: 'POST' });
+  upsertWorkItem(r.item);
+  void loadImprove();
+  await goToSession(r.sessionId);
+}
+
+/** Reflect on this work: an improvement skill over the work's sessions, in plan mode. */
+export async function reflectOnWork(itemId: string, skill: string) {
+  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/reflect`, { method: 'POST', body: { skill } });
+  upsertWorkItem(r.item);
+  await goToSession(r.sessionId);
 }

@@ -2,7 +2,8 @@
 // A stand-in for `claude -p --input-format stream-json ...` that speaks the same
 // stdio protocol observed from Claude Code 2.1.333. Behaviour is chosen by
 // keywords in the user's message. Every launch is appended to $FAKE_CLAUDE_LOG.
-import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -18,9 +19,42 @@ if (process.env.FAKE_CLAUDE_LOG) {
   );
 }
 
+let cwd = realpathSync(process.cwd());
+const gitOut = (...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+const tryGit = (...a) => {
+  try {
+    return gitOut(...a);
+  } catch {
+    return null;
+  }
+};
+const dirFor = (cwd) => (process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-')) : null);
+
+// The folder the session works in. Like Claude Code 2.1.333: --worktree <name> creates (or reopens)
+// .claude/worktrees/<name> on branch worktree-<name>, from origin/HEAD or else HEAD, and refuses
+// outside a git repository; --resume from the main checkout returns to the session's worktree.
+if (flag('--worktree') && !flag('--resume')) {
+  const name = flag('--worktree');
+  if (tryGit('rev-parse', '--show-toplevel') === null) {
+    process.stderr.write(`Error: Can only use --worktree in a git repository, but ${cwd} is not a git repository.\n`);
+    process.exit(1);
+  }
+  const wt = join(cwd, '.claude', 'worktrees', name);
+  if (!existsSync(wt)) {
+    const base = tryGit('rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD') ? 'origin/HEAD' : 'HEAD';
+    gitOut('worktree', 'add', '--lock', '--no-track', '-b', `worktree-${name}`, wt, base); // no upstream, as observed
+  }
+  cwd = wt;
+} else if (flag('--resume')) {
+  for (const line of (tryGit('worktree', 'list', '--porcelain') ?? '').split('\n')) {
+    const path = line.startsWith('worktree ') ? line.slice(9) : null;
+    if (path && path !== cwd && dirFor(path) && existsSync(join(dirFor(path), `${sessionId}.jsonl`))) cwd = path;
+  }
+}
+
 // Like Claude Code: the transcript lives in $CLAUDE_CONFIG_DIR/projects/<cwd>/<id>.jsonl,
 // and --session-id refuses an id that already has one.
-const transcriptDir = process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^a-zA-Z0-9]/g, '-')) : null;
+const transcriptDir = args.includes('--no-session-persistence') ? null : dirFor(cwd);
 const transcript = transcriptDir ? join(transcriptDir, `${sessionId}.jsonl`) : null;
 if (flag('--session-id') && transcript && existsSync(transcript)) {
   process.stderr.write(`Error: Session ID ${sessionId} is already in use.\n`);
@@ -71,7 +105,7 @@ async function turn(text) {
   sys('session_state_changed', { state: 'running' });
   if (text.includes('CRASH_EARLY')) process.exit(4); // dies before writing anything
   record(text);
-  sys('init', { cwd: process.cwd(), model: 'fake-model', permissionMode: flag('--permission-mode') ?? 'default', claude_code_version: 'fake', apiKeySource: 'none', tools: ['Bash'], mcp_servers: [] });
+  sys('init', { cwd, model: 'fake-model', permissionMode: flag('--permission-mode') ?? 'default', claude_code_version: 'fake', apiKeySource: 'none', tools: ['Bash'], mcp_servers: [] });
   const mid = `msg-${++n}`;
   if (text.includes('CRASH')) {
     process.stderr.write('fatal: simulated crash\n');
@@ -120,6 +154,17 @@ async function turn(text) {
     finish();
     setTimeout(() => sys('background_tasks_changed', { tasks: [] }), 400);
     return;
+  }
+  if (text.includes('```pr-title')) {
+    // A pull request draft, following the answer contract; the body has its own code block.
+    await streamText(mid, 'Here is the draft.\n```pr-title\nAdd name search to the scoreboard\n```\n```pr-body\n## Summary\nSearch players by name.\n\n```ts\nsearchPlayers("ann")\n```\n\n## Verification\nunknown\n```');
+    return finish();
+  }
+  if (text.includes('commit the outstanding changes')) {
+    gitOut('add', '-A');
+    gitOut('commit', '-q', '-m', 'Commit the outstanding changes');
+    await streamText(mid, 'Committed.');
+    return finish();
   }
   await streamText(mid, `Echo: ${text}`);
   finish();

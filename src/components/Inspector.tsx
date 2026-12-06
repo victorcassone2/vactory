@@ -3,9 +3,11 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { needsHuman, type AbnormalityPayload, type ArtifactPayload, type DecisionPayload, type VizComponent } from '../../shared/protocol';
 import { attentionOf, deriveStatus, EDIT_TOOLS, isLive, type ActivityEntry, type Item, type SessionState } from '../../shared/session';
 import { api } from '../lib/api';
+import { sessionQuery, useCheckout } from '../lib/checkout';
 import { clockTime, describeTool, describeToolInProgress, languageFor, shortPath } from '../lib/format';
 import { presentStatus, setInspector, setState, setWorkspace, useStore, type InspectorTab } from '../lib/store';
 import { ToolStep } from './Conversation';
+import { LETTER, LoadedDiff } from './DiffView';
 import { MermaidDiagram } from './Mermaid';
 import { CodeBlock, Markdown } from './Markdown';
 import { flag } from './Observation';
@@ -286,23 +288,17 @@ function ActivityView({ state }: { state: SessionState }) {
 
 // ------------------------------------------------------------------ Changes
 
-interface GitStatus {
-  isRepo: boolean;
-  branch?: string;
-  files: { path: string; status: string; staged: boolean }[];
-}
-const LETTER: Record<string, string> = { modified: 'M', added: 'A', deleted: 'D', renamed: 'R', untracked: 'U', conflicted: '!', other: '·' };
-
+/** The session's own checkout: its worktree, or the project's folder. */
 function ChangesView({ state }: { state: SessionState }) {
   const projectId = useStore((s) => s.projectId)!;
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
-  const [git, setGit] = useState<GitStatus | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
-  const root = project?.path ?? '';
   const touched = Object.entries(state.touchedFiles);
+  const [git, reload] = useCheckout(projectId, state.sessionId, `${state.lastTurn?.ts}|${touched.length}`);
+  const [open, setOpen] = useState<string | null>(null);
+  const root = git?.checkout.path ?? state.info?.cwd ?? project?.path ?? '';
   const touchedRel = new Set(touched.map(([p]) => shortPath(p, root)));
-  const load = () => void api<GitStatus>(`/projects/${projectId}/git`).then(setGit, () => setGit(null));
-  useEffect(load, [projectId, state.lastTurn?.ts, touched.length]);
+  const diffUrl = (path: string) => `/projects/${projectId}/git/diff?${sessionQuery(state.sessionId)}&path=${encodeURIComponent(path)}`;
+  const where = git?.checkout.kind === 'worktree' ? `Worktree ${git.checkout.name}` : 'Working tree';
 
   return (
     <>
@@ -321,21 +317,22 @@ function ChangesView({ state }: { state: SessionState }) {
                   {info.count > 1 ? ` ×${info.count}` : ''}
                 </span>
               </button>
-              {open === rel ? <Diff projectId={projectId} path={rel} /> : null}
+              {open === rel ? <LoadedDiff url={diffUrl(rel)} /> : null}
             </div>
           );
         })}
         <p className="notice">Observed from Edit and Write tool calls. Files changed by shell commands appear only in the working tree below.</p>
       </Card>
       <Card
-        title={git?.isRepo ? `Working tree${git.branch ? ` · ${git.branch}` : ''} · ${git.files.length} file${git.files.length === 1 ? '' : 's'}` : 'Working tree'}
+        title={git?.isRepo ? `${where}${git.branch ? ` · ${git.branch}` : ''} · ${git.files.length} file${git.files.length === 1 ? '' : 's'}` : where}
         aside={
-          <button className="icon-button" style={{ width: 24, height: 24 }} title="Refresh" aria-label="Refresh" onClick={load}>
+          <button className="icon-button" style={{ width: 24, height: 24 }} title="Refresh" aria-label="Refresh" onClick={reload}>
             <RefreshCw size={12} />
           </button>
         }
       >
-        {git && !git.isRepo ? <p className="small">This project is not a git repository.</p> : null}
+        {git?.checkout.kind === 'worktree' && !git.checkout.exists ? <p className="small">Claude Code creates this session’s worktree, {git.checkout.name}, with the first message.</p> : null}
+        {git && !git.isRepo && git.checkout.exists ? <p className="small">This project is not a git repository.</p> : null}
         {git?.isRepo && git.files.length === 0 ? <p className="small">No uncommitted changes.</p> : null}
         {git?.files.map((f) => (
           <div key={f.path}>
@@ -344,31 +341,13 @@ function ChangesView({ state }: { state: SessionState }) {
               <span className="p">{f.path}</span>
               {touchedRel.has(f.path) ? <span className="mark">this session</span> : null}
             </button>
-            {open === f.path ? <Diff projectId={projectId} path={f.path} /> : null}
+            {open === f.path ? <LoadedDiff url={diffUrl(f.path)} /> : null}
           </div>
         ))}
+        {git?.checkout.kind === 'worktree' && git.checkout.exists ? <p className="notice" title={git.checkout.path}>This session works in its own worktree, not in the project’s folder.</p> : null}
         <p className="notice">Read-only. Vactory never changes your files.</p>
       </Card>
     </>
-  );
-}
-
-function Diff({ projectId, path }: { projectId: string; path: string }) {
-  const [diff, setDiff] = useState<{ diff: string; truncated: boolean } | null>(null);
-  useEffect(() => {
-    void api<{ diff: string; truncated: boolean }>(`/projects/${projectId}/git/diff?path=${encodeURIComponent(path)}`).then(setDiff, () => setDiff({ diff: 'Could not load the diff.', truncated: false }));
-  }, [projectId, path]);
-  if (!diff) return null;
-  if (!diff.diff.trim()) return <p className="notice">No differences.</p>;
-  return (
-    <div className="code tall">
-      {diff.diff.split('\n').map((l, i) => (
-        <span key={i} className={`line ${l.startsWith('+') && !l.startsWith('+++') ? 'diffadd' : l.startsWith('-') && !l.startsWith('---') ? 'diffdel' : l.startsWith('@@') ? 'diffhunk' : ''}`}>
-          {l || ' '}
-        </span>
-      ))}
-      {diff.truncated ? <span className="line diffhunk">… diff truncated</span> : null}
-    </div>
   );
 }
 
@@ -392,7 +371,9 @@ function ArtifactsView({ state }: { state: SessionState }) {
   const projectId = useStore((s) => s.projectId)!;
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
   const [viewing, setViewing] = useState<string | null>(null);
-  const root = project?.path ?? '';
+  const [checkout] = useCheckout(projectId, state.sessionId);
+  // Paths are relative to the folder the session works in (its worktree, if it has one).
+  const root = checkout?.checkout.path ?? state.info?.cwd ?? project?.path ?? '';
   const declared = Object.values(state.components).filter((c): c is VizComponent<'artifact'> => c.type === 'artifact');
   const declaredPaths = new Set(declared.map((c) => (c.payload as ArtifactPayload).path));
   const written = state.items
@@ -400,7 +381,7 @@ function ArtifactsView({ state }: { state: SessionState }) {
     .map((t) => shortPath((t.input as { file_path?: string })?.file_path, root))
     .filter((p, i, all) => p && DOC_EXT.test(p) && all.indexOf(p) === i && !declaredPaths.has(p));
 
-  if (viewing) return <FileViewer projectId={projectId} path={viewing} onBack={() => setViewing(null)} />;
+  if (viewing) return <FileViewer projectId={projectId} sessionId={state.sessionId} path={viewing} onBack={() => setViewing(null)} />;
   return (
     <>
       <Card title="Session artifacts">
@@ -436,13 +417,13 @@ function ArtifactsView({ state }: { state: SessionState }) {
   );
 }
 
-function FileViewer({ projectId, path, onBack }: { projectId: string; path: string; onBack: () => void }) {
+function FileViewer({ projectId, sessionId, path, onBack }: { projectId: string; sessionId: string; path: string; onBack: () => void }) {
   const [file, setFile] = useState<{ path: string; size: number; binary: boolean; truncated: boolean; content: string; isDirectory: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [source, setSource] = useState(false);
   useEffect(() => {
-    void api<NonNullable<typeof file>>(`/projects/${projectId}/file?path=${encodeURIComponent(path)}`).then(setFile, (e) => setError(e.message));
-  }, [projectId, path]);
+    void api<NonNullable<typeof file>>(`/projects/${projectId}/file?${sessionQuery(sessionId)}&path=${encodeURIComponent(path)}`).then(setFile, (e) => setError(e.message));
+  }, [projectId, sessionId, path]);
   const isMd = /\.mdx?$/i.test(path);
   const isDiagram = /\.(mmd|mermaid)$/i.test(path);
   return (

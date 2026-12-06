@@ -2,22 +2,20 @@
  * Work › Tickets: the first phase of the work. Tickets come from Linear; the person hones one, by
  * hand or with a skill in a separate session, then starts work on it in a session tied back to it.
  */
-import { Diamond, LoaderCircle, Pencil, RefreshCw, Search } from 'lucide-react';
+import { LoaderCircle, Pencil, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import type { TicketDetail, TicketSessionLink, TicketSkill, TicketSummary } from '../../../shared/tickets';
+import type { TicketDetail, TicketSessionLink, TicketSummary } from '../../../shared/tickets';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
-import { relativeTime, sessionTitle } from '../../lib/format';
+import { relativeTime } from '../../lib/format';
 import {
-  goToSession,
   loadLinearConnection,
   loadTickets,
   loadTicketSkills,
-  presentStatus,
   refineTicket,
   selectTicket,
   setTicketFilter,
-  setTicketSkills,
+  setSkillPref,
   toast,
   upsertTicket,
   useStore,
@@ -26,10 +24,13 @@ import { Markdown } from '../Markdown';
 import { Sidebar } from '../Sidebar';
 import { ConnectLinear } from './ConnectLinear';
 import { DescriptionEditor, hasDraft } from './DescriptionEditor';
+import { SessionLine } from '../SessionLine';
+import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
 import { StartWork } from './StartWork';
 
 /** Skills offered to refine tickets until the person chooses: ones whose name or description is about tickets or specs. */
 const SUGGEST = /\b(tickets?|specs?|linear|issue)\b/i;
+const suggestRefine = (s: ChoosableSkill) => SUGGEST.test(`${s.name} ${s.description}`);
 
 function useTicket(identifier: string | null) {
   const [ticket, setTicket] = useState<TicketDetail | null>(null);
@@ -387,98 +388,31 @@ function TicketPanel({ ticket }: { ticket: TicketDetail }) {
 function RefineCard({ ticket }: { ticket: TicketDetail }) {
   const skills = useStore((s) => s.tickets.skills);
   const pref = useStore((s) => s.ticketSkills);
-  const [choosing, setChoosing] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
-  const chosen = useMemo(() => (pref ? skills.filter((s) => pref.includes(s.name)) : skills.filter((s) => SUGGEST.test(`${s.name} ${s.description}`))), [pref, skills]);
-
-  async function refine(skill: string) {
-    setBusy(skill);
-    try {
-      await refineTicket(ticket.identifier, skill);
-    } catch (err) {
-      toast((err as Error).message, 'error');
-      setBusy(null);
-    }
-  }
-
   return (
-    <section className="card">
-      <div className="card-head">
-        <h3>Refine with a skill</h3>
-        <button className="link" onClick={() => setChoosing(!choosing)}>
-          {choosing ? 'Done' : 'Choose skills'}
-        </button>
-      </div>
-      <p className="small">Each starts its own session, in Plan mode, with this ticket. Claude reviews it and proposes changes; nothing changes until you say so.</p>
-      {chosen.length ? (
-        <div className="skill-buttons">
-          {chosen.map((s) => (
-            <button key={s.name} className="skill-button" title={s.description} disabled={!!busy} onClick={() => void refine(s.name)}>
-              {busy === s.name ? <LoaderCircle size={12} className="spin" /> : <Diamond size={12} />} {s.name}
-            </button>
-          ))}
-        </div>
-      ) : !choosing ? (
-        <p className="small">
-          No skills chosen.{' '}
-          <button className="link" onClick={() => setChoosing(true)}>
-            Choose the skills
-          </button>{' '}
-          that review or improve tickets.
-        </p>
-      ) : null}
-      {!pref && chosen.length && !choosing ? <p className="card-note">Suggested because they mention tickets, specs or Linear.</p> : null}
-      {choosing ? <SkillChooser skills={skills} chosen={chosen.map((s) => s.name)} /> : null}
-    </section>
-  );
-}
-
-function SkillChooser({ skills, chosen }: { skills: TicketSkill[]; chosen: string[] }) {
-  if (!skills.length) return <p className="small">This project has no skills you can start. Skills live in .claude/skills, in the project or in your home folder.</p>;
-  const toggle = (name: string, on: boolean) => void setTicketSkills(on ? [...chosen, name] : chosen.filter((n) => n !== name)).catch((err) => toast(err.message, 'error'));
-  return (
-    <div className="skill-chooser">
-      {skills.map((s) => (
-        <label key={s.name} className="skill-option">
-          <input type="checkbox" checked={chosen.includes(s.name)} onChange={(e) => toggle(s.name, e.target.checked)} />
-          <span>
-            <span className="skill-option-name">/{s.name}</span>
-            <small className="small">{s.description || s.scopeLabel}</small>
-          </span>
-        </label>
-      ))}
-    </div>
+    <SkillButtons
+      title="Refine with a skill"
+      intro="Each starts its own session, in Plan mode, with this ticket. Claude reviews it and proposes changes; nothing changes until you say so."
+      skills={skills}
+      pref={pref}
+      suggest={suggestRefine}
+      suggestNote="Suggested because they mention tickets, specs or Linear."
+      emptyHint="that review or improve tickets."
+      onChoose={(names) => setSkillPref('ticketSkills', names)}
+      run={(skill) => refineTicket(ticket.identifier, skill)}
+    />
   );
 }
 
 function TicketSessions({ ticket }: { ticket: TicketDetail }) {
   const all = useStore((s) => s.tickets.links);
   const links = useMemo(() => all.filter((l) => l.ticketId === ticket.id), [all, ticket.id]);
-  const statuses = useStore((s) => s.statuses);
-  const listed = useStore((s) => s.sessions);
   return (
     <section className="card">
       <h3>Sessions</h3>
       {links.length === 0 ? <p className="small">None yet in this project. Refining and starting work each create one, linked here.</p> : null}
-      {links.map((l) => {
-        const st = statuses[l.sessionId];
-        const p = presentStatus(st?.status ?? 'idle', st?.attention ?? null, st?.background);
-        const title = sessionTitle(listed.find((x) => x.sessionId === l.sessionId)?.title, st?.title);
-        return (
-          <button key={l.sessionId} className="statusline" onClick={() => void goToSession(l.sessionId)} title={title}>
-            <span className="label">
-              <span className="flex">
-                <i className={`status-dot ${p.tone}`} /> {l.purpose === 'refine' ? 'Refine' : 'Work'}
-                {l.skill ? ` · /${l.skill}` : ''}
-              </span>
-              <span className="detail">
-                {p.label} · started {relativeTime(Date.parse(l.createdAt)).toLowerCase()}
-              </span>
-            </span>
-            <span className="value">Open ↗</span>
-          </button>
-        );
-      })}
+      {links.map((l) => (
+        <SessionLine key={l.sessionId} sessionId={l.sessionId} label={`${l.purpose === 'refine' ? 'Refine' : 'Work'}${l.skill ? ` · /${l.skill}` : ''}`} createdAt={l.createdAt} />
+      ))}
     </section>
   );
 }

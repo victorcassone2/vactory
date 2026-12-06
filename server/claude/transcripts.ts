@@ -27,18 +27,23 @@ export function encodeProjectDir(cwd: string): string {
   return cwd.replace(/[^a-zA-Z0-9]/g, '-');
 }
 
-export async function projectTranscriptDir(cwd: string): Promise<string | null> {
-  const base = join(claudeConfigDir(), 'projects');
+/**
+ * The folder Claude Code keeps a cwd's transcripts in. Names longer than 200 characters are cut to
+ * 200 and suffixed with a hash of the path (observed with 2.1.333). Checkouts of one repository
+ * (the main checkout and its worktrees) often share those 200 characters, so the hash is computed
+ * rather than matched by prefix, which could pick another checkout's folder.
+ */
+export function transcriptDirName(cwd: string): string {
   const name = encodeProjectDir(cwd);
-  const direct = join(base, name);
-  if (await isDir(direct)) return direct;
-  // Long paths are truncated to 200 characters and suffixed with a hash.
-  if (name.length > 200) {
-    const prefix = name.slice(0, 200);
-    const match = (await readdir(base).catch(() => [] as string[])).find((d) => d.startsWith(prefix));
-    if (match) return join(base, match);
-  }
-  return null;
+  if (name.length <= 200) return name;
+  let h = 0;
+  for (let i = 0; i < cwd.length; i++) h = (Math.imul(31, h) + cwd.charCodeAt(i)) | 0;
+  return `${name.slice(0, 200)}-${Math.abs(h).toString(36)}`;
+}
+
+export async function projectTranscriptDir(cwd: string): Promise<string | null> {
+  const dir = join(claudeConfigDir(), 'projects', transcriptDirName(cwd));
+  return (await isDir(dir)) ? dir : null;
 }
 
 async function isDir(p: string) {
@@ -47,6 +52,8 @@ async function isDir(p: string) {
 
 export interface TranscriptSummary {
   sessionId: string;
+  /** The checkout the session works in: the folder whose transcripts hold it. */
+  cwd: string;
   title: string;
   lastModified: number;
   createdAt?: string;
@@ -137,7 +144,7 @@ async function firstPromptOf(path: string, size: number): Promise<{ prompt: stri
   return found;
 }
 
-export async function summarize(path: string, sessionId: string): Promise<TranscriptSummary | null> {
+export async function summarize(path: string, sessionId: string, cwd: string): Promise<TranscriptSummary | null> {
   const st = await stat(path);
   const first = await firstPromptOf(path, st.size);
   if (!first) return null; // nothing the person said; not a conversation worth listing
@@ -153,6 +160,7 @@ export async function summarize(path: string, sessionId: string): Promise<Transc
   const branch = [...tail].reverse().find((e) => typeof e?.gitBranch === 'string')?.gitBranch;
   return {
     sessionId,
+    cwd,
     title: (custom ?? ai ?? first.prompt).replace(/\s+/g, ' ').slice(0, 160),
     lastModified: st.mtimeMs,
     createdAt: first.created,
@@ -160,18 +168,23 @@ export async function summarize(path: string, sessionId: string): Promise<Transc
   };
 }
 
-export async function listTranscripts(cwd: string, limit = 60): Promise<TranscriptSummary[]> {
-  const dir = await projectTranscriptDir(cwd);
-  if (!dir) return [];
-  const files = (await readdir(dir)).filter((f) => f.endsWith('.jsonl') && SESSION_ID_RE.test(f.slice(0, -6)));
-  const withTimes = await Promise.all(
-    files.map(async (f) => ({ f, m: await stat(join(dir, f)).then((s) => s.mtimeMs, () => 0) })),
-  );
-  withTimes.sort((a, b) => b.m - a.m);
+/**
+ * The most recent sessions across checkouts (a project's main checkout and its worktrees): Claude
+ * Code keeps each cwd's transcripts in its own folder.
+ */
+export async function listTranscripts(cwds: string | string[], limit = 60): Promise<TranscriptSummary[]> {
+  const files: { path: string; id: string; cwd: string; m: number }[] = [];
+  for (const cwd of new Set(typeof cwds === 'string' ? [cwds] : cwds)) {
+    const dir = await projectTranscriptDir(cwd);
+    if (!dir) continue;
+    const names = (await readdir(dir).catch(() => [] as string[])).filter((f) => f.endsWith('.jsonl') && SESSION_ID_RE.test(f.slice(0, -6)));
+    files.push(...(await Promise.all(names.map(async (f) => ({ path: join(dir, f), id: f.slice(0, -6), cwd, m: await stat(join(dir, f)).then((s) => s.mtimeMs, () => 0) })))));
+  }
+  files.sort((a, b) => b.m - a.m);
   const out: TranscriptSummary[] = [];
-  for (const { f } of withTimes) {
+  for (const f of files) {
     if (out.length >= limit) break;
-    const s = await summarize(join(dir, f), f.slice(0, -6)).catch(() => null);
+    const s = await summarize(f.path, f.id, f.cwd).catch(() => null);
     if (s) out.push(s);
   }
   return out;
@@ -183,6 +196,15 @@ export async function transcriptPath(cwd: string, sessionId: string): Promise<st
   if (!dir) return null;
   const p = join(dir, `${sessionId}.jsonl`);
   return stat(p).then((s) => (s.isFile() ? p : null), () => null);
+}
+
+/** Where Claude Code stored a session, among these checkouts, and which checkout it works in. */
+export async function findTranscript(cwds: string[], sessionId: string): Promise<{ path: string; cwd: string } | null> {
+  for (const cwd of new Set(cwds)) {
+    const path = await transcriptPath(cwd, sessionId);
+    if (path) return { path, cwd };
+  }
+  return null;
 }
 
 /** Replays the visible main-thread conversation as Vactory SessionEvents. */

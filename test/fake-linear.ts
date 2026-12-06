@@ -27,6 +27,7 @@ export function issue(n: number, fields: Partial<Issue> = {}): Issue {
     project: null,
     labels: { nodes: [] },
     description: '',
+    branchName: `me/eng-${n}-ticket-${n}`,
     createdAt: new Date(Date.UTC(2026, 10, 1)).toISOString(),
     creator: { name: 'Pat Product' },
     estimate: null,

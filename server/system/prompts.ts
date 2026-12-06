@@ -79,12 +79,13 @@ Please:
 ${GROUND_RULES}`);
 }
 
-export function investigateObservationPrompt(o: Observation, artifacts: Artifact[], sessionContext: string | null): string {
+export function investigateObservationPrompt(o: Observation, artifacts: Artifact[], sessionContext: string | null, workContext: string | null = null): string {
   return clipAll(`I want to investigate an observation about how work gets done in this project — the production system around Claude Code (product intent, specifications, CLAUDE.md and rules, skills and procedures, permissions, hooks, tools, tests and verification, and human procedures), not only the immediate defect.
 
 Observation:
 ${observationText(o)}
 ${sessionContext ? `\nContext from the session where it was observed:\n${sessionContext}` : ''}
+${workContext ? `\nThe work it was found in, during Review (before a pull request):\n${workContext}\n\nThis defect got through the work and was caught in Review. Say where it most likely originated: the ticket or specification, the instructions (CLAUDE.md, rules), a skill, a missing or weak verification, or tooling. Then name the smallest change to the production system that would have prevented it, or caught it earlier.` : ''}
 ${artifacts.length ? `\nProduction artifacts possibly involved:\n${artifacts.map(describe).join('\n')}` : ''}
 
 Please investigate:

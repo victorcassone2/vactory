@@ -1,34 +1,145 @@
 /**
- * Read-only git inspection. Fixed argument lists only (no shell), and
- * repository-configured helpers that could execute commands (fsmonitor,
- * external diff, textconv) are disabled.
+ * Git, with fixed argument lists only (no shell). Repository-configured helpers that could execute
+ * commands (fsmonitor, external diff, textconv) are disabled, and git never prompts. Everything here
+ * reads; the few writes (push, branch rename, worktree removal) are in github.ts, on this same runner.
  */
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
-import { join, relative, sep } from 'node:path';
-import { resolveInside } from './paths';
+import { basename, join, relative, sep } from 'node:path';
+import type { ChangedFile } from '../shared/api';
+import type { CommitInfo, RangeFile } from '../shared/work';
+import { isInside, resolveInside } from './paths';
 
 const SAFE = ['-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'color.ui=false'];
 
-function git(root: string, args: string[]): Promise<{ stdout: string; ok: boolean }> {
-  return new Promise((resolve) => {
-    execFile('git', ['-C', root, ...SAFE, ...args], { maxBuffer: 20 * 1024 * 1024, timeout: 15_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } }, (err, stdout) =>
-      resolve({ stdout: stdout ?? '', ok: !err }),
-    );
-  });
+export interface GitRun {
+  stdout: string;
+  ok: boolean;
+  stderr: string;
 }
 
-export interface ChangedFile {
-  path: string;
-  status: 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted' | 'other';
-  staged: boolean;
-  from?: string;
+/** The one way Vactory runs git. */
+export function git(root: string, args: string[], timeout = 15_000): Promise<GitRun> {
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['-C', root, ...SAFE, ...args],
+      { maxBuffer: 20 * 1024 * 1024, timeout, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' } },
+      (err, stdout, stderr) => resolve({ stdout: stdout ?? '', ok: !err, stderr: (stderr ?? '') || (err && !stderr ? err.message : '') }),
+    );
+  });
 }
 
 export interface GitStatus {
   isRepo: boolean;
   branch?: string;
   files: ChangedFile[];
+}
+
+/** A folder the project's code is checked out in: the project itself, or a linked git worktree. */
+export interface Checkout {
+  /** Real path. */
+  path: string;
+  /** The project's own folder. */
+  main: boolean;
+  /** Short branch name; absent when HEAD is detached. */
+  branch?: string;
+  head?: string;
+  locked: boolean;
+}
+
+const CHECKOUTS_TTL = 3000;
+const checkoutCache = new Map<string, { at: number; value: Promise<Checkout[]> }>();
+
+/**
+ * The project's folder plus every linked worktree of its repository: Claude Code's
+ * `.claude/worktrees/*` and any other, such as sibling folders. Cached for a few seconds.
+ */
+export function projectCheckouts(projectPath: string): Promise<Checkout[]> {
+  const hit = checkoutCache.get(projectPath);
+  if (hit && Date.now() - hit.at < CHECKOUTS_TTL) return hit.value;
+  const value = readCheckouts(projectPath);
+  checkoutCache.set(projectPath, { at: Date.now(), value });
+  return value;
+}
+
+/** A worktree was created or removed: every list is read again next time. */
+export function forgetCheckouts() {
+  checkoutCache.clear();
+}
+
+/**
+ * Whether `path` is one of the project's worktrees now. A miss reads the list again, since Claude
+ * Code may have created the worktree since it was cached.
+ */
+export async function checkoutListed(projectPath: string, path: string): Promise<boolean> {
+  const listed = async () => (await projectCheckouts(projectPath)).some((c) => !c.main && c.path === path);
+  if (await listed()) return true;
+  forgetCheckouts();
+  return listed();
+}
+
+async function readCheckouts(projectPath: string): Promise<Checkout[]> {
+  const main: Checkout = { path: projectPath, main: true, locked: false };
+  const r = await git(projectPath, ['worktree', 'list', '--porcelain', '-z']);
+  if (!r.ok) return [main];
+  const out: Checkout[] = [main];
+  for (const record of r.stdout.split('\0\0')) {
+    const fields = record.split('\0');
+    const listed = fields.find((f) => f.startsWith('worktree '))?.slice(9);
+    if (!listed) continue;
+    const path = await realpath(listed).catch(() => listed);
+    const branch = fields.find((f) => f.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '');
+    const head = fields.find((f) => f.startsWith('HEAD '))?.slice(5);
+    if (path === projectPath) {
+      Object.assign(main, { branch, head });
+      continue;
+    }
+    if (isInside(path, projectPath)) continue; // the repository a project in a subfolder belongs to
+    out.push({ path, main: false, branch, head, locked: fields.some((f) => f === 'locked' || f.startsWith('locked ')) });
+  }
+  return out;
+}
+
+/** Whether a ref exists, e.g. refs/heads/<branch>, or refs/remotes/origin/<branch>. */
+export async function refExists(root: string, ref: string): Promise<boolean> {
+  return (await git(root, ['rev-parse', '--verify', '--quiet', safeRef(ref)])).ok;
+}
+
+/** How a checkout is named in the UI: the worktree's folder name. */
+export const checkoutName = (path: string) => basename(path);
+
+/**
+ * The branch work is based on and reviewed against: the remote's default branch (origin/HEAD), or
+ * else the project's current branch, which is what Claude Code bases a new worktree on when there
+ * is no origin/HEAD (observed with 2.1.333). null: not a repository, or no branch checked out.
+ */
+export async function defaultBase(projectPath: string): Promise<{ ref: string; branch: string } | null> {
+  const origin = await git(projectPath, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']);
+  const ref = origin.stdout.trim();
+  if (origin.ok && ref.startsWith('origin/')) return { ref, branch: baseBranchOf(ref) };
+  const head = await git(projectPath, ['symbolic-ref', '--quiet', '--short', 'HEAD']);
+  const branch = head.stdout.trim();
+  return head.ok && branch ? { ref: branch, branch } : null;
+}
+
+/** "origin/staging" → "staging": the branch name a base ref stands for. */
+export const baseBranchOf = (ref: string) => ref.replace(/^origin\//, '');
+
+/** What a new worktree starts from, as a ref to measure its changes against: the default base, else the current commit. */
+export async function baseRefFor(projectPath: string): Promise<string | null> {
+  const base = await defaultBase(projectPath);
+  if (base) return base.ref;
+  const head = await git(projectPath, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  return head.ok ? head.stdout.trim() : null;
+}
+
+/** Whether Claude Code can create a worktree here (verified: it refuses outside a git repository). */
+export async function worktreeSupport(projectPath: string): Promise<{ available: true } | { available: false; reason: string }> {
+  if (!(await repoInfo(projectPath))) return { available: false, reason: 'This project is not a git repository, so Claude Code cannot create a worktree for it.' };
+  if (!(await git(projectPath, ['rev-parse', '--verify', '--quiet', 'HEAD'])).ok) return { available: false, reason: 'This repository has no commits yet, so there is nothing to base a worktree on.' };
+  return { available: true };
 }
 
 function classify(x: string, y: string): ChangedFile['status'] {
@@ -57,10 +168,13 @@ async function repoInfo(root: string): Promise<{ top: string; prefix: string } |
 export async function gitStatus(root: string): Promise<GitStatus> {
   const repo = await repoInfo(root);
   if (!repo) return { isRepo: false, files: [] };
-  const [branch, status] = await Promise.all([
+  const [branch, status, checkouts] = await Promise.all([
     git(repo.top, ['rev-parse', '--abbrev-ref', 'HEAD']),
     git(repo.top, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+    projectCheckouts(root),
   ]);
+  // Another checkout inside this one (.claude/worktrees/x when that folder is not ignored) is not a change here.
+  const others = new Set(checkouts.filter((c) => !c.main).map((c) => c.path));
   const files: ChangedFile[] = [];
   const parts = status.stdout.split('\0');
   for (let i = 0; i < parts.length; i++) {
@@ -71,6 +185,7 @@ export async function gitStatus(root: string): Promise<GitStatus> {
     const repoPath = entry.slice(3);
     const from = x === 'R' || x === 'C' ? parts[++i] : undefined;
     if (!repoPath.startsWith(repo.prefix)) continue;
+    if (x === '?' && repoPath.endsWith('/') && others.has(join(repo.top, repoPath.slice(0, -1)))) continue;
     const f: ChangedFile = { path: repoPath.slice(repo.prefix.length), status: classify(x, y), staged: x !== ' ' && x !== '?' };
     if (from) f.from = from.startsWith(repo.prefix) ? from.slice(repo.prefix.length) : from;
     files.push(f);
@@ -137,4 +252,145 @@ export async function gitSnapshot(root: string, absPaths: string[], since: strin
     commits,
     untracked: [...outside, ...untrackedInRepo],
   };
+}
+
+// ---------------------------------------------------------------- review: a branch against its base
+
+/**
+ * Refs Vactory passes to git: branch names as git allows them, never starting with "-" (which git
+ * would read as an option). Anything else is refused before it reaches an argument list.
+ */
+export function safeRef(ref: string): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/.test(ref) || ref.includes('..') || ref.endsWith('.lock') || ref.endsWith('/') || ref.includes('//')) {
+    throw new Error(`Not a usable git ref: ${ref}`);
+  }
+  return ref;
+}
+
+/** Where HEAD is, and how it relates to the base: all observed from git. */
+export interface BranchFacts {
+  branch?: string;
+  head?: string;
+  /** Commits on HEAD that the base does not have, and the reverse; absent when the base is unknown here. */
+  ahead?: number;
+  behind?: number;
+  /** HEAD is the base branch itself (or detached), so there is no branch to review. */
+  onBase: boolean;
+  uncommitted: ChangedFile[];
+  /** The folder has another branch checked out (what it is), so uncommitted files are not this branch's. */
+  checkedOutInstead?: string;
+}
+
+/**
+ * `branch`: measure that branch rather than what is checked out (a work item in the project's folder
+ * whose branch is no longer checked out there); its uncommitted files are then unknown, so none are
+ * listed. `status`: the folder's status, when the caller already has it.
+ */
+export async function branchFacts(root: string, baseRef: string | undefined, branch?: string, status?: GitStatus): Promise<BranchFacts | null> {
+  status ??= await gitStatus(root);
+  if (!status.isRepo) return null;
+  const elsewhere = !!branch && branch !== status.branch;
+  const headRef = elsewhere ? `refs/heads/${safeRef(branch)}` : 'HEAD';
+  const head = await git(root, ['rev-parse', '--verify', '--quiet', headRef]);
+  const current = elsewhere ? branch : status.branch;
+  const facts: BranchFacts = { branch: current, head: head.ok ? head.stdout.trim() : undefined, onBase: false, uncommitted: elsewhere ? [] : status.files, ...(elsewhere ? { checkedOutInstead: status.branch } : {}) };
+  facts.onBase = current === 'HEAD' || (!!baseRef && current === baseBranchOf(baseRef));
+  if (baseRef && facts.head) {
+    const r = await git(root, ['rev-list', '--left-right', '--count', `${safeRef(baseRef)}...${headRef}`]);
+    if (r.ok) {
+      const [behind, ahead] = r.stdout.trim().split(/\s+/).map(Number);
+      Object.assign(facts, { ahead, behind });
+    }
+  }
+  return facts;
+}
+
+const NO_HELPERS = ['--no-color', '--no-ext-diff', '--no-textconv'];
+const STATUS: Record<string, ChangedFile['status']> = { M: 'modified', A: 'added', D: 'deleted', R: 'renamed', C: 'added', T: 'modified', U: 'conflicted' };
+
+export async function mergeBase(root: string, baseRef: string, headRef = 'HEAD'): Promise<string | null> {
+  const r = await git(root, ['merge-base', safeRef(baseRef), safeRef(headRef)]);
+  return r.ok ? r.stdout.trim() : null;
+}
+
+/** Files changed between two commits, and the source of each rename. */
+async function nameStatus(root: string, from: string, to: string): Promise<RangeFile[]> {
+  const names = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--name-status', '-z', safeRef(from), safeRef(to)]);
+  const files: RangeFile[] = [];
+  const parts = names.stdout.split('\0');
+  for (let i = 0; i < parts.length - 1; ) {
+    const code = parts[i++];
+    if (!code) continue;
+    const renamed = code[0] === 'R' || code[0] === 'C';
+    const from = renamed ? parts[i++] : undefined;
+    const path = parts[i++];
+    files.push({ path, status: STATUS[code[0]] ?? 'other', ...(renamed && code[0] === 'R' ? { from } : {}) });
+  }
+  return files;
+}
+
+/** Files changed between two commits, with line counts (binary files have none). */
+export async function changedFiles(root: string, from: string, to: string): Promise<RangeFile[]> {
+  const [files, nums] = await Promise.all([nameStatus(root, from, to), git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--numstat', '-z', safeRef(from), safeRef(to)])]);
+  // numstat -z: "added\tdeleted\tpath\0", or for a rename "added\tdeleted\t\0from\0to\0".
+  const n = nums.stdout.split('\0');
+  for (let i = 0; i < n.length; i++) {
+    const m = /^(-|\d+)\t(-|\d+)\t(.*)$/.exec(n[i]);
+    if (!m) continue;
+    const path = m[3] === '' ? n[(i += 2)] : m[3];
+    const f = files.find((x) => x.path === path);
+    if (f && m[1] !== '-') Object.assign(f, { additions: Number(m[1]), deletions: Number(m[2]) });
+  }
+  return files;
+}
+
+/** One file's diff between two commits, for a file the range changes. */
+export async function diffFile(root: string, from: string, to: string, path: string): Promise<{ diff: string; truncated: boolean }> {
+  const listed = (await nameStatus(root, from, to)).find((f) => f.path === path);
+  if (!listed) return { diff: '', truncated: false };
+  const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', safeRef(from), safeRef(to), '--', ...(listed.from ? [listed.from] : []), path]);
+  return r.stdout.length > MAX_DIFF ? { diff: r.stdout.slice(0, MAX_DIFF), truncated: true } : { diff: r.stdout, truncated: false };
+}
+
+/** Commits reachable from `to` but not `from`, newest first (at most 200). */
+export async function commits(root: string, from: string, to: string): Promise<CommitInfo[]> {
+  const r = await git(root, ['log', '--max-count=200', '--format=%H%x1f%s%x1f%an%x1f%cI%x1e', `${safeRef(from)}..${safeRef(to)}`]);
+  if (!r.ok) return [];
+  return r.stdout
+    .split('\x1e')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const [sha, subject, author, date] = l.split('\x1f');
+      return { sha, subject, author, date };
+    });
+}
+
+/** A short summary of a range ("3 files changed, 40 insertions(+)…"), for prompts. */
+export async function diffStat(root: string, from: string, to: string): Promise<string> {
+  const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--stat=120', safeRef(from), safeRef(to)]);
+  return r.stdout.trim();
+}
+
+/**
+ * A fingerprint of everything uncommitted: the diff against HEAD, and each untracked file's path and
+ * content. Two equal fingerprints at the same HEAD mean the working tree did not change. Untracked
+ * files are the ones the status lists, so another checkout or repository inside this one is left out
+ * (a folder git cannot hash); `files` is that status, when the caller already has it.
+ */
+export async function treeFingerprint(root: string, files?: ChangedFile[]): Promise<string> {
+  const [diff, listed] = await Promise.all([git(root, ['diff', ...NO_HELPERS, '--binary', 'HEAD']), files ?? gitStatus(root).then((s) => s.files)]);
+  const untracked = listed
+    .filter((f) => f.status === 'untracked' && !f.path.endsWith('/'))
+    .map((f) => f.path)
+    .sort()
+    .slice(0, 2000);
+  const hashes = untracked.length ? (await git(root, ['hash-object', '--no-filters', '--', ...untracked])).stdout : '';
+  return createHash('sha256').update(diff.stdout).update('\0').update(untracked.join('\0')).update('\0').update(hashes).digest('hex').slice(0, 16);
+}
+
+/** Updates origin/<branch> from the remote: only when the person asks (Update base). */
+export async function fetchBranch(root: string, branch: string): Promise<{ ok: boolean; error?: string }> {
+  const r = await git(root, ['fetch', '--no-tags', 'origin', safeRef(branch)], 60_000);
+  return r.ok ? { ok: true } : { ok: false, error: r.stderr.trim().slice(-500) || 'git fetch failed' };
 }

@@ -29,12 +29,14 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
   const skills = useStore((s) => s.tickets.skills);
   const factoryDefault = useStore((s) => s.defaultPermissionMode);
   const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
+  const worktrees = useStore((s) => s.worktrees);
   const saved = drafts.get(ticket.id);
   const [notes, setNotes] = useState(saved?.notes ?? '');
   const pending = usePendingFiles(saved?.files ?? []);
   const [skill, setSkill] = useState(() => lastChoice().skill ?? '');
   const [mode, setMode] = useState(() => lastChoice().mode ?? '');
   const [busy, setBusy] = useState(false);
+  const [mainCheckout, setMainCheckout] = useState(false);
   const [dragging, setDragging] = useState(false);
   // Ticket images still being read from Linear: starting now would send fewer than the card shows.
   const [fetching, setFetching] = useState(0);
@@ -75,6 +77,7 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
 
   const skillValue = skills.some((s) => s.name === skill) ? skill : '';
   const fromTicket = pending.files.filter((f) => f.source).length;
+  const inWorktree = !!worktrees?.available && !mainCheckout;
   const defaultMode = factoryDefault ? MODES.find((m) => m.id === factoryDefault)?.label ?? factoryDefault : 'Claude Code’s setting';
 
   async function start() {
@@ -89,6 +92,7 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
         ...(mode ? { mode } : {}),
         attachments: files.map(toPayload),
         ticketImages: files.filter((f) => f.source).length,
+        checkout: inWorktree ? 'worktree' : 'main',
       });
       drafts.delete(ticket.id);
     } catch (err) {
@@ -175,12 +179,19 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
           </option>
         ))}
       </select>
+      {worktrees?.available ? (
+        <label className="check-line">
+          <input type="checkbox" checked={mainCheckout} onChange={(e) => setMainCheckout(e.target.checked)} /> Work in the main checkout instead
+        </label>
+      ) : worktrees ? (
+        <p className="card-note">{worktrees.reason} Work starts in the project’s folder.</p>
+      ) : null}
       {skillValue && pending.files.length ? <p className="attachment-note">With attachments, /{skillValue} reaches Claude as text: skills usually still run.</p> : null}
       <button className="primary wide" disabled={busy || pending.reading > 0 || fetching > 0} onClick={() => void start()}>
         {busy ? <LoaderCircle size={14} className="spin" /> : <Play size={13} fill="currentColor" />} Start work
       </button>
       <p className="card-note">
-        Starts a new session in {project?.name ?? 'this project'} with the ticket as Linear has it now
+        Starts a new session {inWorktree ? <>in its own worktree, from <code>{worktrees?.base ?? 'the base branch'}</code>,</> : <>in {project?.name ?? 'this project'}’s folder</>} with the ticket as Linear has it now
         {notes.trim() ? ', your notes' : ''}
         {pending.files.length ? ` and ${pending.files.length} file${pending.files.length > 1 ? 's' : ''}${fromTicket ? ` (${fromTicket} from the ticket)` : ''}` : ''}. The session stays linked to {ticket.identifier}.
       </p>

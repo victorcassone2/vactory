@@ -13,6 +13,9 @@ import type { SessionEvent } from '../../shared/session';
 export const ALLOWED_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] as const;
 export type PermissionMode = (typeof ALLOWED_PERMISSION_MODES)[number];
 
+/** Worktree names Vactory asks Claude Code for: they become a folder and part of a branch name. */
+export const WORKTREE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
 export interface StartOptions {
   /** Absolute, validated project directory. Claude Code runs with this as its cwd. */
   cwd: string;
@@ -24,6 +27,11 @@ export interface StartOptions {
   env?: Record<string, string>;
   /** Do not save a transcript (used for short configuration reads). */
   ephemeral?: boolean;
+  /**
+   * Claude Code creates (or reopens) the worktree `.claude/worktrees/<name>` and works there. Passed
+   * only when creating a session: a resumed session returns to its worktree by itself.
+   */
+  worktree?: string;
 }
 
 /** Read-only control requests that report Claude Code's effective configuration. */

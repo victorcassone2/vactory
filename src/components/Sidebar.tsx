@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, Flag, FolderOpen, Layers, Plus, SquareTerminal } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Flag, FolderOpen, GitBranch, Layers, Plus, SquareTerminal } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { SessionListItem } from '../../shared/api';
 import { api } from '../lib/api';
@@ -71,6 +71,7 @@ function Navigation() {
   const linear = useStore((s) => s.tickets.connection?.status);
   const mine = useStore((s) => s.tickets.mine);
   const openObservations = useStore((s) => s.improve.observations.filter((o) => o.status !== 'closed').length);
+  const inReview = useStore((s) => s.work.items.filter((i) => i.phase === 'review').length);
   const chevron = <ChevronRight size={14} className="nav-chevron" />;
   return (
     <nav className="sidebar-nav" aria-label="Workspace">
@@ -89,6 +90,13 @@ function Navigation() {
         <span className="item-title">Sessions</span>
         <span className="item-trail">
           <SessionSignal />
+          {chevron}
+        </span>
+      </button>
+      <button className="item nav-child" disabled={!projectId} title="Phase 3: final checks on finished work, then the pull request" onClick={() => showSidebarList('review')}>
+        <span className="item-title">Review</span>
+        <span className="item-trail">
+          {projectId && inReview ? <span className="item-count">{inReview}</span> : null}
           {chevron}
         </span>
       </button>
@@ -155,9 +163,7 @@ function SessionList() {
   const statuses = useStore((s) => s.statuses);
   return (
     <>
-      <button className="new-session" disabled={!projectId} onClick={() => void newSession().catch((e) => toast(e.message, 'error'))}>
-        <Plus size={15} strokeWidth={2.2} /> New session
-      </button>
+      <NewSessionButton disabled={!projectId} />
 
       <section>
         <p className="section-label">Sessions</p>
@@ -175,6 +181,45 @@ function SessionList() {
   );
 }
 
+/**
+ * New session: by default in a worktree of its own (Claude Code creates it with the first message),
+ * or in the project's own folder. Where worktrees are not possible, it says why.
+ */
+function NewSessionButton({ disabled }: { disabled: boolean }) {
+  const worktrees = useStore((s) => s.worktrees);
+  const [menu, setMenu] = useState(false);
+  const start = (checkout?: 'worktree' | 'main') => {
+    setMenu(false);
+    void newSession(checkout).catch((e) => toast(e.message, 'error'));
+  };
+  return (
+    <div className="new-session-row menu-anchor">
+      <button className="new-session" disabled={disabled} onClick={() => start()} title={worktrees?.available ? 'In a new worktree: its own folder and branch' : 'In the project’s folder'}>
+        <Plus size={15} strokeWidth={2.2} /> New session
+      </button>
+      <button className="icon-button new-session-where" disabled={disabled} aria-label="Where the new session works" title="Where the new session works" onClick={() => setMenu(!menu)}>
+        <ChevronDown size={13} />
+      </button>
+      {menu ? (
+        <ul className="menu" role="menu" onMouseLeave={() => setMenu(false)}>
+          <li>
+            <button role="menuitem" disabled={!worktrees?.available} onClick={() => start('worktree')}>
+              <span>In a new worktree</span>
+              <span className="menu-hint">{worktrees?.available ? `Its own folder and branch, from ${worktrees.base ?? 'the current branch'}` : (worktrees?.reason ?? 'Checking…')}</span>
+            </button>
+          </li>
+          <li>
+            <button role="menuitem" onClick={() => start('main')}>
+              <span>In the main checkout</span>
+              <span className="menu-hint">The project’s own folder and current branch</span>
+            </button>
+          </li>
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['statuses'][string]; active: boolean }) {
   const p = presentStatus(live?.status ?? s.status, live?.attention ?? s.attention, live?.background);
   // The list is fetched now and then; the live status carries the title the moment the first prompt is sent.
@@ -186,7 +231,15 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
       <i className={`status-dot ${unread && p.tone === 'gray' ? 'blue' : p.tone}`} aria-label={unread ? 'Finished since you last looked' : undefined} />
       <span>
         <span className="item-title">{title}</span>
-        <small className="small">{subtitle}</small>
+        <small className="small">
+          {subtitle}
+          {s.checkout ? (
+            <span className="row-worktree" title={`Works in the worktree ${s.checkout.name}${s.checkout.branch ? ` on ${s.checkout.branch}` : ''}`}>
+              {' · '}
+              <GitBranch size={10} /> {s.checkout.name}
+            </span>
+          ) : null}
+        </small>
       </span>
     </button>
   );

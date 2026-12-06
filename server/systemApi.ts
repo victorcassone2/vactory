@@ -9,7 +9,7 @@ import { Router, type Request } from 'express';
 import { z } from 'zod';
 import type { Item } from '../shared/session';
 import type { ClaudeCodeAdapter } from './claude/adapter';
-import { badRequest, forbidden, notFound } from './errors';
+import { badRequest, forbidden, notFound, parseBody as body } from './errors';
 import { gitSnapshot } from './git';
 import { ExperimentCreate, ExperimentPatch, ImproveStore, ObservationCreate, ObservationPatch, type Observation } from './improve';
 import type { SessionManager } from './sessions';
@@ -39,15 +39,49 @@ export class SystemService {
   }
 }
 
-function body<T>(schema: z.ZodType<T>, req: Request): T {
-  const r = schema.safeParse(req.body);
-  if (!r.success) throw badRequest(r.error.issues[0] ? `${r.error.issues[0].path.join('.')}: ${r.error.issues[0].message}` : 'Invalid request');
-  return r.data;
-}
-
 const MAX_FILE = 512 * 1024;
 
-export function createSystemApi(deps: { store: Store; manager: SessionManager; improve: ImproveStore; adapter: ClaudeCodeAdapter; system: SystemService }): Router {
+/**
+ * Investigate with Claude: a plan-mode session with the observation, its artifacts, an excerpt of the
+ * session where it was flagged, and (for a finding from Review) the work it was found in. One path
+ * for Improve's button and for "Improve the system" on a finding in Review.
+ */
+export type Investigator = (p: Project, o: Observation) => Promise<string>;
+
+export function makeInvestigator(deps: { manager: SessionManager; improve: ImproveStore; system: SystemService; workContext: (p: Project, o: Observation) => Promise<string | null> }): Investigator {
+  const { manager, improve, system } = deps;
+  /** A short excerpt of where an observation was flagged, for the investigation prompt. */
+  async function sessionContext(p: Project, o: Observation): Promise<string | null> {
+    const sid = o.ref?.sessionId;
+    if (!sid) return null;
+    try {
+      const entry = await manager.load(p, sid);
+      const s = entry.state;
+      const lines = [`Session: ${s.title ?? sid} (Claude Code session id ${sid}; its transcript can be resumed with claude --resume ${sid})`];
+      const ref = o.ref!;
+      const item = s.items.find((i) => i.id === ref.id) as Item | undefined;
+      if (item?.kind === 'user' || item?.kind === 'text') lines.push(`Flagged ${item.kind === 'user' ? 'message from me' : 'message from Claude'}: ${item.text.slice(0, 1500)}`);
+      if (item?.kind === 'tool') lines.push(`Flagged tool call: ${item.name} ${JSON.stringify(item.input).slice(0, 600)}\nResult (${item.status}): ${(item.result ?? '').slice(0, 1200)}`);
+      const comp = s.components[ref.id];
+      if (comp) lines.push(`Flagged ${comp.type}: ${JSON.stringify(comp.payload).slice(0, 1500)}`);
+      return lines.join('\n');
+    } catch {
+      return `Session id: ${sid} (could not be read)`;
+    }
+  }
+
+
+  return async (p, o) => {
+    const inv = await system.inventory(p);
+    const artifacts = inv.artifacts.filter((a) => o.artifacts.includes(a.id));
+    const sessionId = await manager.startWith(p, investigateObservationPrompt(o, artifacts, await sessionContext(p, o), await deps.workContext(p, o).catch(() => null)), 'plan');
+    await improve.linkSession(p.id, { sessionId, purpose: 'investigate-observation', artifactIds: o.artifacts, observationId: o.id });
+    if (o.status === 'observed') await improve.updateObservation(p.id, o.id, { status: 'investigating' });
+    return sessionId;
+  };
+}
+
+export function createSystemApi(deps: { store: Store; manager: SessionManager; improve: ImproveStore; adapter: ClaudeCodeAdapter; system: SystemService; investigate: Investigator }): Router {
   const { store, manager, improve, system } = deps;
   const api = Router();
   const project = (req: Request) => store.getProject(String(req.params.projectId));
@@ -139,12 +173,7 @@ export function createSystemApi(deps: { store: Store; manager: SessionManager; i
   api.post('/projects/:projectId/improve/observations/:observationId/investigate', async (req, res) => {
     const p = project(req);
     const o = await improve.observation(p.id, String(req.params.observationId));
-    const inv = await system.inventory(p);
-    const artifacts = inv.artifacts.filter((a) => o.artifacts.includes(a.id));
-    const sessionId = await manager.startWith(p, investigateObservationPrompt(o, artifacts, await sessionContext(p, o)), 'plan');
-    await improve.linkSession(p.id, { sessionId, purpose: 'investigate-observation', artifactIds: o.artifacts, observationId: o.id });
-    if (o.status === 'observed') await improve.updateObservation(p.id, o.id, { status: 'investigating' });
-    res.json({ sessionId });
+    res.json({ sessionId: await deps.investigate(p, o) });
   });
 
   api.post('/projects/:projectId/improve/experiments', async (req, res) => {
@@ -165,26 +194,6 @@ export function createSystemApi(deps: { store: Store; manager: SessionManager; i
     const snap = await gitSnapshot(p.path, paths, e.createdAt);
     res.json(await improve.updateExperiment(p.id, e.id, { git: { capturedAt: new Date().toISOString(), paths, ...snap } }));
   });
-
-  /** A short excerpt of where an observation was flagged, for the investigation prompt. */
-  async function sessionContext(p: Project, o: Observation): Promise<string | null> {
-    const sid = o.ref?.sessionId;
-    if (!sid) return null;
-    try {
-      const entry = await manager.load(p, sid);
-      const s = entry.state;
-      const lines = [`Session: ${s.title ?? sid} (Claude Code session id ${sid}; its transcript can be resumed with claude --resume ${sid})`];
-      const ref = o.ref!;
-      const item = s.items.find((i) => i.id === ref.id) as Item | undefined;
-      if (item?.kind === 'user' || item?.kind === 'text') lines.push(`Flagged ${item.kind === 'user' ? 'message from me' : 'message from Claude'}: ${item.text.slice(0, 1500)}`);
-      if (item?.kind === 'tool') lines.push(`Flagged tool call: ${item.name} ${JSON.stringify(item.input).slice(0, 600)}\nResult (${item.status}): ${(item.result ?? '').slice(0, 1200)}`);
-      const comp = s.components[ref.id];
-      if (comp) lines.push(`Flagged ${comp.type}: ${JSON.stringify(comp.payload).slice(0, 1500)}`);
-      return lines.join('\n');
-    } catch {
-      return `Session id: ${sid} (could not be read)`;
-    }
-  }
 
   return api;
 }

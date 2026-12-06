@@ -469,6 +469,11 @@ export function attentionOf(s: SessionState): Attention {
   return pendingRequests(s).length > 0 ? 'decision' : fromComponents;
 }
 
+/** Claude is busy with a turn: working, starting, or waiting for the person's answer. */
+export function isWorking(status: SessionStatus): boolean {
+  return status === 'running' || status === 'starting' || status === 'waiting_permission' || status === 'waiting_input';
+}
+
 export function isLive(s: SessionState): boolean {
   return s.process.state === 'starting' || s.process.state === 'live';
 }

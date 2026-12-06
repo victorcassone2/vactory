@@ -5,22 +5,18 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { IMAGE_TYPES } from '../shared/attachments';
-import type { TicketSkill } from '../shared/tickets';
+import type { TicketSessionLink, TicketSkill } from '../shared/tickets';
 import { AttachmentsInput, checkAttachments, sniffImage } from './attachments';
 import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
-import { badRequest } from './errors';
+import { badRequest, parseBody as body } from './errors';
 import { LinearClient, MAX_IMAGE_BYTES } from './linearClient';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
 import type { SystemService } from './systemApi';
 import { refineTicketPrompt, workTicketPrompt } from './ticketPrompts';
 import type { TicketStore } from './tickets';
-
-function body<T>(schema: z.ZodType<T>, req: Request): T {
-  const r = schema.safeParse(req.body);
-  if (!r.success) throw badRequest(r.error.issues[0] ? `${r.error.issues[0].path.join('.') || 'request'}: ${r.error.issues[0].message}` : 'Invalid request');
-  return r.data;
-}
+import type { WorkStore } from './work';
+import { newWorktreeCheckout, ticketWorktreeName } from './worktrees';
 
 /** A Linear id or identifier (ENG-123); nothing else reaches Linear as one. */
 function ticketParam(req: Request): string {
@@ -29,7 +25,8 @@ function ticketParam(req: Request): string {
   return key;
 }
 
-const SKILL_NAME = z.string().regex(/^[\w:.-]{1,100}$/, 'Invalid skill name');
+/** A skill or command name, as /name runs it (plugin skills are namespaced: plugin:skill). */
+export const SKILL_NAME = z.string().regex(/^[\w:.-]{1,100}$/, 'Invalid skill name');
 
 const UploadInput = z.object({ name: z.string().trim().min(1).max(255), mediaType: z.enum(IMAGE_TYPES), data: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/, 'Not base64') }).strict();
 
@@ -41,11 +38,13 @@ const WorkInput = z
     attachments: AttachmentsInput,
     /** How many of the attachments are images from the ticket's description (named in the message). */
     ticketImages: z.number().int().min(0).max(20).default(0),
+    /** worktree: Claude Code works in a worktree of its own for this ticket; main: in the project's folder. */
+    checkout: z.enum(['worktree', 'main']).default('main'),
   })
   .strict();
 
 /** Skills and commands the person can start with /name in this project: their own, as System lists them. */
-async function runnableSkills(system: SystemService, project: Project): Promise<TicketSkill[]> {
+export async function runnableSkills(system: SystemService, project: Project): Promise<TicketSkill[]> {
   const inv = await system.inventory(project);
   const out = new Map<string, TicketSkill>();
   for (const a of inv.artifacts) {
@@ -56,8 +55,8 @@ async function runnableSkills(system: SystemService, project: Project): Promise<
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function createTicketsApi(deps: { store: Store; manager: SessionManager; linear: LinearClient; tickets: TicketStore; system: SystemService }): Router {
-  const { store, manager, linear, tickets, system } = deps;
+export function createTicketsApi(deps: { store: Store; manager: SessionManager; linear: LinearClient; tickets: TicketStore; system: SystemService; work: WorkStore }): Router {
+  const { store, manager, linear, tickets, system, work } = deps;
   const api = Router();
   const project = (req: Request) => store.getProject(String(req.params.projectId));
 
@@ -117,8 +116,17 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
 
   // ---------------------------------------------------------------- sessions from tickets (per project)
 
+  /** Sessions per ticket: refining sessions, and the work sessions of work items started from a ticket. */
   api.get('/projects/:projectId/tickets/sessions', async (req, res) => {
-    res.json(await tickets.sessions(project(req).id));
+    const id = project(req).id;
+    const fromWork: TicketSessionLink[] = (await work.list(id)).flatMap((i) =>
+      i.ticket
+        ? i.sessions
+            .filter((s) => s.role === 'work' || s.role === 'follow-up')
+            .map((s) => ({ sessionId: s.sessionId, ticketId: i.ticket!.id, identifier: i.ticket!.identifier, purpose: 'work' as const, ...(s.skill ? { skill: s.skill } : {}), createdAt: s.createdAt }))
+        : [],
+    );
+    res.json([...(await tickets.sessions(id)), ...fromWork].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
   });
 
   api.get('/projects/:projectId/tickets/skills', async (req, res) => {
@@ -142,8 +150,23 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     if (input.skill) await skillFor(p, input.skill);
     const attachments = checkAttachments(input.attachments);
     const t = await linear.issue(ticketParam(req));
-    const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length)), input.mode, attachments);
-    res.json(await tickets.link(p.id, { sessionId, ticketId: t.id, identifier: t.identifier, purpose: 'work', ...(input.skill ? { skill: input.skill } : {}) }));
+    const items = await work.list(p.id);
+    // More work on the same ticket continues in its worktree, unless that work is done.
+    const wt =
+      input.checkout === 'worktree'
+        ? await newWorktreeCheckout(p.path, ticketWorktreeName(t.identifier, t.title), (name) => !items.some((i) => i.phase === 'done' && i.checkout.kind === 'worktree' && i.checkout.name === name))
+        : null;
+    const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length)), input.mode, attachments, { worktree: wt?.name });
+    const ticket = { id: t.id, identifier: t.identifier, title: t.title, url: t.url, ...(t.branchName ? { branchName: t.branchName } : {}) };
+    // One open item per worktree; in the project's folder, one open item per ticket.
+    const item = await work.findOrCreate(
+      p.id,
+      (i) => i.phase !== 'done' && (wt ? i.checkout.kind === 'worktree' && i.checkout.path === wt.path : i.checkout.kind === 'main' && i.ticket?.id === t.id),
+      { title: t.title, ticket, checkout: wt ?? { kind: 'main' } },
+      { sessionId, role: 'work', ...(input.skill ? { skill: input.skill } : {}) },
+    );
+    const link: TicketSessionLink & { workItemId: string } = { sessionId, ticketId: t.id, identifier: t.identifier, purpose: 'work', ...(input.skill ? { skill: input.skill } : {}), createdAt: new Date().toISOString(), workItemId: item.id };
+    res.json(link);
   });
 
   return api;

@@ -1,10 +1,12 @@
 /**
- * Which sessions were started from which ticket, per project, in FACTORY_HOME/tickets/<projectId>.json.
- * Tickets themselves stay in Linear and sessions in Claude Code; this is only the link between them.
+ * Which sessions were started from which ticket to refine it, per project, in
+ * FACTORY_HOME/tickets/<projectId>.json. Tickets themselves stay in Linear and sessions in Claude Code;
+ * this is only the link between them. Sessions that work on a ticket belong to work items (server/work.ts).
  */
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TicketSessionLink } from '../shared/tickets';
+import { writeJsonAtomic } from './store';
 
 interface TicketsFile {
   version: 1;
@@ -12,7 +14,7 @@ interface TicketsFile {
 }
 
 export class TicketStore {
-  private cache = new Map<string, TicketsFile>();
+  private cache = new Map<string, Promise<TicketsFile>>();
   private writes = new Map<string, Promise<void>>();
 
   constructor(private readonly home: string) {}
@@ -21,38 +23,47 @@ export class TicketStore {
     return join(this.home, 'tickets', `${projectId}.json`);
   }
 
-  private async load(projectId: string): Promise<TicketsFile> {
-    const cached = this.cache.get(projectId);
-    if (cached) return cached;
-    let data: TicketsFile = { version: 1, sessions: [] };
-    try {
-      data = { ...data, ...JSON.parse(await readFile(this.file(projectId), 'utf8')) };
-    } catch {
-      /* first use */
+  /** The promise is kept, so two first reads share one copy of the data. */
+  private load(projectId: string): Promise<TicketsFile> {
+    let p = this.cache.get(projectId);
+    if (!p) {
+      p = readFile(this.file(projectId), 'utf8').then(
+        (t) => ({ version: 1 as const, sessions: [], ...JSON.parse(t) }),
+        () => ({ version: 1 as const, sessions: [] }), // first use
+      );
+      this.cache.set(projectId, p);
     }
-    this.cache.set(projectId, data);
-    return data;
+    return p;
   }
 
   private persist(projectId: string, data: TicketsFile): Promise<void> {
     const prev = this.writes.get(projectId) ?? Promise.resolve();
     const next = prev.then(async () => {
       await mkdir(join(this.home, 'tickets'), { recursive: true, mode: 0o700 });
-      const path = this.file(projectId);
-      const tmp = `${path}.${process.pid}.tmp`;
-      await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-      await rename(tmp, path);
+      await writeJsonAtomic(this.file(projectId), data);
     });
     this.writes.set(projectId, next.catch(() => {}));
     return next;
   }
 
-  /** Newest first. */
+  /** Refining sessions, newest first. */
   async sessions(projectId: string): Promise<TicketSessionLink[]> {
-    return [...(await this.load(projectId)).sessions].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return (await this.load(projectId)).sessions.filter((l) => l.purpose === 'refine').sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  async link(projectId: string, link: Omit<TicketSessionLink, 'createdAt'>): Promise<TicketSessionLink> {
+  /** Links to work sessions, kept here before work items existed (migrated by WorkStore). */
+  async workLinks(projectId: string): Promise<TicketSessionLink[]> {
+    return (await this.load(projectId)).sessions.filter((l) => l.purpose === 'work');
+  }
+
+  async dropWorkLinks(projectId: string): Promise<void> {
+    const d = await this.load(projectId);
+    if (!d.sessions.some((l) => l.purpose === 'work')) return;
+    d.sessions = d.sessions.filter((l) => l.purpose !== 'work');
+    await this.persist(projectId, d);
+  }
+
+  async link(projectId: string, link: Omit<TicketSessionLink, 'createdAt' | 'purpose'> & { purpose: 'refine' }): Promise<TicketSessionLink> {
     const d = await this.load(projectId);
     const saved = { ...link, createdAt: new Date().toISOString() };
     d.sessions.push(saved);

@@ -2,32 +2,30 @@ import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import type { SessionListItem } from '../shared/api';
-import { listTranscripts, SESSION_ID_RE, transcriptPath } from './claude/transcripts';
-import { badRequest, HttpError } from './errors';
+import type { CheckoutInfo, CheckoutStatus, SessionListItem } from '../shared/api';
+import { listTranscripts, SESSION_ID_RE } from './claude/transcripts';
+import { badRequest, HttpError, notFound, parseBody as body } from './errors';
 import { AttachmentsInput, checkAttachments } from './attachments';
 
 const NEW_SESSION = 'New session'; // the client shows the live title instead as soon as there is one (src/lib/format.ts)
 import { readProjectFile } from './files';
 import { detectLinear, type LinearLinks } from './linear';
-import { gitDiff, gitStatus } from './git';
+import { checkoutListed, checkoutName, defaultBase, gitDiff, gitStatus, projectCheckouts, worktreeSupport } from './git';
 import type { ImproveStore } from './improve';
 import type { SessionManager } from './sessions';
 import { projectSkills } from './skills';
-import { Preferences, type Store } from './store';
+import { Preferences, type Project, type Store } from './store';
+import type { WorkStore } from './work';
+import { reviewFacts } from './review';
+import { newWorktreeCheckout, sessionWorktreeName } from './worktrees';
 
 export interface ApiDeps {
   store: Store;
   manager: SessionManager;
   improve: ImproveStore;
+  work: WorkStore;
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
-}
-
-function body<T>(schema: z.ZodType<T>, req: Request): T {
-  const r = schema.safeParse(req.body);
-  if (!r.success) throw badRequest(r.error.issues[0]?.message ?? 'Invalid request');
-  return r.data;
 }
 
 function sessionParam(req: Request): string {
@@ -45,8 +43,25 @@ function chooseFolder(): Promise<string | null> {
   );
 }
 
-export function createApi({ store, manager, improve, claudeVersion, claudeAuth }: ApiDeps): Router {
+/**
+ * The checkout a request is about: the session's own when one is named (a worktree session's
+ * changes are in its worktree, not the project's folder). Git runs and files are read only in a
+ * folder `git worktree list` names for the project.
+ */
+export async function requestCheckout(manager: SessionManager, project: Project, session: unknown): Promise<CheckoutInfo> {
+  if (session === undefined || session === '') return { kind: 'main', path: project.path, exists: true };
+  const path = await manager.checkoutOf(project, String(session));
+  if (path === project.path) return { kind: 'main', path, exists: true };
+  return { kind: 'worktree', path, name: checkoutName(path), exists: await checkoutListed(project.path, path) };
+}
+
+export function createApi({ store, manager, improve, work, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
+  const existingCheckout = async (project: Project, session: unknown) => {
+    const c = await requestCheckout(manager, project, session);
+    if (!c.exists) throw notFound('This session’s worktree does not exist (yet). Claude Code creates it with the first message.');
+    return c.path;
+  };
 
   api.get('/bootstrap', (_req, res) => {
     res.json({ projects: store.listProjects(), preferences: store.getPreferences(), claudeVersion, claudeAuth, platform: process.platform });
@@ -87,46 +102,76 @@ export function createApi({ store, manager, improve, claudeVersion, claudeAuth }
     const project = store.getProject(req.params.projectId);
     const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 60));
     const live = manager.statuses(project.id);
-    const transcripts = await listTranscripts(project.path, limit + 1);
+    // Claude Code keeps each checkout's transcripts apart: the project's folder and each worktree.
+    const checkouts = await projectCheckouts(project.path);
+    const checkoutRef = (cwd: string | undefined, gitBranch?: string): SessionListItem['checkout'] =>
+      cwd && cwd !== project.path ? { name: checkoutName(cwd), branch: checkouts.find((c) => c.path === cwd)?.branch ?? gitBranch } : undefined;
+    const transcripts = await listTranscripts(checkouts.map((c) => c.path), limit + 1);
     const hasMore = transcripts.length > limit;
     const list: SessionListItem[] = transcripts.slice(0, limit).map((t) => {
       const s = live.get(t.sessionId);
       live.delete(t.sessionId);
-      return { sessionId: t.sessionId, title: t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false };
+      return { sessionId: t.sessionId, title: t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false, checkout: checkoutRef(t.cwd, t.gitBranch) };
     });
     // Sessions Vactory started whose transcript is not on disk yet go first; older ones it holds go last.
     for (const [sessionId, s] of live) {
-      const transcript = s.isNew ? null : await transcriptPath(project.path, sessionId);
+      const transcript = s.isNew ? null : await manager.transcriptOf(project, sessionId);
       const lastModified = transcript ? await stat(transcript).then((st) => st.mtimeMs, () => Date.now()) : Date.now();
-      const item: SessionListItem = { sessionId, title: s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live };
+      const item: SessionListItem = { sessionId, title: s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live, checkout: checkoutRef(s.checkout) };
       if (s.isNew) list.unshift(item);
       else list.push(item);
     }
     res.json({ sessions: list, hasMore });
   });
 
-  api.post('/projects/:projectId/sessions', (req, res) => {
+  /** A new session, in a new worktree (checkout: "worktree") or in the project's own folder. */
+  api.post('/projects/:projectId/sessions', async (req, res) => {
     const project = store.getProject(req.params.projectId);
-    res.json({ sessionId: manager.create(project) });
+    const { checkout } = body(z.object({ checkout: z.enum(['worktree', 'main']).default('main') }).strict(), req);
+    if (checkout === 'main') return res.json({ sessionId: manager.create(project) });
+    const wt = await newWorktreeCheckout(project.path, sessionWorktreeName(), () => false);
+    const sessionId = manager.create(project, { worktree: wt.name });
+    // The work in this worktree; its title is the session's, once it has one.
+    await work.create(project.id, { title: '', checkout: wt }, { sessionId, role: 'work' });
+    res.json({ sessionId, worktree: wt.name });
   });
 
   api.get('/projects/:projectId/skills', async (req, res) => {
     res.json(await projectSkills(store.getProject(req.params.projectId).path));
   });
 
+  /**
+   * The working tree of a session's checkout (?session=…), or of the project's own folder. With
+   * review=1, also what Start Review needs; without a session, whether new sessions can have worktrees.
+   */
   api.get('/projects/:projectId/git', async (req, res) => {
-    res.json(await gitStatus(store.getProject(req.params.projectId).path));
+    const project = store.getProject(req.params.projectId);
+    const session = req.query.session;
+    const checkout = await requestCheckout(manager, project, session);
+    const [git, support, base] = await Promise.all([
+      checkout.exists ? gitStatus(checkout.path) : null,
+      session === undefined ? worktreeSupport(project.path) : null,
+      session === undefined ? defaultBase(project.path) : null,
+    ]);
+    const status: CheckoutStatus = git ? { ...git, checkout } : { isRepo: false, files: [], checkout };
+    if (session !== undefined && req.query.review === '1' && git?.isRepo) {
+      const r = await reviewFacts(project, checkout.path, await work.bySession(project.id, String(session)), git);
+      status.review = { baseRef: r.baseRef, aheadOfBase: r.facts?.ahead, onBase: r.facts?.onBase ?? false, blocked: r.blocked };
+    }
+    if (support) status.worktrees = support.available ? { available: true, base: base?.branch } : support;
+    res.json(status);
   });
 
   api.get('/projects/:projectId/git/diff', async (req, res) => {
     const path = String(req.query.path ?? '');
     if (!path) throw badRequest('path is required');
-    res.json(await gitDiff(store.getProject(req.params.projectId).path, path));
+    const project = store.getProject(req.params.projectId);
+    res.json(await gitDiff(await existingCheckout(project, req.query.session), path));
   });
 
   api.get('/projects/:projectId/file', async (req, res) => {
-    const root = store.getProject(req.params.projectId).path;
-    res.json(await readProjectFile(root, String(req.query.path ?? '')));
+    const project = store.getProject(req.params.projectId);
+    res.json(await readProjectFile(await existingCheckout(project, req.query.session), String(req.query.path ?? '')));
   });
 
   // ---------------------------------------------------------------- sessions

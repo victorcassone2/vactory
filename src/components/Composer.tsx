@@ -1,6 +1,7 @@
 import { ArrowUp, GitBranch, Paperclip, Square } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Command, SessionStatus } from '../../shared/session';
+import type { CheckoutStatus } from '../../shared/api';
+import { isWorking, type Command, type SessionStatus } from '../../shared/session';
 import { api } from '../lib/api';
 import { toPayload } from '../lib/attachments';
 import { formatTokens } from '../lib/format';
@@ -30,7 +31,7 @@ export function Composer({
   permissionMode,
   factoryDefault,
   tokens,
-  branch,
+  checkout,
 }: {
   sessionId: string;
   status: SessionStatus;
@@ -41,8 +42,10 @@ export function Composer({
   permissionMode?: string;
   factoryDefault?: string | null;
   tokens?: { context: number; output: number; window?: number };
-  branch?: string | null;
+  checkout?: CheckoutStatus | null;
 }) {
+  const branch = checkout?.isRepo ? checkout.branch : undefined;
+  const worktree = checkout?.checkout.kind === 'worktree' ? checkout.checkout : null;
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [menuIndex, setMenuIndex] = useState(0);
@@ -51,7 +54,7 @@ export function Composer({
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
-  const running = status === 'running' || status === 'starting' || status === 'waiting_permission' || status === 'waiting_input';
+  const running = isWorking(status);
 
   useEffect(() => {
     ref.current?.focus();
@@ -252,10 +255,18 @@ export function Composer({
       </div>
       <div className="compose-notice">
         <span className="compose-facts">
-          {branch ? (
+          {worktree && !worktree.exists ? (
             <>
-              <span className="compose-branch" title={branch}>
+              <span className="compose-branch" title={`Claude Code creates the worktree ${worktree.name} with your first message, on a new branch from the base branch.`}>
+                <GitBranch size={11} /> new worktree {worktree.name}
+              </span>
+              {' · '}
+            </>
+          ) : branch ? (
+            <>
+              <span className="compose-branch" title={worktree ? `${branch}, in the worktree ${worktree.path}` : branch}>
                 <GitBranch size={11} /> {branch}
+                {worktree ? <span className="compose-worktree"> · worktree</span> : null}
               </span>
               {' · '}
             </>

@@ -19,7 +19,7 @@ export const LINEAR_KEY_RE = /^[A-Za-z0-9_-]{20,256}$/;
 
 const STATE = 'state { name type color }';
 const SUMMARY = `id identifier title url priority priorityLabel updatedAt ${STATE} assignee { id name } team { key name } project { name } labels(first: 20) { nodes { name color } }`;
-const DETAIL = `${SUMMARY} description createdAt creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } comments(first: 100) { nodes { id body createdAt user { name } } }`;
+const DETAIL = `${SUMMARY} description branchName createdAt creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } comments(first: 100) { nodes { id body createdAt user { name } } }`;
 
 /** Every request Vactory makes to Linear. Exported so a test can check them against Linear's schema. */
 export const DOCUMENTS = {
@@ -44,6 +44,7 @@ interface RawIssue {
   project: { name: string } | null;
   labels?: { nodes: { name: string; color: string }[] };
   description?: string | null;
+  branchName?: string | null;
   createdAt?: string;
   creator?: { name: string } | null;
   estimate?: number | null;
@@ -75,6 +76,7 @@ function detail(i: RawIssue): TicketDetail {
   return {
     ...summary(i),
     description: i.description ?? '',
+    ...(i.branchName ? { branchName: i.branchName } : {}),
     createdAt: i.createdAt ?? i.updatedAt,
     creator: i.creator?.name ?? null,
     estimate: i.estimate ?? null,
