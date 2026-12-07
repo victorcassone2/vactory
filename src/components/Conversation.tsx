@@ -1,11 +1,13 @@
 import { ArrowDown, Ban, Check, ChevronRight, CircleHelp, FileText, Image as ImageIcon, LoaderCircle, Square, X } from 'lucide-react';
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { splitReply } from '../../shared/newTicketDraft';
 import type { DecisionPayload, VizComponent } from '../../shared/protocol';
 import { deriveStatus, isWorking, type BackgroundTask, type Item, type SessionState } from '../../shared/session';
 import { describeTool, describeToolInProgress } from '../lib/format';
 import { linkifyIssues } from '../lib/linear';
 import { setInspector, useStore } from '../lib/store';
 import { CodeBlock, Markdown } from './Markdown';
+import { ReplyDraftCard, TicketButton } from './NewTicket';
 import { FlagButton } from './Observation';
 import { EvidenceLabel } from './viz/Evidence';
 
@@ -149,10 +151,11 @@ export function Conversation({ state, projectName }: { state: SessionState; proj
         ) : null}
         {messages.map((m, i) =>
           m.kind === 'user' ? (
-            <UserMessage key={m.item.id} item={m.item} />
+            <UserMessage key={m.item.id} item={m.item} sessionId={state.sessionId} />
           ) : (
             <div key={m.id} className="message claude">
               <FlagButton refKind="message" refId={firstId(m.blocks)} label={labelOf(m.blocks)} className="flag-hover message-flag" />
+              <TicketButton sessionId={state.sessionId} quote={textOf(m.blocks)} className="flag-hover message-flag second" />
               <div className="bubble">
                 {m.blocks.map((b, j) => renderBlock(b, state, children, root, live, awaitingPermission, statusOnSteps && i === messages.length - 1 && j === m.blocks.length - 1 ? workingText : null))}
                 {i === messages.length - 1 && !statusOnSteps ? workingRow : null}
@@ -183,6 +186,10 @@ function firstId(blocks: Block[]): string {
   const b = blocks[0];
   return b ? (b.kind === 'tools' ? b.id : b.item.id) : 'message';
 }
+/** What Claude said in this message, without the tool calls in between. */
+function textOf(blocks: Block[]): string {
+  return blocks.flatMap((b) => (b.kind === 'text' ? [b.item.text] : [])).join('\n\n');
+}
 function labelOf(blocks: Block[]): string {
   const t = blocks.find((b): b is Extract<Block, { kind: 'text' }> => b.kind === 'text');
   return t ? t.item.text.slice(0, 120) : 'Claude Code message';
@@ -191,7 +198,7 @@ function labelOf(blocks: Block[]): string {
 function renderBlock(b: Block, state: SessionState, children: Map<string, Tool[]>, root: string | undefined, live: boolean, awaiting: Set<string | undefined>, activity: string | null) {
   switch (b.kind) {
     case 'text':
-      return <AssistantText key={b.item.id} item={b.item} />;
+      return <AssistantText key={b.item.id} item={b.item} projectId={state.projectId} sessionId={state.sessionId} />;
     case 'tools':
       return <Steps key={b.id} tools={b.tools} children={children} root={root} live={live} awaiting={awaiting} activity={activity} />;
     case 'request':
@@ -212,11 +219,12 @@ function renderBlock(b: Block, state: SessionState, children: Map<string, Tool[]
   }
 }
 
-const UserMessage = memo(function UserMessage({ item }: { item: Extract<Item, { kind: 'user' }> }) {
+const UserMessage = memo(function UserMessage({ item, sessionId }: { item: Extract<Item, { kind: 'user' }>; sessionId: string }) {
   const linear = useStore((s) => s.linear);
   const slash = /^\/[\w:.-]+/.test(item.text);
   return (
     <div className="message user">
+      <TicketButton sessionId={sessionId} quote={item.text} className="flag-hover" />
       <FlagButton refKind="message" refId={item.id} label={(item.text || item.attachments?.map((x) => x.name).join(', ') || '').slice(0, 120)} className="flag-hover" />
       <div className="bubble">
         {item.text ? slash ? <span className="slash">{linkifyIssues(item.text, linear)}</span> : linkifyIssues(item.text, linear) : null}
@@ -235,10 +243,11 @@ const UserMessage = memo(function UserMessage({ item }: { item: Extract<Item, { 
   );
 });
 
-const AssistantText = memo(function AssistantText({ item }: { item: Extract<Item, { kind: 'text' }> }) {
+const AssistantText = memo(function AssistantText({ item, projectId, sessionId }: { item: Extract<Item, { kind: 'text' }>; projectId: string; sessionId: string }) {
+  const parts = useMemo(() => (item.streaming ? [item.text] : splitReply(item.text)), [item]);
   return (
     <div className={`text-block ${item.streaming ? 'streaming' : ''}`}>
-      <Markdown text={item.text} writing={item.streaming} />
+      {parts.map((p, i) => (typeof p === 'string' ? <Markdown key={i} text={p} writing={item.streaming} /> : <ReplyDraftCard key={i} projectId={projectId} sessionId={sessionId} messageId={item.messageId} d={p} />))}
     </div>
   );
 });

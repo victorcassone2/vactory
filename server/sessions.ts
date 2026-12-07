@@ -33,6 +33,7 @@ import { badRequest, conflict, forbidden, notFound } from './errors';
 import { checkoutListed, forgetCheckouts, projectCheckouts } from './git';
 import type { Malformed } from './jsonlSource';
 import { NativeVisualizer, permissionComponentId } from './nativeViz';
+import { folderOr } from './paths';
 import type { Project } from './store';
 
 type Listener = (m: ServerMessage) => void;
@@ -69,6 +70,8 @@ export interface ManagerOptions {
   formerWorktrees?: (projectId: string) => Promise<string[]>;
   /** Vactory's own starting permission mode (a preference); undefined leaves it to Claude Code's settings. */
   defaultPermissionMode?: () => PermissionMode | undefined;
+  /** Claude finished writing a text in a session, just now: never when a conversation is read again. */
+  onReply?: (project: Project, sessionId: string, messageId: string, text: string) => void;
 }
 
 export class SessionManager {
@@ -258,6 +261,7 @@ export class SessionManager {
     }
     if (ev.t === 'request_resolved') entry.partialAnswers.delete(ev.requestId);
     this.emit(entry, ev);
+    if (ev.t === 'text') this.opts.onReply?.(entry.project, entry.state.sessionId, ev.messageId, ev.text);
     if (ev.t === 'process' && ev.state === 'exited' && entry.proc === handle.proc) entry.proc = undefined;
   }
 
@@ -331,6 +335,11 @@ export class SessionManager {
     return () => this.global.delete(listener);
   }
 
+  /** Tells every open page. */
+  announce(m: ServerMessage) {
+    for (const l of this.global) l(m);
+  }
+
   private statusOf(entry: Entry) {
     return { status: deriveStatus(entry.state), attention: attentionOf(entry.state), live: isLive(entry.state), turnEndedAt: entry.state.lastTurn?.ts, background: entry.state.background.length };
   }
@@ -344,8 +353,7 @@ export class SessionManager {
     const key = `${s.status}|${s.attention}|${s.live}|${entry.state.title ?? ''}|${s.turnEndedAt ?? ''}|${s.background}`;
     if (key === entry.lastStatusKey) return;
     entry.lastStatusKey = key;
-    const msg = this.statusMessage(entry);
-    for (const l of this.global) l(msg);
+    this.announce(this.statusMessage(entry));
   }
 
   /** Every session Vactory holds, for a browser that just connected (it missed earlier broadcasts). */
@@ -394,6 +402,17 @@ export class SessionManager {
     const found = await this.findTranscript(project, sessionId, false);
     const branch = found ? (await summarize(found.path, sessionId, found.cwd).catch(() => null))?.gitBranch : undefined;
     return branch && branch !== 'HEAD' ? branch : undefined;
+  }
+
+  /**
+   * The folder to start a copy of a session in: the one it works in, or the project's when its worktree
+   * was removed (its conversation can still be copied; verified with 2.1.333). null when it has not run,
+   * or is not this project's. The session itself is not opened, started or sent anything (T4).
+   */
+  async folderForCopy(project: Project, sessionId: string): Promise<string | null> {
+    const found = await this.findTranscript(project, sessionId);
+    if (!found) return null;
+    return folderOr(found.cwd, project.path);
   }
 
   /** A session's transcript, wherever Claude Code stored it. */

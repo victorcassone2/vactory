@@ -723,6 +723,9 @@ textarea.field:focus {
   top: -2px;
   right: -30px;
 }
+.message-flag.second {
+  top: 22px;
+}
 .message.user {
   display: flex;
   justify-content: flex-end;
@@ -2438,7 +2441,7 @@ button.file-line:hover:not(:disabled) .p {
   bottom: 22px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 95;
+  z-index: 110; /* over a sheet, which can cause one */
   background: var(--toast);
   color: #fff;
   padding: 12px 20px;
@@ -2449,6 +2452,17 @@ button.file-line:hover:not(:disabled) .p {
 }
 .toast.error {
   background: var(--red-dot);
+}
+.toast-action {
+  margin-left: 12px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
 /* ------------------------------------------------------------ syntax highlighting (Xcode-like) */
@@ -3197,6 +3211,25 @@ button.ov-pill:hover {
   font-weight: 680;
   letter-spacing: -0.8px;
   line-height: 1.2;
+}
+.ticket-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.ticket-title-row .icon-button {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-top: 3px;
+}
+.ticket-title-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ticket-title-edit input.ticket-title {
+  font-size: 22px !important;
 }
 .ticket-facts {
   display: flex;
@@ -3947,4 +3980,219 @@ details.monitor-group > summary {
 .investigate-files > .flex > .secondary {
   flex: none;
   white-space: nowrap;
+}
+
+/* ------------------------------------------------------------ New ticket */
+.sheet-backdrop.tall {
+  padding-top: 5vh;
+}
+.sheet.new-ticket {
+  width: 700px;
+  max-height: 90vh;
+  overflow-y: auto;
+  gap: 8px;
+}
+.new-ticket .field-label {
+  margin: 4px 0 0;
+}
+.new-ticket-from {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.new-ticket-quote {
+  flex: none;
+  margin: 0;
+  max-height: 92px;
+  overflow: auto;
+  border-left: 3px solid var(--line);
+  padding: 2px 0 2px 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.new-ticket-generate {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.new-ticket-generate textarea.field {
+  flex: 1;
+  min-height: 54px;
+}
+.new-ticket-generate button {
+  flex: none;
+}
+.new-ticket-where {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  align-items: end;
+  gap: 12px;
+}
+.new-ticket-where label {
+  min-width: 0;
+}
+.new-ticket-where .field-select {
+  width: 100%;
+  margin-top: 4px;
+}
+.new-ticket-where .check-line {
+  margin: 0 0 8px;
+  white-space: nowrap;
+}
+.new-ticket-suggested {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.new-ticket-suggested span {
+  flex: 1;
+}
+.new-ticket-kept {
+  flex: 1;
+  align-self: center;
+}
+.created-ticket {
+  white-space: nowrap;
+}
+.finding-actions {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.comment-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.finding-actions .link,
+.comment-actions button {
+  white-space: nowrap;
+}
+.new-ticket.dropping {
+  outline: 2px dashed var(--blue);
+  outline-offset: -6px;
+}
+.new-ticket-files {
+  gap: 10px;
+}
+.new-ticket-files button {
+  flex: none;
+}
+.new-ticket-files .check-line {
+  margin: 0;
+}
+.new-ticket .description-field {
+  flex: none;
+}
+/* Create stays in reach however long the description is. */
+.new-ticket .sheet-actions {
+  position: sticky;
+  bottom: -22px;
+  margin: 4px -22px -22px;
+  padding: 12px 22px 18px;
+  background: var(--paper);
+  border-top: 1px solid var(--line-soft);
+}
+
+/* ------------------------------------------------------------ Drafts */
+/* In a session, in place of the draft's blocks. */
+.reply-draft {
+  margin: 10px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.reply-draft-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.reply-draft-head > svg {
+  flex: none;
+  margin-top: 3px;
+}
+.reply-draft-head > div {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.reply-draft-head button {
+  flex: none;
+}
+.reply-draft > .link {
+  margin-left: 24px;
+}
+/* A draft is saved a moment after it was written: do not offer to add it before that. */
+.reply-draft-absent {
+  animation: reply-draft-absent 0s 1s both;
+}
+@keyframes reply-draft-absent {
+  from {
+    visibility: hidden;
+  }
+}
+/* The list column cuts off what is wider than it. */
+.ticket-source .menu {
+  min-width: 0;
+  width: 196px;
+}
+.ticket-source .menu span {
+  white-space: normal;
+}
+.draft-list {
+  list-style: none;
+  margin: 16px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--line-soft);
+}
+.draft-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.draft-row > .icon-button {
+  flex: none;
+}
+.draft-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 8px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 8px;
+}
+.draft-open:hover {
+  background: var(--fill-soft);
+}
+.draft-name {
+  font-weight: 600;
+  font-size: 14px;
+}
+.draft-name,
+.draft-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draft-text {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.draft-open .small svg {
+  vertical-align: -1px;
+}
+.draft-none {
+  margin-top: 16px;
 }

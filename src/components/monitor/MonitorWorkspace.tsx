@@ -5,13 +5,15 @@
  * session for this step (Address), or learns from them (Learn from these). Vactory posts no comments or
  * reviews; Push, Mark ready for review and Merge are its outward actions, each on the person's click.
  */
-import { Ellipsis, Flag, LoaderCircle, RefreshCw, Upload } from 'lucide-react';
+import { Ellipsis, Flag, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
 import { isNewComment, PHASE_LABEL, type CommentUse, type PrActivity, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
+import { newTicket } from '../../lib/newTicket';
 import { addressComments, goToObservation, goToSession, hiddenAuthors, learnFromComments, loadMonitor, loadWork, markMonitorSeen, newComments, openReview, openTicket, selectWorkItem, setAuthorHidden, toast, useStore } from '../../lib/store';
+import { CreatedTickets } from '../NewTicket';
 import { htmlToText, Markdown } from '../Markdown';
 import { SessionLine } from '../SessionLine';
 import { ListPane } from '../Sidebar';
@@ -363,6 +365,7 @@ function CommentCard({ c, item, isNew, checked, onCheck }: { c: PrComment; item:
         {uses.map((u) => (
           <UseMark key={`${u.purpose}:${u.sessionId}`} u={u} />
         ))}
+        <CreatedTickets match={(s) => s.kind === 'comments' && s.commentIds.includes(c.id)} />
       </div>
     </div>
   );
@@ -458,9 +461,17 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
               <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> In a new session
             </label>
           ) : null}
-          <div className="flex" style={{ marginTop: 10, gap: 8 }}>
+          <div className="flex comment-actions">
             <button className="secondary bordered tiny" disabled={!chosen.length || !!busy} onClick={() => void act('learn')} title="An observation in Improve, and Investigate with Claude (Plan mode) over the work, from the ticket to these comments">
               {busy === 'learn' ? <LoaderCircle size={11} className="spin" /> : <Flag size={11} />} Learn from these
+            </button>
+            <button
+              className="secondary bordered tiny"
+              disabled={!chosen.length}
+              onClick={() => newTicket({ source: { kind: 'comments', workItemId: item.id, commentIds: chosen }, from: `${chosen.length === 1 ? 'A comment' : `${chosen.length} comments`} on ${item.pr?.number ? `#${item.pr.number}` : 'the pull request'}` })}
+              title="A ticket of its own, for a follow-up that does not belong in this pull request"
+            >
+              <SquarePen size={11} /> Create ticket
             </button>
             <span className="spacer" />
             {open ? (

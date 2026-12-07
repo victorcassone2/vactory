@@ -1,8 +1,7 @@
 /** Files waiting to be sent: read, checked against the limits, and shown as removable chips. */
 import { FileText, X } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { ATTACHMENT_LIMITS } from '../../shared/attachments';
-import { formatBytes, readAttachment, type Pending } from '../lib/attachments';
+import { checkFits, formatBytes, readAttachment, type Pending } from '../lib/attachments';
 import { toast } from '../lib/store';
 
 export function usePendingFiles(initial: Pending[] = []) {
@@ -24,8 +23,7 @@ export function usePendingFiles(initial: Pending[] = []) {
         if (file.size === 0) throw new Error(`${file.name || 'The file'} is empty.`);
         const p = await readAttachment(file);
         const cur = ref.current;
-        if (cur.length >= ATTACHMENT_LIMITS.count) throw new Error(`At most ${ATTACHMENT_LIMITS.count} attachments per message.`);
-        if (cur.reduce((n, f) => n + f.bytes, 0) + p.bytes > ATTACHMENT_LIMITS.totalBytes) throw new Error(`Attachments can total at most ${formatBytes(ATTACHMENT_LIMITS.totalBytes)}.`);
+        checkFits(cur, p);
         update([...cur, { ...p, ...extra, note: [extra.note, p.note].filter(Boolean).join(' · ') || undefined }]);
       } catch (err) {
         toast((err as Error).message, 'error');

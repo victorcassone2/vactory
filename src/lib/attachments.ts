@@ -4,6 +4,7 @@
  * here; everything else is checked and sent unchanged.
  */
 import { ATTACHMENT_LIMITS, IMAGE_TYPES, type Attachment, type ImageType } from '../../shared/attachments';
+import { api } from './api';
 
 /** `source`: where it came from when not from the person's own files, e.g. an image in a ticket's description. */
 export type Pending = Attachment & { id: string; bytes: number; note?: string; source?: string };
@@ -80,6 +81,21 @@ export async function readAttachment(file: File): Promise<Pending> {
   if (text === null) throw new Error(`${name} isn’t text, an image or a PDF, so Claude can’t read it as an attachment.`);
   if (text.length > ATTACHMENT_LIMITS.textChars) throw new Error(`${name} is too long to attach (${fmt(file.size)}).`);
   return { id, kind: 'text', name, text, bytes: file.size };
+}
+
+/** Whether one more file fits in a message with these; throws an Error meant for the person if not. */
+export function checkFits(cur: Pending[], p: Pending) {
+  if (cur.length >= ATTACHMENT_LIMITS.count) throw new Error(`At most ${ATTACHMENT_LIMITS.count} attachments per message.`);
+  if (cur.reduce((n, f) => n + f.bytes, 0) + p.bytes > ATTACHMENT_LIMITS.totalBytes) throw new Error(`Attachments can total at most ${fmt(ATTACHMENT_LIMITS.totalBytes)}.`);
+}
+
+/** Uploads a file to Linear and returns the Markdown that puts it in a ticket: an image as an image, anything else as a link. */
+export async function uploadToLinear(a: Attachment): Promise<string> {
+  const name = a.name.replace(/[[\]\n]/g, ' ');
+  const mediaType = a.kind === 'text' ? 'text/plain' : a.mediaType;
+  const data = a.kind === 'text' ? toBase64(new TextEncoder().encode(a.text).buffer) : a.data;
+  const { url } = await api<{ url: string }>('/tickets/uploads', { method: 'POST', body: { name, mediaType, data } });
+  return `${a.kind === 'image' ? '!' : ''}[${name}](${url})`;
 }
 
 /** The payload sent to Vactory: the attachment without the browser-only fields. */

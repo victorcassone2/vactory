@@ -14,6 +14,7 @@ const API = 'https://api.linear.app/graphql';
 const PAGE = 50;
 /** The most Linear returns at once. */
 const MAX_TEAMS = 250;
+const MAX_PROJECTS = 250;
 const CONNECTION_TTL = 5 * 60_000;
 const STATES_TTL = 5 * 60_000;
 /** Linear's board order: by category, then each status's own position. */
@@ -23,19 +24,41 @@ export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const LINEAR_KEY_RE = /^[A-Za-z0-9_-]{20,256}$/;
 
 const STATE = 'state { id name type color }';
-const SUMMARY = `id identifier title url priority priorityLabel updatedAt ${STATE} assignee { id name } team { key name } project { name } labels(first: 20) { nodes { name color } }`;
-const DETAIL = `${SUMMARY} description branchName createdAt creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } comments(first: 100) { nodes { id body createdAt user { name } } }`;
+const SUMMARY = `id identifier title url priority priorityLabel updatedAt createdAt creator { id } ${STATE} assignee { id name } team { key name } project { name } labels(first: 20) { nodes { name color } }`;
+const DETAIL = `${SUMMARY} description branchName creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } comments(first: 100) { nodes { id body createdAt user { name } } }`;
 
 /** Every request Vactory makes to Linear. Exported so a test can check them against Linear's schema. */
 export const DOCUMENTS = {
   viewer: 'query VactoryViewer { viewer { id name email } organization { name urlKey } }',
-  teams: 'query VactoryTeams($first: Int) { teams(first: $first) { nodes { key name } } }',
+  teams: 'query VactoryTeams($first: Int) { teams(first: $first) { nodes { id key name description retiredAt } } }',
+  projects: 'query VactoryProjects($team: String!, $first: Int) { teams(filter: { key: { eq: $team } }, first: 1) { nodes { projects(first: $first, filter: { status: { type: { nin: ["completed", "canceled"] } } }) { nodes { id name } } } } }',
   states: 'query VactoryStates($team: String!) { teams(filter: { key: { eq: $team } }, first: 1) { nodes { states(first: 100) { nodes { id name type color position } } } } }',
   issues: `query VactoryTickets($filter: IssueFilter, $first: Int) { issues(filter: $filter, first: $first, orderBy: updatedAt) { nodes { ${SUMMARY} } pageInfo { hasNextPage } } }`,
   issue: `query VactoryTicket($id: String!) { issue(id: $id) { ${DETAIL} } }`,
   update: `mutation VactoryUpdateTicket($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${DETAIL} } } }`,
+  create: `mutation VactoryCreateTicket($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${DETAIL} } } }`,
   upload: 'mutation VactoryUpload($contentType: String!, $filename: String!, $size: Int!) { fileUpload(contentType: $contentType, filename: $filename, size: $size) { success uploadFile { uploadUrl assetUrl headers { key value } } } }',
 };
+
+interface RawTeam {
+  id: string;
+  key: string;
+  name: string;
+  description?: string | null;
+  retiredAt?: string | null;
+}
+
+export interface NewTicket {
+  /** Chosen by the form, so that trying again cannot create a second ticket (T2). */
+  id: string;
+  /** The team's key. */
+  team: string;
+  title: string;
+  description: string;
+  assignToMe: boolean;
+  /** A project's id. */
+  project?: string;
+}
 
 interface RawIssue {
   id: string;
@@ -52,8 +75,8 @@ interface RawIssue {
   labels?: { nodes: { name: string; color: string }[] };
   description?: string | null;
   branchName?: string | null;
-  createdAt?: string;
-  creator?: { name: string } | null;
+  createdAt: string;
+  creator?: { id: string; name?: string } | null;
   estimate?: number | null;
   dueDate?: string | null;
   cycle?: { number: number; name: string | null } | null;
@@ -76,6 +99,8 @@ function summary(i: RawIssue): TicketSummary {
     project: i.project ? { name: i.project.name } : null,
     labels: i.labels?.nodes ?? [],
     updatedAt: i.updatedAt,
+    createdAt: i.createdAt,
+    creatorId: i.creator?.id ?? null,
   };
 }
 
@@ -84,7 +109,6 @@ function detail(i: RawIssue): TicketDetail {
     ...summary(i),
     description: i.description ?? '',
     ...(i.branchName ? { branchName: i.branchName } : {}),
-    createdAt: i.createdAt ?? i.updatedAt,
     creator: i.creator?.name ?? null,
     estimate: i.estimate ?? null,
     dueDate: i.dueDate ?? null,
@@ -109,6 +133,9 @@ export class LinearClient {
   private key: string | null | undefined;
   private conn: { at: number; value: LinearConnection } | null = null;
   private teamStates = new Map<string, { at: number; value: TicketState[] }>();
+  private creating = new Map<string, Promise<{ ticket: TicketDetail; existed: boolean }>>();
+  /** Told of every ticket read or saved, before the caller gets it: Vactory's copies of a title follow it (T7). */
+  onRead?: (tickets: Pick<TicketSummary, 'id' | 'title'>[]) => Promise<void>;
 
   constructor(
     private readonly secret: SecretStore,
@@ -203,10 +230,68 @@ export class LinearClient {
 
   // ---------------------------------------------------------------- tickets
 
+  private async rawTeams(): Promise<RawTeam[]> {
+    return (await this.gql<{ teams: { nodes: RawTeam[] } }>(DOCUMENTS.teams, { first: MAX_TEAMS })).teams.nodes;
+  }
+
   /** Every team the key can see, by name. */
   async teams(): Promise<TicketTeam[]> {
-    const d = await this.gql<{ teams: { nodes: TicketTeam[] } }>(DOCUMENTS.teams, { first: MAX_TEAMS });
-    return d.teams.nodes.map(({ key, name }) => ({ key, name })).sort((a, b) => a.name.localeCompare(b.name));
+    return (await this.rawTeams())
+      .map(({ key, name, description, retiredAt }) => ({ key, name, ...(description ? { description } : {}), ...(retiredAt ? { retired: true as const } : {}) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** The key of the team most of the person's own tickets are in (the 50 last changed); undefined if they created none. */
+  async usualTeam(): Promise<string | undefined> {
+    const d = await this.gql<{ issues: { nodes: RawIssue[] } }>(DOCUMENTS.issues, { filter: { creator: { isMe: { eq: true } } }, first: PAGE });
+    const counts = new Map<string, number>();
+    for (const i of d.issues.nodes) counts.set(i.team.key, (counts.get(i.team.key) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  }
+
+  /** A team's projects that are not finished, by name. */
+  async projects(team: string): Promise<{ id: string; name: string }[]> {
+    const d = await this.gql<{ teams: { nodes: { projects: { nodes: { id: string; name: string }[] } }[] } }>(DOCUMENTS.projects, { team, first: MAX_PROJECTS });
+    if (!d.teams.nodes[0]) throw notFound(`Linear has no team ${team}, or this key cannot see it.`);
+    return d.teams.nodes[0].projects.nodes.map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /**
+   * Creates a ticket, at most once per `id` (T2): two requests at the same moment share one, a ticket that
+   * already has the id is returned as it is (`existed`), and when creating fails in any way, Linear is
+   * asked whether it has the ticket, since an answer can get lost after the ticket was made.
+   */
+  create(input: NewTicket): Promise<{ ticket: TicketDetail; existed: boolean }> {
+    const running = this.creating.get(input.id);
+    if (running) return running;
+    const p = this.createOnce(input).finally(() => this.creating.delete(input.id));
+    this.creating.set(input.id, p);
+    return p;
+  }
+
+  private async createOnce({ id, team, title, description, assignToMe, project }: NewTicket): Promise<{ ticket: TicketDetail; existed: boolean }> {
+    const find = () =>
+      this.issue(id).catch((err) => {
+        if (err instanceof HttpError && err.status === 404) return null;
+        throw err;
+      });
+    const made = await find();
+    if (made) return { ticket: made, existed: true };
+    const t = (await this.rawTeams()).find((x) => x.key === team);
+    if (!t) throw badRequest(`Linear has no team ${team}, or this key cannot see it.`);
+    if (t.retiredAt) throw badRequest(`${t.name} is retired in Linear and takes no new tickets.`);
+    const input = { id, teamId: t.id, title, description, ...(assignToMe ? { assigneeId: (await this.me()).id } : {}), ...(project ? { projectId: project } : {}) };
+    try {
+      const d = await this.gql<{ issueCreate: { success: boolean; issue: RawIssue | null } }>(DOCUMENTS.create, { input });
+      if (!d.issueCreate.success || !d.issueCreate.issue) throw new HttpError(502, 'Linear did not create the ticket.');
+      return { ticket: (await this.read([detail(d.issueCreate.issue)]))[0], existed: false };
+    } catch (err) {
+      const after = await find().catch(() => {
+        throw new HttpError(502, `${(err as Error).message} Vactory could not check whether the ticket was created. You can try again: it will not be created twice.`);
+      });
+      if (after) return { ticket: after, existed: false };
+      throw err;
+    }
   }
 
   /** A team's statuses, in the order of its board. Kept for a few minutes. */
@@ -229,7 +314,7 @@ export class LinearClient {
     if (IDENTIFIER_RE.test(q)) {
       try {
         const d = await this.gql<{ issue: RawIssue | null }>(DOCUMENTS.issue, { id: q.toUpperCase() });
-        return { tickets: d.issue ? [summary(d.issue)] : [], more: false };
+        return { tickets: await this.read(d.issue ? [summary(d.issue)] : []), more: false };
       } catch (err) {
         if (err instanceof HttpError && err.status === 404) return { tickets: [], more: false };
         throw err;
@@ -243,23 +328,29 @@ export class LinearClient {
     };
     const ask = (f: object) => this.gql<{ issues: { nodes: RawIssue[]; pageInfo: { hasNextPage: boolean } } }>(DOCUMENTS.issues, { filter: f, first: PAGE });
     const all = (await ask(filter)).issues;
-    if (!all.pageInfo.hasNextPage) return { tickets: all.nodes.map(summary), more: false };
+    if (!all.pageInfo.hasNextPage) return { tickets: await this.read(all.nodes.map(summary)), more: false };
     // Cut off: a ticket to do that was updated long ago must not be missing because others were updated since.
     const toDo = (await ask({ ...filter, state: { type: { nin: FINISHED_TYPES }, or: TO_DO_NAMES.map((name) => ({ name: { eqIgnoreCase: name } })) } })).issues;
     const tickets = new Map([...all.nodes, ...toDo.nodes].map((i) => [i.id, summary(i)]));
-    return { tickets: [...tickets.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), more: true, ...(toDo.pageInfo.hasNextPage ? { moreToDo: true } : {}) };
+    return { tickets: (await this.read([...tickets.values()])).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), more: true, ...(toDo.pageInfo.hasNextPage ? { moreToDo: true } : {}) };
+  }
+
+  /** Copies that could not follow are no reason to fail the read; the next one tries again. */
+  private async read<T extends TicketSummary>(tickets: T[]): Promise<T[]> {
+    await this.onRead?.(tickets).catch((err: Error) => console.warn(`[factory] ticket titles could not be updated: ${err.message}`));
+    return tickets;
   }
 
   async issue(idOrKey: string): Promise<TicketDetail> {
     const d = await this.gql<{ issue: RawIssue | null }>(DOCUMENTS.issue, { id: idOrKey });
     if (!d.issue) throw notFound('Linear has no such ticket, or this key cannot see it.');
-    return detail(d.issue);
+    return (await this.read([detail(d.issue)]))[0];
   }
 
   private async update(id: string, input: Record<string, unknown>): Promise<TicketDetail> {
     const d = await this.gql<{ issueUpdate: { success: boolean; issue: RawIssue | null } }>(DOCUMENTS.update, { id, input });
     if (!d.issueUpdate.success || !d.issueUpdate.issue) throw new HttpError(502, 'Linear did not save the change.');
-    return detail(d.issueUpdate.issue);
+    return (await this.read([detail(d.issueUpdate.issue)]))[0];
   }
 
   /**
@@ -271,6 +362,14 @@ export class LinearClient {
     if (sameText(current.description, description)) return current;
     if (!sameText(current.description, base)) throw conflict('The description changed in Linear since you started editing.');
     return this.update(current.id, { description });
+  }
+
+  /** Saves a title edited from `base`, by the same rule as the description. */
+  async updateTitle(idOrKey: string, title: string, base: string): Promise<TicketDetail> {
+    const current = await this.issue(idOrKey);
+    if (current.title === title) return current;
+    if (!sameText(current.title, base)) throw conflict('The title changed in Linear since you started editing.');
+    return this.update(current.id, { title });
   }
 
   /** Takes an unassigned ticket. A ticket someone else holds is never taken from them. */

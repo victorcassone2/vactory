@@ -2,21 +2,27 @@
  * Work › Tickets: the first phase of the work. Tickets come from Linear; the person hones one, by
  * hand or with a skill in a separate session, then starts work on it in a session tied back to it.
  */
-import { ChevronDown, ChevronRight, LoaderCircle, Pencil, RefreshCw, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight, Ellipsis, LoaderCircle, Pencil, Plus, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { groupTickets, type TicketDetail, type TicketGroup, type TicketSessionLink, type TicketSummary } from '../../../shared/tickets';
+import { isBlank } from '../../../shared/newTicketDraft';
+import { CREATE_SKILL, groupTickets, type TicketDetail, type TicketGroup, type TicketSessionLink, type TicketSource, type TicketSummary } from '../../../shared/tickets';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
+import { newTicket } from '../../lib/newTicket';
 import {
+  goToObservation,
+  goToSession,
   loadLinearConnection,
   loadTickets,
   loadTicketTeams,
   loadTicketSkills,
+  openWork,
   refineTicket,
   selectTicket,
   setTicketFilter,
   setSkillPref,
+  showDrafts,
   toast,
   upsertTicket,
   useStore,
@@ -25,14 +31,16 @@ import { Markdown } from '../Markdown';
 import { ListPane } from '../Sidebar';
 import { ConnectLinear } from './ConnectLinear';
 import { DescriptionEditor, hasDraft } from './DescriptionEditor';
+import { Drafts } from './Drafts';
 import { SessionLine } from '../SessionLine';
 import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
 import { StatusMenu } from '../TicketStatus';
 import { StartWork } from './StartWork';
+import { TicketTitle } from './TicketTitle';
 
-/** Skills offered to refine tickets until the person chooses: ones whose name or description is about tickets or specs. */
+/** Skills offered to refine tickets until the person chooses: ones whose name or description is about tickets or specs, but not the one that writes new ones. */
 const SUGGEST = /\b(tickets?|specs?|linear|issue)\b/i;
-const suggestRefine = (s: ChoosableSkill) => SUGGEST.test(`${s.name} ${s.description}`);
+const suggestRefine = (s: ChoosableSkill) => s.name !== CREATE_SKILL && SUGGEST.test(`${s.name} ${s.description}`);
 
 function useTicket(identifier: string | null) {
   const [ticket, setTicket] = useState<TicketDetail | null>(null);
@@ -67,7 +75,7 @@ export function TicketsWorkspace() {
   useClock();
   const conn = useStore((s) => s.tickets.connection);
   const selected = useStore((s) => s.tickets.selected);
-  const loaded = useStore((s) => s.tickets.loaded);
+  const drafts = useStore((s) => s.tickets.drafts);
   const teams = useStore((s) => s.tickets.teams);
   const projectId = useStore((s) => s.projectId);
   const connected = conn?.status === 'connected';
@@ -77,7 +85,8 @@ export function TicketsWorkspace() {
     if (!conn) void loadLinearConnection();
   }, []);
   useEffect(() => {
-    if (connected && !loaded) void loadTickets();
+    // Read again each time Tickets is opened: a session may have created or changed some.
+    if (connected) void loadTickets();
     if (connected && !teams) void loadTicketTeams();
   }, [connected]);
   useEffect(() => {
@@ -100,7 +109,9 @@ export function TicketsWorkspace() {
         <TicketList />
       </ListPane>
       <main className="main">
-        {!conn ? (
+        {drafts ? (
+          <Drafts />
+        ) : !conn ? (
           <div className="empty">
             <LoaderCircle size={18} className="spin" />
           </div>
@@ -138,6 +149,9 @@ function TicketsIntro() {
       <p className="small" style={{ maxWidth: 440 }}>
         A ticket is what goes into the factory. The clearer it is, the less Claude has to guess. Each refining session and each work session stays linked to its ticket.
       </p>
+      <button className="secondary bordered" onClick={() => newTicket()}>
+        <Plus size={13} /> New ticket
+      </button>
       {count ? null : <p className="small">Nothing is assigned to you? Look under Unassigned on the left.</p>}
     </div>
   );
@@ -160,7 +174,8 @@ function TicketList() {
   const t = useStore((s) => s.tickets);
   const [q, setQ] = useState(t.query);
   const [all, setAll] = useState(() => localStorage.getItem(ALL_STATUSES) === '1');
-  const { first, rest } = useMemo(() => groupTickets(t.list), [t.list]);
+  const me = t.connection?.viewer?.id;
+  const { first, rest } = useMemo(() => groupTickets(t.list, me), [t.list, me]);
   const others = rest.reduce((n, g) => n + g.tickets.length, 0);
   // A search looks for a ticket whatever its status.
   const searching = !!t.query.trim();
@@ -171,9 +186,11 @@ function TicketList() {
   };
   useEffect(() => {
     if (q === t.query) return;
-    const timer = setTimeout(() => setTicketFilter({ query: q }), 350);
+    const timer = setTimeout(() => void setTicketFilter({ query: q }), 350);
     return () => clearTimeout(timer);
   }, [q]);
+  // Cleared from elsewhere, so that a ticket just created is not hidden.
+  useEffect(() => setQ(t.query), [t.query]);
   const refresh = () => {
     void loadTickets();
     void loadTicketTeams();
@@ -189,10 +206,16 @@ function TicketList() {
         <i className={`dot ${connected ? 'green' : t.connection?.status === 'disconnected' ? '' : 'amber'}`} />
         <span>{source}</span>
         {connected ? (
+          <button className="icon-button" title="New ticket" aria-label="New ticket" onClick={() => newTicket()}>
+            <Plus size={14} />
+          </button>
+        ) : null}
+        {connected ? (
           <button className="icon-button" title="Refresh the list" aria-label="Refresh the list" disabled={t.loading} onClick={refresh}>
             <RefreshCw size={12} className={t.loading ? 'spin' : ''} />
           </button>
         ) : null}
+        <TicketsMenu />
       </div>
       {connected ? (
         <section>
@@ -246,6 +269,29 @@ function TicketList() {
   );
 }
 
+/** The … at the top of the list. Drafts are not in Linear, so it is there without it too. */
+function TicketsMenu() {
+  const [open, setOpen] = useState(false);
+  const count = useStore((s) => Object.values(s.newTicket.drafts).filter((d) => !isBlank(d)).length);
+  return (
+    <div className="menu-anchor">
+      <button className="icon-button" title="More" aria-label="More" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Ellipsis size={14} />
+      </button>
+      {open ? (
+        <ul className="menu" role="menu" onMouseLeave={() => setOpen(false)}>
+          <li>
+            <button role="menuitem" onClick={() => (setOpen(false), showDrafts())}>
+              <span>Drafts{count ? ` (${count})` : ''}</span>
+              <span className="menu-hint">Tickets you started and have not created yet</span>
+            </button>
+          </li>
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function TicketGroupRows({ group }: { group: TicketGroup }) {
   const selected = useStore((s) => s.tickets.selected);
   const links = useStore((s) => s.tickets.links);
@@ -255,7 +301,7 @@ function TicketGroupRows({ group }: { group: TicketGroup }) {
         <i className="status-dot" style={{ background: group.color }} /> {group.name} <span className="item-count">{group.tickets.length}</span>
       </p>
       {group.tickets.map((x) => (
-        <TicketRow key={x.id} t={x} active={x.identifier === selected} phase={phaseOf(links, x.id)} />
+        <TicketRow key={x.id} t={x} active={x.identifier === selected} phase={phaseOf(links, x.id) ?? (group.key === 'new' ? x.state.name : null)} />
       ))}
     </div>
   );
@@ -323,7 +369,7 @@ function TicketView({ ticket, reload, replace }: { ticket: TicketDetail; reload:
             Open in Linear ↗
           </a>
         </div>
-        <h1 className="ticket-title">{ticket.title}</h1>
+        <TicketTitle ticket={ticket} onSaved={replace} />
         <div className="ticket-facts">
           <StatusMenu ticket={ticket} onMoved={replace} />
           <span className="ticket-fact">{ticket.priorityLabel}</span>
@@ -456,12 +502,34 @@ function RefineCard({ ticket }: { ticket: TicketDetail }) {
   );
 }
 
+/** What a ticket created here came from, and the way back to it. */
+function CameFrom({ source }: { source: TicketSource }) {
+  const item = useStore((s) => ('workItemId' in source ? s.work.items.find((i) => i.id === source.workItemId) : undefined));
+  if (source.kind === 'session') return <Origin label="A session" open={() => void goToSession(source.sessionId)} />;
+  if (source.kind === 'observation') return <Origin label="An observation in Improve" open={() => goToObservation(source.observationId)} />;
+  return <Origin label={`${source.kind === 'finding' ? 'A finding in Review' : 'Pull request comments'}${item ? `: ${item.title || 'untitled work'}` : ''}`} open={item && (() => openWork(item))} />;
+}
+
+function Origin({ label, open }: { label: string; open?: () => void }) {
+  return (
+    <button className="statusline" disabled={!open} onClick={open}>
+      <span className="label">
+        <span>Created from</span>
+        <span className="detail">{label}</span>
+      </span>
+      {open ? <span className="value">Open ↗</span> : null}
+    </button>
+  );
+}
+
 function TicketSessions({ ticket }: { ticket: TicketDetail }) {
+  const source = useStore((s) => s.tickets.created.find((c) => c.ticketId === ticket.id)?.source);
   const all = useStore((s) => s.tickets.links);
   const links = useMemo(() => all.filter((l) => l.ticketId === ticket.id), [all, ticket.id]);
   return (
     <section className="card">
       <h3>Sessions</h3>
+      {source ? <CameFrom source={source} /> : null}
       {links.length === 0 ? <p className="small">None yet in this project. Refining and starting work each create one, linked here.</p> : null}
       {links.map((l) => (
         <SessionLine key={l.sessionId} sessionId={l.sessionId} label={`${l.purpose === 'refine' ? 'Refine' : 'Work'}${l.skill ? ` · /${l.skill}` : ''}`} createdAt={l.createdAt} />

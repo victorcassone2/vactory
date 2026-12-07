@@ -52,7 +52,7 @@ export function issue(n: number, fields: Partial<Issue> = {}): Issue {
     description: '',
     branchName: `me/eng-${n}-ticket-${n}`,
     createdAt: new Date(Date.UTC(2026, 10, 1)).toISOString(),
-    creator: { name: 'Pat Product' },
+    creator: { id: 'user-pat', name: 'Pat Product' },
     estimate: null,
     dueDate: null,
     cycle: null,
@@ -63,13 +63,21 @@ export function issue(n: number, fields: Partial<Issue> = {}): Issue {
   };
 }
 
+const teamId = (key: string) => `team-${key.toLowerCase()}`;
+
 export function fakeLinear() {
   const viewer = { id: 'user-me', name: 'Me Myself', email: 'me@example.com' };
   const state = {
     keys: new Set([GOOD_KEY]),
     viewer,
     issues: [] as Issue[],
-    teams: [{ key: 'ENG', name: 'Engineering' }] as { key: string; name: string }[],
+    teams: [{ key: 'ENG', name: 'Engineering' }] as { key: string; name: string; description?: string; retiredAt?: string }[],
+    /** Projects by team key. */
+    projects: {} as Record<string, { id: string; name: string; type: string }[]>,
+    /** The status the teams' new tickets start in. */
+    startIn: 'Backlog' as keyof typeof STATES,
+    /** The next create makes the ticket, but the connection drops before its answer arrives. */
+    loseNextAnswer: false,
     /** Each team's statuses, in no particular order, as Linear returns them. */
     states: Object.values(STATES) as { id: string; name: string; type: string; position: number; color: string }[],
     /** GraphQL operations received: name, variables and the Authorization header. */
@@ -86,12 +94,40 @@ export function fakeLinear() {
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const find = (id: string) => state.issues.find((i) => i.id === id || i.identifier === id);
 
+  /** Like Linear: the branch name it suggests is made from the title, so it changes with it. */
+  function rename(i: Issue, title: string) {
+    i.title = title;
+    i.branchName = `me/${i.identifier.toLowerCase()}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+  }
+
   function graphql(name: string, v: any) {
     switch (name) {
       case 'VactoryViewer':
         return { viewer, organization: { name: 'Acme', urlKey: 'acme' } };
       case 'VactoryTeams':
-        return { teams: { nodes: state.teams.slice(0, v.first) } };
+        return { teams: { nodes: state.teams.slice(0, v.first).map((t) => ({ id: teamId(t.key), description: null, retiredAt: null, ...t })) } };
+      case 'VactoryProjects':
+        return { teams: { nodes: state.teams.some((t) => t.key === v.team) ? [{ projects: { nodes: (state.projects[v.team] ?? []).filter((p) => !['completed', 'canceled'].includes(p.type)).map(({ id, name }) => ({ id, name })) } }] : [] } };
+      case 'VactoryCreateTicket': {
+        const { id, teamId: tid, title, description = '', assigneeId, projectId, ...rest } = v.input;
+        if (Object.keys(rest).length) throw new Error(`Unexpected input ${Object.keys(rest)}`);
+        // What real Linear says to an id it already has is not known; that it makes no second ticket is what matters here.
+        if (state.issues.some((i) => i.id === id)) throw new Error('Argument Validation Error - id already exists');
+        const team = state.teams.find((t) => teamId(t.key) === tid);
+        if (!team || team.retiredAt) throw new Error('Argument Validation Error - teamId');
+        const n = 100 + state.issues.length;
+        const project = Object.values(state.projects).flat().find((p) => p.id === projectId);
+        const made = issue(n, {
+          id, title, description, identifier: `${team.key}-${n}`, url: `https://linear.app/acme/issue/${team.key}-${n}`, state: stateOf(state.startIn), team: { key: team.key, name: team.name },
+          creator: { id: viewer.id, name: viewer.name }, assignee: assigneeId === viewer.id ? { id: viewer.id, name: viewer.name } : null, project: project ? { name: project.name } : null, updatedAt: new Date().toISOString(), createdAt: new Date().toISOString(),
+        });
+        state.issues.push(made);
+        if (state.loseNextAnswer) {
+          state.loseNextAnswer = false;
+          throw new TypeError('fetch failed');
+        }
+        return { issueCreate: { success: true, issue: made } };
+      }
       case 'VactoryStates':
         return { teams: { nodes: state.teams.some((t) => t.key === v.team) ? [{ states: { nodes: state.states.map((s) => ({ ...s })) } }] : [] } };
       case 'VactoryTickets': {
@@ -99,6 +135,7 @@ export function fakeLinear() {
         let list = state.issues.filter((i) => !(f.state?.type?.nin ?? []).includes(i.state.type));
         if (f.state?.or) list = list.filter((i) => f.state.or.some((c: any) => c.name.eqIgnoreCase.toLowerCase() === i.state.name.toLowerCase()));
         if (f.assignee?.isMe?.eq) list = list.filter((i) => i.assignee?.id === viewer.id);
+        if (f.creator?.isMe?.eq) list = list.filter((i) => i.creator?.name === viewer.name);
         if (f.assignee?.null) list = list.filter((i) => !i.assignee);
         if (f.team?.key?.eq) list = list.filter((i) => i.team.key === f.team.key.eq);
         const q = f.searchableContent?.contains;
@@ -115,6 +152,7 @@ export function fakeLinear() {
         const i = find(v.id);
         if (!i) throw new Error('Entity not found: Issue');
         if ('description' in v.input) i.description = v.input.description;
+        if ('title' in v.input) rename(i, v.input.title);
         if ('assigneeId' in v.input) i.assignee = v.input.assigneeId === viewer.id ? { id: viewer.id, name: viewer.name } : { id: v.input.assigneeId, name: 'Someone' };
         if ('stateId' in v.input) {
           const s = state.states.find((x) => x.id === v.input.stateId);
@@ -151,6 +189,7 @@ export function fakeLinear() {
       try {
         return json(200, { data: graphql(name, variables) });
       } catch (err) {
+        if (err instanceof TypeError) throw err; // the connection dropped
         return json(200, { errors: [{ message: (err as Error).message, extensions: { code: 'INVALID_INPUT' } }] });
       }
     }
@@ -175,5 +214,5 @@ export function fakeLinear() {
     return new Response('unexpected request', { status: 500 });
   };
 
-  return { state, fetch };
+  return { state, fetch, rename };
 }

@@ -111,16 +111,18 @@ server/      claude/      adapter interface, stream-json adapter, transcript rea
              systemApi.ts System and Improve endpoints
              improve.ts   ImproveStore: observations, experiments, linked sessions per project
              linearClient.ts  Linear's API (tickets, descriptions, uploads, images); secrets.ts (keychain)
-             ticketsApi.ts, ticketPrompts.ts, tickets.ts (TicketStore: sessions started from tickets to refine them)
+             ticketsApi.ts, ticketPrompts.ts, tickets.ts (TicketStore: sessions started from tickets to refine them, what created tickets came from)
+             newTicketsApi.ts (creating a ticket, and Claude's draft of one)
              board.ts (the ticket follows the work; the status chosen at a merge),
              work.ts (WorkStore), workApi.ts, review.ts (git facts of an item), reviewPrompts.ts,
-             monitor.ts (a pull request's comments as GitHub returns them, never stored),
+             monitor.ts (a pull request's comments as GitHub returns them, never stored), pullRequests.ts (every read of one),
              github.ts (push and gh: the only writes to remotes and GitHub), worktrees.ts (names)
              jsonlSource.ts, git.ts, files.ts, skills.ts, store.ts
              security.ts, paths.ts, api.ts, ws.ts, app.ts, index.ts
 src/         React UI: Work (navigation and list pane, conversation, composer, inspector, visual primitives),
              components/overview/ (the Overview), lib/overview.ts (what it shows, from what the page holds),
-             components/tickets/ (list, ticket, description editor, refine, start work),
+             components/tickets/ (list, drafts, ticket, title and description editors, refine, start work),
+             components/NewTicket.tsx, lib/newTicket.ts, lib/newTicketDraft.ts (New ticket, from anywhere),
              components/review/ (the change, checks, findings, reflection, pull request),
              components/monitor/ (open pull requests, their review comments, Address, Learn, Push, Merge),
              components/system/ (map, artifact inspector), components/improve/ (inbox, records)
@@ -310,11 +312,35 @@ The Overview reads everything again when it opens and with **Updated … ⟳**; 
 
 **Connecting.** Tickets come from Linear. Until it is connected, Tickets shows how: create a personal API key in Linear (*Settings › Security & access*) with read and write access, and paste it. Vactory checks the key with Linear before keeping it, in your macOS login keychain as "Vactory Linear API key". It is never written to Vactory's files and never sent to the browser. The ticket list shows whether Linear is connected and as which workspace; if Linear later refuses the key (revoked) or cannot be reached, it says so and offers the same path. **Disconnect** is in Vactory settings.
 
-**The list.** Open tickets (not completed, canceled or duplicates) by status: **Todo**, then **In Progress**, then **See more** for the other statuses (work not started before work nearly done; this browser remembers whether it is open, and a search shows every status). Within a status, the most recently updated come first. **Mine** (assigned to you, the default) or **Unassigned**, from all teams or the one you choose (the menu appears when your key can see more than one). The number beside Tickets in the navigation always counts yours in all teams. Search matches the ticket's content; an identifier such as `ENG-123` finds that ticket wherever it is. The 50 most recently updated are read; when there are more, Todo and In Progress tickets are asked for on their own (up to 50), so others never crowd them out. Search finds the rest. A ticket whose sessions in this project include work says *work started*; one with only refining sessions says *refining*.
+**The list.** Open tickets (not completed, canceled or duplicates) by status: **New** (tickets you created in the last week whose team starts them in Triage, Backlog or the like, until work on them starts), **Todo**, then **In Progress**, then **See more** for the other statuses (work not started before work nearly done; this browser remembers whether it is open, and a search shows every status). Within a status, the most recently updated come first. **Mine** (assigned to you, the default) or **Unassigned**, from all teams or the one you choose (the menu appears when your key can see more than one). The number beside Tickets in the navigation always counts yours in all teams. Search matches the ticket's content; an identifier such as `ENG-123` finds that ticket wherever it is. The 50 most recently updated are read; when there are more, Todo and In Progress tickets are asked for on their own (up to 50), so others never crowd them out. Search finds the rest. A ticket whose sessions in this project include work says *work started*; one with only refining sessions says *refining*.
 
 **A ticket** shows its status, priority, assignee, labels, project, parent and sub-issues, the description and the comments. Its status is a menu of its team's statuses, in the order of its board: choosing one moves it in Linear, unless it was moved meanwhile, in which case Vactory says so and shows where it is. **Assign to me** takes an unassigned ticket; if someone took it meanwhile, Vactory says so and leaves it with them. Images uploaded to Linear are shown in place: Vactory fetches them with your key, only from `uploads.linear.app`.
 
-**Editing the description.** *Edit* opens the Markdown with a preview. Paste, drop or add images: each is uploaded to Linear and inserted where the cursor is. The edit is kept in this browser until you save or discard it. **Save to Linear** writes it only if Linear's description is still the one you started from. If it changed meanwhile, for example a teammate or a refining session updated it, nothing is overwritten: you see Linear's version and choose **Replace it with mine** or **Discard mine**.
+**Editing the description.** *Edit* opens the Markdown with a preview. Paste, drop or add images, PDFs and text files: each is uploaded to Linear and inserted where the cursor is, an image as an image and the others as links. The edit is kept in this browser until you save or discard it. **Save to Linear** writes it only if Linear's description is still the one you started from. If it changed meanwhile, for example a teammate or a refining session updated it, nothing is overwritten: you see Linear's version and choose **Replace it with mine** or **Discard mine**.
+
+**Editing the title.** The pencil next to the title edits it in place: Enter saves, Escape cancels, and a title that changed in Linear meanwhile is never overwritten. Vactory's own copies follow it, whether it was changed here or in Linear: open work, its sessions and what Claude is told about the work use the new title as soon as Vactory has read it. The branch and the worktree keep their names, finished work keeps the title it had, and starting work on the ticket again continues in the worktree it already has.
+
+**New ticket.** The **+** above the list opens a form over whatever is on screen: title, description, files, team, project, and *Assign to me*. The text boxes grow with the text. It also opens from where something comes up: a session's `…` menu, the icon next to a message, a finding in Review, chosen comments in Monitor, and an observation in Improve. It starts on the team you last used for this project, or the first time on the one most of your own tickets are in; retired teams are not offered. Labels, priority and the rest stay in Linear, and the ticket gets its team's default status. What you write is kept until you create the ticket or discard it, one draft per thing it is about. Drafts are on this computer, with Vactory's own data; until Vactory has what you just typed, this browser keeps it, so a reload or a restart loses nothing. **Drafts**, in the `…` menu above the list, shows them all, from every project; choose one to go on with it, or discard it (*Undo* brings it back). **Create** makes the ticket, exactly as the form shows it. Trying again is safe when an answer gets lost: the form chooses the ticket's id, so one draft never becomes two tickets. It is then in the list, under *New*; a search or filter that would hide it is cleared. The place it came from shows the ticket (*→ ENG-862*), and the ticket shows where it came from.
+
+**Files in a new ticket.** *Attach files*, or drop or paste them: images, PDFs and text files such as logs. Claude reads them when it drafts, and the ticket gets them too, at the end of its description, unless you untick that. They are uploaded to Linear only when you create the ticket; if one cannot be uploaded, no ticket is created. They stay attached while the page is open: after a reload, the form says which ones to attach again.
+
+**Generate** lets Claude fill in the form; it never creates the ticket. It runs the `create-ticket` skill (in `~/.claude/skills`, or the project's) in one turn of Claude Code, in Plan mode, that saves no session, with what you asked for, what is in the form already, and what it comes from. From a session, Claude drafts in a copy of it (`--resume … --fork-session`): it knows the whole conversation, and the session itself is not interrupted, changed or sent anything. That sends the conversation again, like one more message in it, so a long one takes longer and uses more of your limits. You can close the form meanwhile. The draft replaces the text in the form, and *Undo* brings yours back. If the work clearly belongs to another team, Claude suggests it; only you switch. Claude can read the code of the project it drafts in. It also reads another codebase if you name its folder, in what you ask for or in the skill; it does not look for one by itself. The skill is yours to edit: how a title starts, which headings to use, what belongs to which team.
+
+**The skill in any session.** `/create-ticket the export writes twice`, or asking for a ticket in your own words, works in every Claude Code session and in a terminal. Claude then looks for an existing ticket, shows its draft, and creates it after you say yes, through its own Linear integration. Vactory does not know where such a ticket came from.
+
+**A draft from a session.** Ask for a draft instead ("put it in Drafts", "make a draft for the Tickets tab") and the skill creates nothing: Claude ends its reply with the ticket in blocks (`ticket-title`, `ticket-body`, perhaps `ticket-team`), and Vactory puts it in **Drafts** as soon as it is written, whether or not a page is open. The conversation shows a card in place of the blocks: *Saved to Drafts* with **Open**, later the ticket it became, or **Add to Drafts** if it is not there, because you discarded it or the session ran in a terminal. Several tickets in one reply become several drafts. A draft you discarded does not come back by itself. A team Claude names is a suggestion in the form. This needs the section *A draft in Vactory* in your `create-ticket` skill; the blocks are what matters, so another skill can use them too:
+
+`````
+```ticket-title
+one line
+```
+```ticket-team
+KEY: why (optional)
+```
+````ticket-body
+the description, in Markdown; four backticks, so it can have code blocks of its own
+````
+`````
 
 **Refine with a skill.** Each button starts a separate session, in Plan mode, whose first message is `/<skill> ENG-123` with a link to the ticket, asking Claude to read it in Linear, review it (gaps, contradictions, questions only product can answer), check it against the code, and propose an improved description in full. Claude is told not to change files or the Linear issue unless you ask. The buttons are skills you can start in this project. Until you **Choose skills**, those whose name or description mentions tickets, specs or Linear are suggested. The choice is saved as `ticketSkills` in `preferences.json`.
 
@@ -364,14 +390,14 @@ A session whose worktree was removed stays listed and can be read. It cannot be 
 **Work › Review** lists the work you moved there (in review, then waiting for confirmation), and recently finished work. Work still in Work, sent back to it, or closed from it, is not in Review: it opens its session. For each piece of work:
 - **The change**: the files changed against the merge-base with the base branch (the repository's `origin/HEAD`, e.g. `staging`), with diffs; the commits; and, flagged at the top, uncommitted files, which are not in a pull request until committed. *Update base* fetches the base branch from origin, only when you click it. All of it is read from git (*Observed*).
 - **Checks**: your verification and review skills, one button each. A check is its own Claude Code session in the work's worktree, in your default permission mode (checks run tests), told to report findings with severity and evidence and not to modify tracked files, commit or push. Claude's reply is *Reported by Claude*; **Passed** or **Found issues** is *Your decision*. A verdict shows as stale once the code changes (a commit, or any uncommitted change, since the check started). Offered: your own skills, your enabled plugins' skills by the name Claude Code gives them (for example `/wiremap:wiremap`), and commands Claude Code itself reported in this project's sessions (such as `/code-review`). Until you **Choose skills**, those whose name or description mentions verifying, reviewing, specs, tests, linting, pull requests and similar are suggested. The choice is saved as `reviewSkills` in `preferences.json`.
-- **Findings**: from a check (*Found issues* opens one pre-filled with Claude's report) or your own review note, optionally about a file. You set each one's status: open, addressed, not fixing. **Fix in Work** sends it back; **Improve the system** turns it into an Improve observation (detected during *Review*, linked to the check session and the work) and starts *Investigate with Claude*, whose prompt includes the ticket, what the work session was asked and reported, the diff stat and the skills it used, and asks where the defect originated and what change to the production system would have prevented it.
+- **Findings**: from a check (*Found issues* opens one pre-filled with Claude's report) or your own review note, optionally about a file. You set each one's status: open, addressed, not fixing. **Fix in Work** sends it back; **Improve the system** turns it into an Improve observation (detected during *Review*, linked to the check session and the work) and starts *Investigate with Claude*, whose prompt includes the ticket, what the work session was asked and reported, the diff stat and the skills it used, and asks where the defect originated and what change to the production system would have prevented it. **Create ticket** makes it a ticket of its own, for something real that does not belong in this pull request; the finding's status stays yours to set.
 - **Send back to Work**: your note and the open findings you choose go to the session that did the work, resumed in its worktree, or to a new follow-up session in the same worktree. The work moves back to Work. If its pull request is open, **Back to Monitor** (in Review) returns it there.
 - **Close work**: see [Work items and phases](#work-items-and-phases).
 - **Reflect on this work**: your improvement skills (suggested: `reflect`, `correct`, `maintain-verification-skill`; saved as `improveSkills`), run over the work's sessions and transcripts in Plan mode, linked in Improve.
 
 ### Pull request
 
-The pull request card suggests the ticket's branch name from Linear (which links the pull request to the ticket) while the branch has never been pushed, the base branch, a title and a description (Markdown, with a preview), and *Create as a draft* (remembered in this browser). **Draft with Claude** runs one Plan-mode turn of Claude Code that saves no session, in the work's worktree, with the diff stat, the commits, the ticket, the work session's last report and the repository's pull request template; its answer is marked *Drafted by Claude* until you edit it.
+The pull request card suggests the ticket's branch name from Linear (which links the pull request to the ticket) while the branch has never been pushed, the base branch, a title and a description (Markdown, with a preview), and *Create as a draft* (remembered in this browser). **Draft with Claude** runs one Plan-mode turn of Claude Code that saves no session, in the work's worktree, with the diff stat, the commits, the ticket, the work session's last report and the repository's pull request template. It is asked for a short title that ends with the ticket, and a description of at most about 150 words that a person can read in under a minute. Its answer is marked *Drafted by Claude* until you edit it.
 
 **Create pull request** checks first, and says what to do if it cannot go on:
 - uncommitted changes: they would not be in the pull request. *Ask Claude to commit* asks the work session to commit them; Vactory never commits.
@@ -395,6 +421,8 @@ Then it renames the branch if you asked (only a branch that was never pushed), r
 **Push.** When the branch has commits origin does not have (counted by name, `origin/<branch>..<branch>`, whatever the folder has checked out), **Push** runs `git push origin <branch>`, never with force. It is refused when there is nothing to push, or when origin has commits the branch lacks; a push GitHub rejects shows git's message and asks you to have the Monitor session pull first. Uncommitted files offer **Ask Claude to commit**, sent to the Monitor session.
 
 **Learn from these.** A review comment is a sign that something earlier in the line missed a problem. With the chosen comments and an optional note, Vactory records an Improve observation (source *Code review*, detected during *Code review*, linked to the work, the comments as evidence, each clipped to 1,000 characters) and starts *Investigate with Claude* in Plan mode. Its prompt carries the whole chain: the ticket and the sessions that refined it, what the work session was asked and reported and the skills it used, the diff stat, each check with your verdict, the findings in Review, and the comments. Claude is asked, for each comment, where it should most likely have been caught (the ticket, the work session's instructions or skills, a check, or your own review), whether the comment is right, and the smallest change to the production system that would have caught it earlier. The comments are marked *Learned from*, and the screen lists the session next to the Monitor sessions.
+
+**Create ticket** opens the New ticket form with the chosen comments, for a follow-up that does not belong in this pull request. See [Tickets](#tickets).
 
 **Merge.** The Merge card lists each check on the latest commit by its latest run (a cancelled check is neither passed nor failed), and merges with your `gh` login when you confirm.
 - **Cannot be merged yet:** a draft (**Mark ready for review** is there), conflicts, commits that are not pushed, or the base branch's rules on GitHub.
@@ -494,7 +522,9 @@ System and Improve link both ways: an artifact lists its observations, experimen
 - Markdown renders without raw HTML, and remote images become links, so nothing is fetched from outside.
 - Attachments go straight to Claude Code as content blocks; Vactory writes nothing to disk and changes no permissions. The server checks each file's type against its leading bytes and enforces the size limits. Only the message route accepts a large body (45 MB); every other request is limited to 1 MB. Conversations keep attachment names, never contents.
 - No telemetry. Vactory's own files hold no tokens and are created with mode `600`.
-- **Linear.** What Vactory writes to Linear: a description you save, images you add to it, *Assign to me*, and a ticket's status (from the status menu, or with a move of the work that says so). The API key you give Tickets is kept in your macOS login keychain. It is written through `security`'s standard input, so it never appears in a process list, and checked with Linear before it is kept. It is sent only to `api.linear.app` and `uploads.linear.app`. When Linear redirects an image to storage, the redirect is followed without the key. The page never receives the key. Images are fetched for the page only from `uploads.linear.app`, and only PNG, JPEG, GIF or WebP, judged by their leading bytes. Uploads are checked the same way.
+- **Linear.** What Vactory writes to Linear: a ticket you create, a title or description you save, files you add to it or attach to a new ticket, *Assign to me*, and a ticket's status (from the status menu, or with a move of the work that says so). The API key you give Tickets is kept in your macOS login keychain. It is written through `security`'s standard input, so it never appears in a process list, and checked with Linear before it is kept. It is sent only to `api.linear.app` and `uploads.linear.app`. When Linear redirects an image to storage, the redirect is followed without the key. The page never receives the key. Images are fetched for the page only from `uploads.linear.app`, and only PNG, JPEG, GIF or WebP, judged by their leading bytes. Uploads are checked the same way: an image or PDF by its leading bytes, text by being UTF-8.
+- **Drafts by Claude** (a pull request's, a ticket's) are one turn that can only answer with text: Plan mode, every permission prompt declined, and no MCP servers (`--strict-mcp-config`), because a permission rule can allow a tool without a prompt, for example Linear's.
+- **Text other people wrote** reaches Claude quoted, as something to weigh. In a message, Claude Code replaces `@path` with that file's contents, also inside a quote, so a review comment could pull a local file into the conversation. Vactory writes `\@` in quoted text, which attaches nothing. This covers review comments, findings and observations, and a message you create a ticket about; it does not cover ticket titles and commit subjects.
 
 ---
 
@@ -560,6 +590,16 @@ The integration suite also sends each of Vactory's Linear requests to Linear wit
 - a read that sees the pull request open changes nothing; one that sees it merged moves the work to Done, by GitHub
 - Monitor sessions are Work sessions (with the pull request's number) and Learn sessions Improve sessions; comments by others after you last looked are new, your own never are
 
+`test/createTicket.test.ts` and `test/newTicketDraft.test.ts` check creating tickets, with a stand-in Linear that can lose its answer:
+- only Create makes a ticket, with exactly what the form had; a retired team is refused
+- one draft is one ticket: clicked twice, the answer lost, or tried again after a restart
+- a draft runs without MCP servers and saves nothing, while sessions and the System screen keep theirs
+- drafting from a session leaves it alone while it works: same process, same transcript, its turn finishes
+- a suggested team is only shown; Undo brings back what the person typed
+- attached files reach Claude, which is told whether the ticket gets them
+- a ticket you created is in the list without *See more*, whatever status its team starts tickets in (`test/board.test.ts`)
+- a renamed ticket keeps its worktree and work item, and its new title shows wherever its open work does
+
 `test/board.test.ts` and `test/merge.test.ts` check the board and merging, with a stand-in Linear that has a team's statuses and a stand-in `gh` that merges:
 - a ticket follows Start work, Start Review and Send back, each written once; one in QA stays unless ticked; refining, checking and closing never move it; with Linear unreachable the work still moves
 - a status picked from a menu is not written over a newer one
@@ -590,6 +630,7 @@ The integration suite runs against the real CLI:
 - skill invocation
 - an image, a PDF and a text file read correctly, and their names shown again after a resume
 - resume after a Vactory restart
+- a draft (`test/integration/real-drafts.test.ts`): a copy of a session knows its conversation and leaves it unchanged, and quoted text attaches no file
 - a worktree session (`test/integration/real-worktrees.test.ts`): created by Claude Code, resumed in its worktree after a restart, and a check session opening the same worktree with uncommitted work intact
 
 ---
@@ -616,12 +657,12 @@ The integration suite runs against the real CLI:
 `~/.factory/` (or `$FACTORY_HOME`) contains:
 - `projects.json` and `preferences.json`
 - `improve/<project-id>.json`: observations, experiments and linked investigation sessions. Flags in an older `observations.jsonl` are imported once and the file is left in place.
-- `tickets/<project-id>.json`: which sessions were started from which ticket to refine it. Tickets themselves stay in Linear.
+- `tickets/<project-id>.json`: which sessions were started from which ticket to refine it, what each ticket created here came from (ids only), and the drafts of new tickets until they are created or discarded (their text, and the message a draft is about). Tickets themselves stay in Linear.
 - `work/<project-id>.json`: work items: checkout, ticket, phase and its history, sessions and their roles, checks and your verdicts, findings, the pull request, what it waits for, the status chosen for its ticket at a merge until it is in place, and for Monitor when you last opened it and which comment ids went to which session (never the comments themselves). Work sessions that older versions linked to tickets are moved here once.
 - `decisions.jsonl`
 - `events/*.jsonl`
 
-Conversations are never stored there.
+Conversations are never stored there, apart from what a draft of a ticket quotes.
 
 ---
 

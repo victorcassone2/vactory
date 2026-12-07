@@ -32,6 +32,13 @@ export interface StartOptions {
    * only when creating a session: a resumed session returns to its worktree by itself.
    */
   worktree?: string;
+  /**
+   * Start as a copy of this session, with its conversation: Claude Code reads its transcript and
+   * writes to the new session only (verified with 2.1.333, also while the original is in a turn).
+   */
+  forkFrom?: string;
+  /** Start without MCP servers: the turn has no tool that reaches Linear or another service, whatever the person's permission rules allow (T1). */
+  noMcp?: boolean;
 }
 
 /** Read-only control requests that report Claude Code's effective configuration. */

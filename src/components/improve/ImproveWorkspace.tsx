@@ -1,10 +1,11 @@
-import { Flag, GitCommitHorizontal, LoaderCircle, Paperclip, Plus, X } from 'lucide-react';
+import { Flag, GitCommitHorizontal, LoaderCircle, Paperclip, Plus, SquarePen, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useClock } from '../../lib/clock';
 import { KIND_LABEL, PROCESS_POINTS, SOURCE_LABEL, STATUS_LABEL, STATUSES, type Artifact, type Experiment, type Observation } from '../../../shared/system';
 import { toPayload } from '../../lib/attachments';
 import { relativeTime } from '../../lib/format';
 import { AttachmentList, usePendingFiles } from '../Attachments';
+import { newTicket } from '../../lib/newTicket';
 import {
   createExperiment,
   createObservation,
@@ -20,6 +21,7 @@ import {
   toast,
   useStore,
 } from '../../lib/store';
+import { CreatedTickets } from '../NewTicket';
 import { experimentState } from '../system/ArtifactInspector';
 import { ListPane } from '../Sidebar';
 
@@ -308,6 +310,13 @@ function ObservationDetail({ o }: { o: Observation }) {
       {o.status === 'closed' ? <AutoField label="Why it was closed" value={o.closedReason} placeholder="e.g. Isolated occurrence; no change to the system needed" onSave={top('closedReason')} rows={1} /> : null}
 
       <InvestigateWithFiles key={o.id} busy={busy} onInvestigate={(files) => void investigate(files)} />
+      <div className="flex">
+        <button className="secondary bordered tiny" onClick={() => newTicket({ source: { kind: 'observation', observationId: o.id }, from: `Observation: ${o.title}` })}>
+          <SquarePen size={12} /> Create ticket
+        </button>
+        <span className="small">If it turns out to be work on the product, not on how the work gets done.</span>
+        <CreatedTickets match={(s) => s.kind === 'observation' && s.observationId === o.id} />
+      </div>
 
       <section className="detail-section">
         <h2>Observation</h2>

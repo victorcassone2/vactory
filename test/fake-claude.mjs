@@ -60,13 +60,13 @@ if (flag('--session-id') && transcript && existsSync(transcript)) {
   process.stderr.write(`Error: Session ID ${sessionId} is already in use.\n`);
   process.exit(1);
 }
-function record(text, type = 'user') {
+function record(text, type = 'user', id) {
   if (!transcript) return;
   mkdirSync(transcriptDir, { recursive: true });
   // Like Claude Code, each entry records the folder and the branch checked out there at that moment
   // (no gitBranch outside a git repository).
   const gitBranch = tryGit('rev-parse', '--abbrev-ref', 'HEAD') ?? undefined;
-  const message = type === 'user' ? { role: 'user', content: text } : { role: 'assistant', content: [{ type: 'text', text }] };
+  const message = type === 'user' ? { role: 'user', content: text } : { role: 'assistant', id, content: [{ type: 'text', text }] };
   appendFileSync(transcript, JSON.stringify({ parentUuid: null, isSidechain: false, type, message, uuid: `${type[0]}${Date.now()}`, timestamp: new Date().toISOString(), cwd, gitBranch }) + '\n');
 }
 
@@ -158,6 +158,30 @@ async function turn(text) {
     finish();
     setTimeout(() => sys('background_tasks_changed', { tasks: [] }), 400);
     return;
+  }
+  if (text.includes('PUT_IN_DRAFTS')) {
+    // The create-ticket skill, asked for a draft in a session: the blocks, with text around them. TWO: two tickets. EXAMPLE: only the format, shown.
+    const blocks = (title, team = '') => `\`\`\`ticket-title\n${title}\n\`\`\`\n${team}\`\`\`\`ticket-body\n## Problem\nTwice.\n\n\`\`\`\nexport!\n\`\`\`\n\`\`\`\``;
+    const reply = text.includes('EXAMPLE')
+      ? `It looks like this:\n\`\`\`\`\`\n${blocks('An example')}\n\`\`\`\`\``
+      : `Here is the draft.\n\n${blocks('BE - Export writes its file twice', '```ticket-team\nOPS: the servers\n```\n')}${text.includes('TWO') ? `\n\n${blocks('Web - Says nothing')}` : ''}\n\nCheck the cause with:\n\`\`\`sh\nls\n\`\`\``;
+    const id = `msg_${sessionId.slice(0, 8)}_${Date.now()}`;
+    await streamText(id, reply);
+    record(reply, 'assistant', id);
+    return finish();
+  }
+  if (text.includes('```ticket-title')) {
+    // A ticket draft, following the answer contract; the body has its own code block. ANSWER:x chooses what is special about it.
+    if (process.env.FAKE_CLAUDE_LOG) appendFileSync(`${process.env.FAKE_CLAUDE_LOG}.drafts`, `${JSON.stringify(text)}\n`);
+    const special = /ANSWER:([\w-]+)/.exec(text)?.[1] ?? '';
+    const team = special.startsWith('team-') ? `\`\`\`ticket-team\n${special.slice(5)}: it is about\nthe servers\n\`\`\`\n` : '';
+    const body = '```ticket-body\n## Problem\nThe file is written twice.\n\n```rb\nexport!\n```\n\n## Desired outcome\nOnce.\n```';
+    if (special === 'prose') await streamText(mid, 'I would call it: the file is written twice.');
+    else if (special === 'permission') {
+      const r = await ask({ subtype: 'can_use_tool', tool_name: 'mcp__linear__save_issue', display_name: 'Linear', input: { title: 'x' }, tool_use_id: 'toolu_t', permission_suggestions: [] });
+      await streamText(mid, `\`\`\`ticket-title\n${r.behavior}\n\`\`\`\n${body}`);
+    } else await streamText(mid, `\`\`\`ticket-title\nBE - Export writes its file twice\n\`\`\`\n${team}${body}`);
+    return finish();
   }
   if (text.includes('```pr-title')) {
     // A pull request draft, following the answer contract; the body has its own code block.

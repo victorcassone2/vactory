@@ -2,12 +2,14 @@
  * What the person does with work in Review: run checks, record findings, send it back to Work, and
  * create the pull request. Each card says where its information comes from.
  */
-import { Archive, CornerUpLeft, Flag, LoaderCircle, Plus } from 'lucide-react';
+import { Archive, CornerUpLeft, Flag, LoaderCircle, Plus, SquarePen } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { checkIsStale, workSessionOf, type Check, type CheckReport, type Finding, type WorkChanges, type WorkItemListed, type WorkSessionRole } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
+import { newTicket } from '../../lib/newTicket';
 import { addFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, moveWork, reflectOnWork, runCheck, sendBack, setCheckVerdict, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { CreatedTickets } from '../NewTicket';
 import { canClose, canRemoveWorktree, canReopen, CloseWorkForm, removeItsWorktree, reopen } from '../CloseWork';
 import { Markdown } from '../Markdown';
 import { SessionLine, useSessionStatus } from '../SessionLine';
@@ -396,6 +398,10 @@ function FindingRow({ item, finding, onFix }: { item: WorkItemListed; finding: F
             Fix in Work
           </button>
         ) : null}
+        <CreatedTickets match={(s) => s.kind === 'finding' && s.workItemId === item.id && s.findingId === finding.id} />
+        <button className="link" title="A ticket of its own, for something real that does not belong in this pull request" onClick={() => newTicket({ source: { kind: 'finding', workItemId: item.id, findingId: finding.id }, from: `Finding: ${finding.text.trim().split('\n')[0].slice(0, 120)}` })}>
+          <SquarePen size={11} /> Create ticket
+        </button>
         {finding.observationId ? (
           <button className="link" onClick={() => goToObservation(finding.observationId!)}>
             <Flag size={11} /> In Improve

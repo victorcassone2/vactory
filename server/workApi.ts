@@ -21,7 +21,8 @@ import { baseBranchOf, changedFiles, checkoutListed, commits, defaultBase, diffF
 import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
 import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
-import { branchVsOrigin, PrActivityCache } from './monitor';
+import { branchVsOrigin } from './monitor';
+import type { PullRequests } from './pullRequests';
 import { hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
 import { checkPrompt, clip, learnEvidence, monitorPrompt, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
@@ -42,6 +43,7 @@ export interface WorkDeps {
   improve: ImproveStore;
   investigate: Investigator;
   github: GitHub;
+  prs: PullRequests;
   adapter: ClaudeCodeAdapter;
   afterMerge: AfterMerge;
 }
@@ -102,9 +104,9 @@ export async function reviewSkills(system: SystemService, manager: SessionManage
   return [...out.values()];
 }
 
-export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, adapter, afterMerge }: WorkDeps): Router {
+export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge }: WorkDeps): Router {
   const api = Router();
-  const prs = new PrActivityCache(github);
+  const { observePr, activityOf, chosenComments } = prs;
   const project = (req: Request) => store.getProject(String(req.params.projectId));
   const itemParam = (req: Request) => {
     const id = String(req.params.item);
@@ -590,26 +592,6 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     res.json({ sessionId: target.sessionId });
   });
 
-  /**
-   * What GitHub says about the pull request's state, observed (M6, I4): merged makes the work done, by
-   * GitHub; closed without merging puts work in Monitor back in Review, where a new pull request can be
-   * made or the work closed (B-D7). Nothing else moves it, and the ticket is not touched (B1). Every read of the pull request goes through here. A read
-   * that changes nothing is not a change to the work.
-   */
-  async function observePr(projectId: string, item: WorkItem, facts: Pick<PrFacts, 'state' | 'isDraft'>): Promise<WorkItem> {
-    const moves = (i: WorkItem) => (facts.state === 'merged' ? i.phase !== 'done' : facts.state === 'closed' && i.phase === 'pr');
-    const changed = moves(item) || item.pr?.state !== facts.state || item.pr?.draft !== facts.isDraft;
-    return work.update(
-      projectId,
-      item.id,
-      (i) => {
-        i.pr = { ...i.pr!, state: facts.state, draft: facts.isDraft, readAt: new Date().toISOString() };
-        if (moves(i)) movePhase(i, facts.state === 'merged' ? 'done' : 'review', 'github', facts.state === 'merged' ? 'Pull request merged' : `Pull request${i.pr.number ? ` #${i.pr.number}` : ''} closed without merging`);
-      },
-      { touch: changed },
-    );
-  }
-
   /** What GitHub says about the pull request now. */
   api.post('/projects/:projectId/work/:item/pr/refresh', async (req, res) => {
     const p = project(req);
@@ -621,29 +603,6 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   });
 
   // ---------------------------------------------------------------- Monitor: the pull request's review comments
-
-  /**
-   * The pull request's comments, reviews and threads as GitHub returned them (M1), at most a minute
-   * old unless `refresh`, and the commits origin does not have yet. A read that asked GitHub also
-   * observes the pull request's state (M6).
-   */
-  async function activityOf(p: Project, item: WorkItem, refresh = false): Promise<{ activity: PrActivity; item: WorkItem }> {
-    if (!item.pr?.url) throw conflict('This work has no pull request yet.');
-    const root = await itemRoot(p, item);
-    const r = await prs.read(item.pr.url, root ?? p.path, refresh).catch((err: Error) => {
-      throw conflict(`GitHub did not answer about this pull request: ${err.message}`);
-    });
-    const counted = root ? await branchVsOrigin(root, item.pr.branch).catch(() => null) : null;
-    return { activity: { ...r.read, unpushed: counted?.ahead ?? null }, item: r.fresh ? await observePr(p.id, item, r.read.pr) : item };
-  }
-
-  /** The comments the person chose, in GitHub's order, from the last read (M4): an id that read did not return is refused. */
-  async function chosenComments(p: Project, item: WorkItem, ids: string[]) {
-    const read = await activityOf(p, item);
-    const unknown = ids.filter((x) => !read.activity.comments.some((c) => c.id === x));
-    if (unknown.length) throw badRequest(`GitHub did not return ${unknown.length === 1 ? 'this comment' : 'these comments'} at the last read: ${unknown.join(', ')}. Refresh and choose again.`);
-    return { ...read, comments: read.activity.comments.filter((c) => ids.includes(c.id)) };
-  }
 
   /** Records which comments went to which session (M1: ids and times only, never their text). */
   function recordUse(projectId: string, id: string, ids: string[], use: { sessionId: string; purpose: 'address' | 'learn'; observationId?: string }) {

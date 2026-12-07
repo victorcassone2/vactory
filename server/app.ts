@@ -14,6 +14,8 @@ import { GitHub } from './github';
 import { AfterMerge, type SettleTiming } from './board';
 import { ImproveStore } from './improve';
 import { LinearClient } from './linearClient';
+import { createNewTicketsApi, keepReplyDrafts } from './newTicketsApi';
+import { pullRequests } from './pullRequests';
 import { KeychainSecret, type SecretStore } from './secrets';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
@@ -30,8 +32,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 const smallJson = express.json({ limit: '1mb' });
 const largeJson = express.json({ limit: '45mb' }); // ATTACHMENT_LIMITS.totalBytes as base64, plus text
-/** Routes that carry files: messages, starting work and investigating (attachments), and images uploaded to Linear. */
-const LARGE_ROUTES = [/^\/sessions\/[^/]+\/messages$/, /^\/projects\/[^/]+\/tickets\/[^/]+\/work$/, /^\/projects\/[^/]+\/improve\/observations\/[^/]+\/investigate$/, /^\/tickets\/uploads$/];
+/** Routes that carry files: messages, starting work, drafting a ticket and investigating (attachments), and files uploaded to Linear. And a draft, which is kept whatever was pasted into it. */
+const LARGE_ROUTES = [/^\/projects\/[^/]+\/ticket-drafts$/, /^\/sessions\/[^/]+\/messages$/, /^\/projects\/[^/]+\/tickets\/[^/]+\/work$/, /^\/projects\/[^/]+\/tickets\/draft$/, /^\/projects\/[^/]+\/improve\/observations\/[^/]+\/investigate$/, /^\/tickets\/uploads$/];
 
 export interface FactoryOptions {
   port: number;
@@ -76,6 +78,10 @@ export async function createFactory(o: FactoryOptions) {
   const tickets = new TicketStore(o.home);
   const work = new WorkStore(o.home, tickets);
   const linear = new LinearClient(o.linear?.secret ?? new KeychainSecret('Vactory Linear API key', 'linear'), o.linear?.fetch);
+  linear.onRead = async (read) => {
+    const titles = new Map(read.map((t) => [t.id, t.title]));
+    await Promise.all(store.listProjects().flatMap((p) => [work.followTitles(p.id, titles), tickets.followTitles(p.id, titles)]));
+  };
   const system = new SystemService();
   const adapter = o.adapter ?? new StreamJsonAdapter();
   const manager: SessionManager = new SessionManager(adapter, {
@@ -84,7 +90,9 @@ export async function createFactory(o: FactoryOptions) {
     externalEvents: (id) => jsonl.eventsFor(id),
     formerWorktrees: (projectId) => work.worktrees(projectId),
     defaultPermissionMode: () => store.getPreferences().defaultPermissionMode ?? undefined,
+    onReply: (p, sessionId, messageId, text) => void keepReplyDrafts({ manager, tickets }, p, sessionId, messageId, text).catch((err: Error) => console.warn(`[factory] a ticket draft in a session could not be kept: ${err.message}`)),
   });
+  tickets.onDrafts = () => manager.announce({ type: 'drafts' });
   // An observation from a finding in Review, or from review comments on a pull request, is investigated with the work it was found in.
   const investigate = makeInvestigator({
     manager,
@@ -102,6 +110,8 @@ export async function createFactory(o: FactoryOptions) {
   );
   await jsonl.start();
 
+  const github = new GitHub(o.gh);
+  const prs = pullRequests(work, github);
   const app = express();
   app.disable('x-powered-by');
   const server: Server = createServer(app);
@@ -113,7 +123,8 @@ export async function createFactory(o: FactoryOptions) {
     (req: express.Request, res: express.Response, next: express.NextFunction) => (LARGE_ROUTES.some((r) => r.test(req.path)) ? largeJson : smallJson)(req, res, next),
     createSystemApi({ store, manager, improve, adapter, system, investigate }),
     createTicketsApi({ store, manager, linear, tickets, system, work }),
-    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github: new GitHub(o.gh), adapter, afterMerge }),
+    createNewTicketsApi({ store, manager, linear, tickets, system, work, improve, prs, adapter }),
+    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge }),
     createApi({ store, manager, improve, work, tickets, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).

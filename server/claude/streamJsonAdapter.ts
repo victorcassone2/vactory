@@ -26,6 +26,7 @@ import {
   type PermissionMode,
   type StartOptions,
 } from './adapter';
+import { SESSION_ID_RE } from './transcripts';
 import { mainContextWindow, normalizeAssistantContent, normalizeUserContent, usageEvent } from './normalize';
 
 /**
@@ -70,6 +71,10 @@ export function buildArgs(o: StartOptions): string[] {
     '--include-partial-messages',
     '--permission-prompt-tool', 'stdio',
   ];
+  if (o.forkFrom !== undefined) {
+    if (o.resume || !SESSION_ID_RE.test(o.forkFrom)) throw new Error(`Invalid session to copy: ${o.forkFrom}`);
+    args.push('--resume', o.forkFrom, '--fork-session');
+  }
   args.push(o.resume ? '--resume' : '--session-id', o.sessionId);
   // Resuming from the main checkout re-enters the session's worktree (verified with 2.1.333).
   if (o.worktree !== undefined && !o.resume) {
@@ -77,6 +82,7 @@ export function buildArgs(o: StartOptions): string[] {
     args.push('--worktree', o.worktree);
   }
   if (o.ephemeral) args.push('--no-session-persistence');
+  if (o.noMcp) args.push('--strict-mcp-config'); // with no --mcp-config: none at all
   if (o.permissionMode) {
     if (!(ALLOWED_PERMISSION_MODES as readonly string[]).includes(o.permissionMode)) {
       throw new Error(`Permission mode not allowed: ${o.permissionMode}`);

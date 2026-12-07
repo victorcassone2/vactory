@@ -29,6 +29,11 @@ export function launches(logFile: string): Array<{ pid: number; args: string[]; 
   }
 }
 
+/** The messages that asked the stand-in for a ticket draft, oldest first. */
+export function draftPrompts(logFile: string): string[] {
+  return readFileSync(`${logFile}.drafts`, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+}
+
 /** Runs git in `cwd` (tests only). */
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -65,6 +70,7 @@ export function apiClient(port: number, token: () => string) {
         { host: '127.0.0.1', port, path: `/api${path}`, method: opts.method ?? 'GET', headers: { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}`, 'x-factory-token': token(), ...(data ? { 'content-type': 'application/json' } : {}) } },
         (res) => {
           let t = '';
+          res.setEncoding('utf8');
           res.on('data', (c) => (t += c));
           res.on('end', () => resolve({ status: res.statusCode ?? 0, body: t ? JSON.parse(t) : null }));
         },

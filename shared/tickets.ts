@@ -19,6 +19,10 @@ export interface TicketTeam {
   /** "ENG": what the team's identifiers start with. */
   key: string;
   name: string;
+  /** What the team says it does, if it says. */
+  description?: string;
+  /** It keeps its tickets but takes no new ones. */
+  retired?: true;
 }
 
 export interface TicketSummary {
@@ -35,6 +39,9 @@ export interface TicketSummary {
   project: { name: string } | null;
   labels: { name: string; color: string }[];
   updatedAt: string;
+  createdAt: string;
+  /** Who created it, by id; null when nobody did (an integration). */
+  creatorId: string | null;
 }
 
 export interface TicketDetail extends TicketSummary {
@@ -42,7 +49,6 @@ export interface TicketDetail extends TicketSummary {
   description: string;
   /** The git branch name Linear suggests (e.g. "victor/eng-123-fix-rounding"); its identifier links a pull request to the ticket. */
   branchName?: string;
-  createdAt: string;
   creator: string | null;
   estimate: number | null;
   dueDate: string | null;
@@ -79,12 +85,26 @@ export interface TicketGroup {
   tickets: TicketSummary[];
 }
 
-/** The list by status: what needs doing (Todo, then In Progress), and the rest, each group keeping the list's order. */
-export function groupTickets(tickets: TicketSummary[]): { first: TicketGroup[]; rest: TicketGroup[] } {
+/** How long a ticket the person created is listed as new. */
+const NEW_FOR = 7 * 24 * 3600_000;
+const NOT_STARTED = ['triage', 'backlog', 'unstarted'];
+
+/**
+ * The list by status: what needs doing (Todo, then In Progress), and the rest, each group keeping the
+ * list's order. A team's new tickets often start in Triage or Backlog, which are in the rest: ones `me`
+ * created this week come first of all, as New, until work on them starts or they are in Todo.
+ */
+export function groupTickets(tickets: TicketSummary[], me?: string, now = Date.now()): { first: TicketGroup[]; rest: TicketGroup[] } {
   const groups = new Map<string, TicketGroup & { type: string }>();
+  const fresh: TicketSummary[] = [];
   for (const t of tickets) {
     const name = t.state.name.trim();
-    const key = TO_DO.find((g) => g.names.some((n) => n.toLowerCase() === name.toLowerCase()))?.key ?? name.toLowerCase();
+    const toDo = TO_DO.find((g) => g.names.some((n) => n.toLowerCase() === name.toLowerCase()))?.key;
+    if (!toDo && me && t.creatorId === me && NOT_STARTED.includes(t.state.type) && now - Date.parse(t.createdAt) < NEW_FOR) {
+      fresh.push(t);
+      continue;
+    }
+    const key = toDo ?? name.toLowerCase();
     const g = groups.get(key) ?? { key, name, color: t.state.color, type: t.state.type, tickets: [] };
     g.tickets.push(t);
     groups.set(key, g);
@@ -92,7 +112,7 @@ export function groupTickets(tickets: TicketSummary[]): { first: TicketGroup[]; 
   const rank = (type: string) => (REST_ORDER.includes(type) ? REST_ORDER.indexOf(type) : REST_ORDER.length);
   const plain = ({ key, name, color, tickets: list }: TicketGroup): TicketGroup => ({ key, name, color, tickets: list });
   return {
-    first: TO_DO.flatMap((g) => groups.get(g.key) ?? []).map(plain),
+    first: [...(fresh.length ? [{ key: 'new', name: 'New', color: 'var(--blue)', tickets: fresh }] : []), ...TO_DO.flatMap((g) => groups.get(g.key) ?? []).map(plain)],
     rest: [...groups.values()].filter((g) => !TO_DO.some((x) => x.key === g.key)).sort((a, b) => rank(a.type) - rank(b.type) || a.name.localeCompare(b.name)).map(plain),
   };
 }
@@ -125,6 +145,38 @@ export interface TicketSessionLink {
   skill?: string;
   createdAt: string;
 }
+
+/** The skill that says how to write a ticket. Vactory's Generate runs it, and the person can in any session. */
+export const CREATE_SKILL = 'create-ticket';
+
+/** What a new ticket is about, when it does not start from nothing. */
+export type TicketSource =
+  /** `reply`: Claude wrote the draft in this reply of the session (replyRef in newTicketDraft.ts). */
+  | { kind: 'session'; sessionId: string; reply?: string }
+  | { kind: 'finding'; workItemId: string; findingId: string }
+  | { kind: 'comments'; workItemId: string; commentIds: string[] }
+  | { kind: 'observation'; observationId: string };
+
+/** A ticket created in Vactory from something in this project. The ticket itself is in Linear. */
+export interface CreatedTicket {
+  ticketId: string;
+  identifier: string;
+  source: TicketSource;
+  createdAt: string;
+}
+
+/** What the New ticket form needs to know before it can be filled in. */
+export interface NewTicketOptions {
+  /** The teams that take new tickets. */
+  teams: TicketTeam[];
+  /** The key of the team most of the person's own tickets are in, when asked for. */
+  usual?: string;
+  /** Whether the create-ticket skill can run in this project. */
+  canGenerate: boolean;
+}
+
+/** Claude's draft. `raw`: it did not answer in the expected form. `team`: one it thinks fits better than the form's, for the person to decide. */
+export type TicketDraft = { title: string; description: string; team?: { key: string; name: string; reason: string } } | { raw: string };
 
 /** A skill or command the person can start with /name. */
 export interface TicketSkill {

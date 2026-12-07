@@ -248,11 +248,17 @@ describe('Tickets API', () => {
     expect((await call('/tickets/ENG-43/assign', { method: 'POST' })).body.assignee).toEqual({ id: 'user-me', name: 'Me Myself' });
   });
 
-  it('uploads images to Linear (larger than ordinary requests may be), checking what they are', async () => {
+  it('uploads images, PDFs and text to Linear (larger than ordinary requests may be), checking what they are', async () => {
     const big = Buffer.concat([TINY_PNG, Buffer.alloc(2 * 1024 * 1024)]);
     const r = await call('/tickets/uploads', { method: 'POST', body: { name: 'big.png', mediaType: 'image/png', data: big.toString('base64') } });
     expect(r.status).toBe(200);
     expect(r.body.url).toMatch(/^https:\/\/uploads\.linear\.app\//);
+    const upload = (name: string, mediaType: string, b: Buffer) => call('/tickets/uploads', { method: 'POST', body: { name, mediaType, data: b.toString('base64') } });
+    for (const [name, type, bytes] of [['spec.pdf', 'application/pdf', '%PDF-1.7 …'], ['worker.log', 'text/plain', 'naïve\n']] as const) {
+      expect((await upload(name, type, Buffer.from(bytes))).body.url).toContain(name);
+      expect(linear.state.puts.at(-1)).toMatchObject({ headers: { 'content-type': type }, bytes: Buffer.from(bytes) });
+    }
+    for (const [name, type, b] of [['x.pdf', 'application/pdf', Buffer.from('not a pdf')], ['x.log', 'text/plain', Buffer.from([0xff, 0xfe, 0x00])], ['nul.txt', 'text/plain', Buffer.from('a\0b')], ['x.zip', 'application/zip', Buffer.from('PK')]] as const) expect((await upload(name, type, b)).status).toBe(400);
     const fake = await call('/tickets/uploads', { method: 'POST', body: { name: 'fake.png', mediaType: 'image/png', data: Buffer.from('not a png').toString('base64') } });
     expect(fake.status).toBe(400);
     expect((await call('/tickets/image?url=https%3A%2F%2Fexample.com%2Fx.png')).status).toBe(403);

@@ -9,8 +9,10 @@ import { attentionOf, deriveStatus, isLive } from '../../shared/session';
 import { inReview, PHASE_LABEL, type WorkSessionRole } from '../../shared/work';
 import { api } from '../lib/api';
 import { sessionTitle } from '../lib/format';
+import { newTicket } from '../lib/newTicket';
 import { openTicket, openWork, presentStatus, toast, useStore } from '../lib/store';
 import { canClose, canRemoveWorktree, canReopen, CloseWorkForm, removeItsWorktree, reopen } from './CloseWork';
+import { CreatedTickets } from './NewTicket';
 import { flag } from './Observation';
 import { WorkTicketStatus } from './TicketStatus';
 
@@ -47,6 +49,7 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
         </button>
       ) : null}
       <WorkTicketStatus ticket={item?.ticket ?? (ticket ? { id: ticket.ticketId } : undefined)} refresh={state.lastTurn?.ts} />
+      <CreatedTickets match={(s) => s.kind === 'session' && s.sessionId === sessionId} />
       <span className="spacer" />
       {/* Quiet while things are normal (running, done); shown when the session needs you. */}
       {p.tone === 'amber' || p.tone === 'red' ? <span className={`tag ${p.tone}`}>{p.label}</span> : null}
@@ -86,6 +89,12 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
               </li>
             ) : null}
             {item && (canClose(item) || canReopen(item) || canRemoveWorktree(item)) ? <li className="menu-separator" role="separator" /> : null}
+            <li>
+              <button role="menuitem" disabled={!state.items.length} onClick={() => (setMenu(false), newTicket({ source: { kind: 'session', sessionId }, from: `Session “${title}”` }))}>
+                <span>Create ticket…</span>
+                <span className="menu-hint">From this session, which goes on undisturbed</span>
+              </button>
+            </li>
             <li>
               <button role="menuitem" onClick={() => (setMenu(false), flag({ kind: 'session', id: sessionId, label: title }))}>
                 Flag observation…

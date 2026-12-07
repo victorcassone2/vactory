@@ -237,6 +237,18 @@ describe('the ticket list by status', () => {
     expect(shape(g.rest)).toEqual([['Blocked', ['8']], ['Triage', ['7']], ['Backlog', ['5']], ['In Review', ['4']], ['QA', ['1']]]);
   });
 
+  it('lists a ticket I created first, whatever status its team starts tickets in, until work starts or a week has passed', () => {
+    const now = Date.parse('2026-12-07T12:00:00Z');
+    const days = (n: number) => new Date(now - n * 24 * 3600_000).toISOString();
+    const mine = (id: number, name: string, type: string, age = 0) => ({ ...t(id, name, type), creatorId: 'user-me', createdAt: days(age) });
+    const list = [mine(1, 'Triage', 'triage'), mine(2, 'Backlog', 'backlog', 6), mine(3, 'Todo', 'unstarted'), mine(4, 'QA', 'started'), mine(5, 'Triage', 'triage', 8), { ...t(6, 'Triage', 'triage'), creatorId: 'user-x', createdAt: days(0) }];
+    const g = groupTickets(list, 'user-me', now);
+    expect(shape(g.first)).toEqual([['New', ['1', '2']], ['Todo', ['3']]]);
+    expect(shape(g.rest)).toEqual([['Triage', ['5', '6']], ['QA', ['4']]]);
+    // Not known yet who I am: nothing is called new.
+    expect(shape(groupTickets(list, undefined, now).first)).toEqual([['Todo', ['3']]]);
+  });
+
   it('groups teams’ own statuses of the same name together', () => {
     expect(shape(groupTickets([t(1, 'Todo', 'unstarted', 'ENG'), t(2, 'To Do', 'unstarted', 'WEB'), t(3, 'todo', 'unstarted', 'OPS')]).first)).toEqual([['Todo', ['1', '2', '3']]]);
   });

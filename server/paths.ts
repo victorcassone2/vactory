@@ -26,6 +26,9 @@ export async function resolveInside(root: string, p: string): Promise<string> {
   return real;
 }
 
+/** The folder, if it exists on disk now (git's list of worktrees is cached, and one can be removed at any time); else the other one. */
+export const folderOr = (path: string, other: string) => stat(path).then((s) => (s.isDirectory() ? path : other), () => other);
+
 /** Validates a directory the person wants to register as a project. Returns its real path. */
 export async function validateProjectDir(input: string): Promise<string> {
   if (typeof input !== 'string' || !input.trim() || input.includes('\0')) throw badRequest('Enter a folder path.');

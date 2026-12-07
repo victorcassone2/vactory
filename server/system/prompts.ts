@@ -4,6 +4,7 @@
  * person approves a plan through Claude Code's normal permission flow.
  */
 import type { Experiment, Observation } from '../improve';
+import { inert } from '../reviewPrompts';
 import type { Artifact } from './discovery';
 import type { ArtifactDetail } from './detail';
 
@@ -26,7 +27,7 @@ function describe(a: Artifact): string {
 function observationText(o: Observation, n = 1500): string {
   const i = o.investigation;
   return [
-    `### ${o.title}`,
+    `### ${inert(o.title)}`, // Learn takes it from a review comment
     `Status: ${o.status}. Source: ${o.source}${o.detectedIn ? `. Detected during: ${o.detectedIn}` : ''}.`,
     o.description && `Description: ${clip(o.description, n)}`,
     o.evidence && `Evidence: ${clip(o.evidence, n)}`,

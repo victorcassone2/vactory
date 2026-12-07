@@ -4,9 +4,9 @@
  */
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { IMAGE_TYPES } from '../shared/attachments';
+import { UPLOAD_TYPES } from '../shared/attachments';
 import type { TicketSessionLink, TicketSkill } from '../shared/tickets';
-import { AttachmentsInput, checkAttachments, sniffImage } from './attachments';
+import { AttachmentsInput, checkAttachments, isType } from './attachments';
 import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
 import { followWork } from './board';
 import { badRequest, parseBody as body } from './errors';
@@ -33,7 +33,13 @@ export const SKILL_NAME = z.string().regex(/^[\w:.-]{1,100}$/, 'Invalid skill na
 /** A status's id in Linear. */
 export const STATE_ID = z.string().regex(/^[\w-]{1,64}$/, 'Invalid status');
 
-const UploadInput = z.object({ name: z.string().trim().min(1).max(255), mediaType: z.enum(IMAGE_TYPES), data: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/, 'Not base64') }).strict();
+/** "ENG". */
+export const TEAM_KEY = z.string().regex(/^[A-Za-z0-9]{1,20}$/, 'Invalid team');
+
+/** One line. Linear has its own limit, and says so. */
+export const TICKET_TITLE = z.string().max(1000).transform((s) => s.replace(/\s+/g, ' ').trim()).pipe(z.string().min(1, 'Write a title'));
+
+const UploadInput = z.object({ name: z.string().trim().min(1).max(255), mediaType: z.enum(UPLOAD_TYPES), data: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/, 'Not base64') }).strict();
 
 const WorkInput = z
   .object({
@@ -104,11 +110,20 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     res.json(await linear.teams());
   });
 
+  const teamParam = (req: Request) => {
+    const key = TEAM_KEY.safeParse(req.params.key);
+    if (!key.success) throw badRequest('Invalid team');
+    return key.data;
+  };
+
   /** A team's statuses, in the order of its board. */
   api.get('/linear/teams/:key/states', async (req, res) => {
-    const key = String(req.params.key);
-    if (!/^[A-Za-z0-9]{1,20}$/.test(key)) throw badRequest('Invalid team');
-    res.json(await linear.states(key));
+    res.json(await linear.states(teamParam(req)));
+  });
+
+  /** A team's projects that are not finished. */
+  api.get('/linear/teams/:key/projects', async (req, res) => {
+    res.json(await linear.projects(teamParam(req)));
   });
 
   api.get('/tickets', async (req, res) => {
@@ -125,7 +140,7 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     const { name, mediaType, data } = body(UploadInput, req);
     const bytes = Buffer.from(data, 'base64');
     if (bytes.length > MAX_IMAGE_BYTES) throw badRequest(`${name} is larger than ${MAX_IMAGE_BYTES / 1024 / 1024} MB`);
-    if (sniffImage(bytes) !== mediaType) throw badRequest(`${name} is not a valid ${mediaType} file`);
+    if (!isType(bytes, mediaType)) throw badRequest(`${name} is not a valid ${mediaType} file`);
     res.json({ url: await linear.upload(name, mediaType, bytes) });
   });
 
@@ -133,9 +148,10 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     res.json(await linear.issue(ticketParam(req)));
   });
 
+  /** One field at a time, each saved only on top of the version it was edited from. */
   api.patch('/tickets/:ticket', async (req, res) => {
-    const { description, base } = body(z.object({ description: z.string().max(200_000), base: z.string().max(200_000) }).strict(), req);
-    res.json(await linear.updateDescription(ticketParam(req), description, base));
+    const input = body(z.union([z.object({ title: TICKET_TITLE, base: z.string().max(2000) }).strict(), z.object({ description: z.string().max(200_000), base: z.string().max(200_000) }).strict()]), req);
+    res.json(await ('title' in input ? linear.updateTitle(ticketParam(req), input.title, input.base) : linear.updateDescription(ticketParam(req), input.description, input.base)));
   });
 
   api.post('/tickets/:ticket/assign', async (req, res) => {
@@ -185,14 +201,16 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     const attachments = checkAttachments(input.attachments);
     const t = await linear.issue(ticketParam(req));
     const items = await work.list(p.id);
-    // More work on the same ticket continues in its worktree, unless that work is done.
+    // More work on the same ticket continues where its open work is, found by the ticket: its title may have changed (T6).
+    const open = items.filter((i) => i.phase !== 'done' && i.ticket?.id === t.id).map((i) => i.checkout);
+    const openWorktree = open.find((c) => c.kind === 'worktree')?.name;
+    const fresh = ticketWorktreeName(t.identifier, t.title);
     const wt =
       input.checkout === 'worktree'
-        ? await newWorktreeCheckout(p.path, ticketWorktreeName(t.identifier, t.title), (name) => !items.some((i) => i.phase === 'done' && i.checkout.kind === 'worktree' && i.checkout.name === name))
+        ? await newWorktreeCheckout(p.path, openWorktree ?? fresh, (name) => name === openWorktree || !items.some((i) => i.phase === 'done' && i.checkout.kind === 'worktree' && i.checkout.name === name))
         : null;
     // In the project's folder, the work goes on its own branch: the one its open item already has, else Linear's name for it.
-    const open = items.find((i) => i.phase !== 'done' && i.checkout.kind === 'main' && i.ticket?.id === t.id);
-    const branch = wt ? undefined : await folderBranch(p.path, (open?.checkout.kind === 'main' && open.checkout.branch) || t.branchName || ticketWorktreeName(t.identifier, t.title));
+    const branch = wt ? undefined : await folderBranch(p.path, open.find((c) => c.kind === 'main')?.branch || t.branchName || fresh);
     const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length), branch), input.mode, attachments, { worktree: wt?.name });
     const ticket = { id: t.id, identifier: t.identifier, title: t.title, url: t.url, ...(t.branchName ? { branchName: t.branchName } : {}) };
     // One open item per worktree; in the project's folder, one open item per ticket.

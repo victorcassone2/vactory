@@ -50,6 +50,8 @@ const ticket = (id: string, identifier: string): TicketSummary => ({
   project: null,
   labels: [],
   updatedAt: ago(0),
+  createdAt: ago(600),
+  creatorId: null,
 });
 
 describe('Now: needs you, running, new', () => {

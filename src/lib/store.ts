@@ -8,7 +8,8 @@ import type { CheckoutStatus, ServerMessage, SessionKind, SessionListItem } from
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
 import type { BoardResult } from '../../shared/board';
-import type { LinearConnection, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
+import type { NewTicketDraft } from '../../shared/newTicketDraft';
+import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
 import { inReview, isNewComment, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
@@ -73,7 +74,7 @@ export interface AppState {
   inspectorOpen: boolean;
   inspectorWidth: number;
   inspectorTab: InspectorTab;
-  toast: { text: string; tone: 'info' | 'error' } | null;
+  toast: { text: string; tone: 'info' | 'error'; action?: { label: string; run: () => void } } | null;
   /** Bumped when an observation is saved, so views listing them refresh. */
   observationsVersion: number;
   /** Tool call to reveal in the Activity view. */
@@ -152,10 +153,25 @@ export interface AppState {
     mine: number | null;
     /** The identifier of the ticket on screen. */
     selected: string | null;
+    /** The Drafts screen is shown instead of a ticket. */
+    drafts: boolean;
     /** Sessions started from tickets in this project. */
     links: TicketSessionLink[];
     /** Skills the person can start in this project. */
     skills: TicketSkill[];
+    /** Tickets created from something in this project, newest first. */
+    created: CreatedTicket[];
+  };
+  /** New ticket (src/lib/newTicket.ts): the drafts by what they are about, and the one the form shows. */
+  newTicket: {
+    open: string | null;
+    drafts: Record<string, NewTicketDraft>;
+    /** By the draft's id. */
+    generating: Record<string, boolean>;
+    /** Teams and whether Generate can be used; null until read. */
+    options: NewTicketOptions | null;
+    /** Why a ticket cannot be created now. */
+    error: string | null;
   };
   /** Skills offered to refine a ticket (a preference); null: suggested from their descriptions. */
   ticketSkills: string[] | null;
@@ -183,6 +199,9 @@ export interface AppState {
     hidden: Record<string, string[]>;
   };
 }
+
+/** In the URL in place of a ticket (no identifier looks like it). */
+const DRAFTS_SEGMENT = 'drafts';
 
 let state: AppState = {
   ready: false,
@@ -221,7 +240,8 @@ let state: AppState = {
   overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
   system: { inventory: null, effective: null, liveSession: null, loading: false, error: null, selection: null, artifactId: null, version: 0 },
   improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
-  tickets: { connection: null, scope: 'mine', team: '', query: '', teams: null, list: [], more: false, moreToDo: false, states: {}, read: {}, loading: false, loaded: false, error: null, mine: null, selected: null, links: [], skills: [] },
+  tickets: { connection: null, scope: 'mine', team: '', query: '', teams: null, list: [], more: false, moreToDo: false, states: {}, read: {}, loading: false, loaded: false, error: null, mine: null, selected: null, drafts: false, links: [], skills: [], created: [] },
+  newTicket: { open: null, drafts: {}, generating: {}, options: null, error: null },
   ticketSkills: null,
   worktrees: null,
   work: { items: [], loaded: false, error: null, selected: null },
@@ -318,10 +338,11 @@ export function useStore<T>(selector: (s: AppState) => T): T {
 }
 
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
-export function toast(text: string, tone: 'info' | 'error' = 'info') {
-  setState({ toast: { text, tone } });
+/** `action`: something to do about it, offered for longer. */
+export function toast(text: string, tone: 'info' | 'error' = 'info', action?: { label: string; run: () => void }) {
+  setState({ toast: { text, tone, ...(action ? { action } : {}) } });
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => setState({ toast: null }), tone === 'error' ? 6000 : 2900);
+  toastTimer = setTimeout(() => setState({ toast: null }), action ? 8000 : tone === 'error' ? 6000 : 2900);
 }
 
 // ------------------------------------------------------------------ connection
@@ -350,8 +371,16 @@ function refreshSessionsSoon() {
   }, 800);
 }
 
+let draftsChanged: (() => void) | null = null;
+/** Called when the drafts of new tickets may have changed: one was, or this page was not connected. */
+export function onDrafts(fn: () => void) {
+  draftsChanged = fn;
+}
+
 function onMessage(m: ServerMessage) {
   switch (m.type) {
+    case 'drafts':
+      return draftsChanged?.();
     case 'snapshot': {
       const prev = state.sessionStates[m.sessionId];
       setState((s) => ({ sessionStates: { ...s.sessionStates, [m.sessionId]: m.state }, sessionErrors: omit(s.sessionErrors, m.sessionId) }));
@@ -407,6 +436,7 @@ function connect() {
     void refreshSkills();
     void loadWorktreeSupport();
     void loadWork();
+    draftsChanged?.();
   };
   ws.onmessage = (e) => onMessage(JSON.parse(e.data));
   ws.onclose = () => {
@@ -496,7 +526,7 @@ function applyHash() {
   if (h.projectId !== state.projectId) selectProject(h.projectId);
   if (h.workspace === 'work' && h.a === 'tickets') {
     setSidebar({ workList: 'tickets' });
-    setTickets({ selected: h.b });
+    setTickets(h.b === DRAFTS_SEGMENT ? { selected: null, drafts: true } : { selected: h.b, drafts: false });
   } else if (h.workspace === 'work' && (h.a === 'review' || h.a === 'monitor')) {
     setSidebar({ workList: h.a });
     setWork({ selected: h.b });
@@ -594,7 +624,7 @@ export function selectProject(projectId: string) {
     system: { ...s.system, inventory: null, effective: null, selection: null, artifactId: null, error: null },
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
-    tickets: { ...s.tickets, links: [], skills: [] },
+    tickets: { ...s.tickets, links: [], skills: [], created: [] },
     work: { items: [], loaded: false, error: null, selected: null },
     monitor: { ...s.monitor, activity: {}, errors: {} },
     overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
@@ -709,7 +739,7 @@ export function writeHash() {
       : s.workspace === 'improve'
         ? `#improve/${s.projectId}${seg(s.improve.selectedId)}`
         : s.workList === 'tickets'
-          ? `#work/${s.projectId}/tickets${seg(s.tickets.selected)}`
+          ? `#work/${s.projectId}/tickets${seg(s.tickets.drafts ? DRAFTS_SEGMENT : s.tickets.selected)}`
           : s.workList === 'review' || s.workList === 'monitor'
             ? `#work/${s.projectId}/${s.workList}${seg(s.work.selected)}`
             : `#work/${s.projectId}${seg(s.activeSessionId)}`;
@@ -894,6 +924,7 @@ export async function loadTickets() {
     const r = await api<TicketList>(`/tickets?scope=${scope}&team=${encodeURIComponent(team)}&q=${encodeURIComponent(query.trim())}`);
     if (n !== ticketsRequest) return;
     setTickets({ list: r.tickets, more: r.more, moreToDo: !!r.moreToDo, loading: false, loaded: true, error: null, ...(scope === 'mine' && !team && !query.trim() ? { mine: r.tickets.length } : {}) });
+    followTitles(r.tickets);
   } catch (err) {
     if (n !== ticketsRequest) return;
     setTickets({ loading: false, error: (err as Error).message });
@@ -904,7 +935,20 @@ export async function loadTickets() {
 
 export function setTicketFilter(patch: Partial<Pick<AppState['tickets'], 'scope' | 'team' | 'query'>>) {
   setTickets(patch);
-  void loadTickets();
+  return loadTickets();
+}
+
+/**
+ * A ticket just created is in the list. What would hide it (the scope, another team, a search) is changed,
+ * and it is added if Linear's list does not have it yet.
+ */
+export async function listCreated(t: TicketDetail) {
+  const { team, connection } = state.tickets;
+  const wanted: TicketScope = t.assignee && t.assignee.id === connection?.viewer?.id ? 'mine' : 'unassigned';
+  await setTicketFilter({ scope: wanted, team: team === t.team.key ? team : '', query: '' });
+  const now = state.tickets;
+  const same = now.scope === wanted && !now.query && (!now.team || now.team === t.team.key);
+  if (same && !now.list.some((x) => x.id === t.id)) setTickets({ list: [pickSummary(t), ...now.list], ...(wanted === 'mine' && !now.team && now.mine !== null ? { mine: now.mine + 1 } : {}) });
 }
 
 /** The teams to filter by. If they cannot be read, the list still works without the filter; Refresh asks again. */
@@ -917,19 +961,44 @@ export async function loadTicketTeams() {
 }
 
 export function selectTicket(identifier: string | null) {
-  setTickets({ selected: identifier });
+  setTickets({ selected: identifier, drafts: false });
   writeHash();
+}
+
+/** Tickets started and not created yet, in Work's Tickets. */
+export function showDrafts() {
+  setTickets({ selected: null, drafts: true });
+  showList('tickets');
 }
 
 /** Shows a ticket in Work's Tickets list, e.g. from a session started from it. */
 export function openTicket(identifier: string) {
-  setTickets({ selected: identifier });
+  setTickets({ selected: identifier, drafts: false });
   showList('tickets');
 }
 
 /** Keeps the list row, and what work screens show of the ticket, in step with a ticket just read or changed. */
 export function upsertTicket(t: TicketDetail) {
-  setState((s) => ({ tickets: { ...s.tickets, read: { ...s.tickets.read, [t.id]: t }, list: s.tickets.list.map((x) => (x.id === t.id ? { ...x, ...pickSummary(t) } : x)) } }));
+  const inList = (list: TicketSummary[]) => list.map((x) => (x.id === t.id ? { ...x, ...pickSummary(t) } : x));
+  setState((s) => ({
+    tickets: { ...s.tickets, read: { ...s.tickets.read, [t.id]: t }, list: inList(s.tickets.list) },
+    overview: { ...s.overview, tickets: s.overview.tickets && inList(s.overview.tickets) },
+  }));
+  followTitles([t]);
+}
+
+/**
+ * The server's copies of a title follow Linear's as it reads tickets (T7). Where the page still has an
+ * older one, on open work or on a refining session, it reads them again.
+ */
+function followTitles(read: Pick<TicketSummary, 'id' | 'title'>[]) {
+  const titles = new Map(read.map((t) => [t.id, t.title]));
+  const old = (id: string, title: string | undefined) => titles.has(id) && titles.get(id) !== title;
+  if (!state.work.items.some((i) => i.phase !== 'done' && i.ticket && old(i.ticket.id, i.ticket.title)) && !state.tickets.links.some((l) => l.purpose === 'refine' && old(l.ticketId, l.title))) return;
+  void loadWork();
+  void loadTicketLinks();
+  void refreshSessions();
+  if (state.workspace === 'overview') void loadOverviewSessions();
 }
 
 /** Reads a ticket from Linear for a work screen: its status, and its comments. Quiet when Linear cannot be asked: the screen then shows no status. */
@@ -971,15 +1040,23 @@ export function reportBoard(ticketId: string | undefined, b: BoardResult | undef
 }
 
 function pickSummary(t: TicketSummary): TicketSummary {
-  const { id, identifier, title, url, state: st, priority, priorityLabel, assignee, team, project, labels, updatedAt } = t;
-  return { id, identifier, title, url, state: st, priority, priorityLabel, assignee, team, project, labels, updatedAt };
+  const { id, identifier, title, url, state: st, priority, priorityLabel, assignee, team, project, labels, updatedAt, createdAt, creatorId } = t;
+  return { id, identifier, title, url, state: st, priority, priorityLabel, assignee, team, project, labels, updatedAt, createdAt, creatorId };
 }
 
 export async function loadTicketLinks() {
   const projectId = state.projectId;
   if (!projectId) return;
+  void loadCreatedTickets();
   const links = await api<TicketSessionLink[]>(`/projects/${projectId}/tickets/sessions`).catch(() => null);
   if (links && state.projectId === projectId) setTickets({ links });
+}
+
+export async function loadCreatedTickets() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const created = await api<CreatedTicket[]>(`/projects/${projectId}/tickets/created`).catch(() => null);
+  if (created && state.projectId === projectId) setTickets({ created });
 }
 
 export async function loadTicketSkills() {
@@ -1037,6 +1114,7 @@ async function loadOverviewTickets() {
     const r = await api<TicketList>('/tickets?scope=mine&q=');
     setOverview({ tickets: r.tickets, ticketsMore: r.more, ticketsError: null });
     setTickets({ mine: r.tickets.length });
+    followTitles(r.tickets);
   } catch (err) {
     setOverview({ ticketsError: (err as Error).message });
     void loadLinearConnection();

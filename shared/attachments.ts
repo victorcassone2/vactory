@@ -7,6 +7,10 @@
 export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const;
 export type ImageType = (typeof IMAGE_TYPES)[number];
 
+/** What can be put in a ticket: the same kinds of files Claude can read. */
+export const UPLOAD_TYPES = [...IMAGE_TYPES, 'application/pdf', 'text/plain'] as const;
+export type UploadType = (typeof UPLOAD_TYPES)[number];
+
 export const ATTACHMENT_LIMITS = {
   count: 10,
   imageBytes: 5 * 1024 * 1024, // the API's per-image limit

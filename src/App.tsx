@@ -8,6 +8,7 @@ import { ReviewWorkspace } from './components/review/ReviewWorkspace';
 import { TicketsWorkspace } from './components/tickets/TicketsWorkspace';
 import { Inspector } from './components/Inspector';
 import { OverviewWorkspace } from './components/overview/OverviewWorkspace';
+import { NewTicketSheet } from './components/NewTicket';
 import { ObservationDialog } from './components/Observation';
 import { SessionView } from './components/SessionView';
 import { Navigation, SessionsPane } from './components/Sidebar';
@@ -114,8 +115,18 @@ export function App() {
           <WifiOff size={13} /> Reconnecting to Vactory…
         </div>
       ) : null}
-      {toastMsg ? <div className={`toast ${toastMsg.tone === 'error' ? 'error' : ''}`} role="status">{toastMsg.text}</div> : null}
+      {toastMsg ? (
+        <div className={`toast ${toastMsg.tone === 'error' ? 'error' : ''}`} role="status">
+          {toastMsg.text}
+          {toastMsg.action ? (
+            <button className="toast-action" onClick={() => (setState({ toast: null }), toastMsg.action!.run())}>
+              {toastMsg.action.label}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <ObservationDialog />
+      <NewTicketSheet />
     </div>
   );
 }

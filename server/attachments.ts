@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ATTACHMENT_LIMITS, attachmentBytes, base64Bytes, IMAGE_TYPES, type Attachment, type ImageType } from '../shared/attachments';
+import { ATTACHMENT_LIMITS, attachmentBytes, base64Bytes, IMAGE_TYPES, type Attachment, type ImageType, type UploadType } from '../shared/attachments';
 import { badRequest } from './errors';
 
 const name = z.string().trim().min(1).max(255);
@@ -24,6 +24,16 @@ const MAGIC: Record<string, (b: Buffer) => boolean> = {
 /** Which supported image type these bytes are, judged by their leading bytes alone. */
 export function sniffImage(b: Buffer): ImageType | null {
   return IMAGE_TYPES.find((t) => MAGIC[t](b)) ?? null;
+}
+
+/** Whether these bytes are what they are said to be: an image or PDF by its leading bytes, text if it is UTF-8 without NUL bytes. */
+export function isType(b: Buffer, mediaType: UploadType): boolean {
+  if (mediaType !== 'text/plain') return MAGIC[mediaType](b);
+  try {
+    return !new TextDecoder('utf-8', { fatal: true }).decode(b).includes('\0');
+  } catch {
+    return false;
+  }
 }
 
 /** Checks sizes and content types; the browser checks too, but the server never relies on it. */

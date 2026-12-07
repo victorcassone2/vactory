@@ -121,6 +121,25 @@ export class WorkStore {
   }
 
   /**
+   * Open work shows its ticket's title as last read from Linear (`titles`, by ticket id); finished work
+   * keeps the one it had. The branch and the worktree keep their names (T7). Not a change to the work,
+   * so updatedAt stays.
+   */
+  async followTitles(projectId: string, titles: Map<string, string>): Promise<void> {
+    const d = await this.load(projectId);
+    let changed = false;
+    for (const i of d.items) {
+      const title = i.ticket && i.phase !== 'done' ? titles.get(i.ticket.id) : undefined;
+      if (!title || title === i.ticket!.title) continue;
+      // Work named after something else (a session, when Linear could not be read) keeps that name.
+      if (i.title === (i.ticket!.title ?? i.ticket!.identifier)) i.title = title;
+      i.ticket!.title = title;
+      changed = true;
+    }
+    if (changed) await this.persist(projectId, d);
+  }
+
+  /**
    * The item `match` finds, or a new one: found and created without a pause in between, so two
    * requests at once (Start Review clicked twice) cannot make two items for one checkout (I9). The
    * session joins the item unless it is already there; one owned by another item is refused (I3).

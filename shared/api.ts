@@ -4,6 +4,8 @@ export type ServerMessage =
   | { type: 'snapshot'; sessionId: string; state: SessionState }
   | { type: 'event'; sessionId: string; seq: number; event: SessionEvent }
   | { type: 'status'; projectId: string; sessionId: string; status: SessionStatus; attention: Attention; live: boolean; title?: string; turnEndedAt?: string; background?: number }
+  /** The drafts of new tickets changed: read them again. */
+  | { type: 'drafts' }
   | { type: 'error'; sessionId?: string; message: string };
 
 export type ClientMessage =
