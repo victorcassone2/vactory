@@ -27,6 +27,18 @@ export async function followWork(linear: LinearClient, ticket: TicketRef, target
   }
 }
 
+/** The status the person picked when they closed the work, if the ticket still has the one they were shown (B4). */
+export async function pickedStatus(linear: LinearClient, ticket: TicketRef, { to, from }: { to: string; from: string }): Promise<BoardResult> {
+  const { identifier } = ticket;
+  try {
+    const { state } = await linear.issue(ticket.id);
+    if (state.id === to) return { identifier, result: 'left', state };
+    return { identifier, result: 'moved', from: state, to: (await linear.setState(ticket.id, to, from)).state };
+  } catch (err) {
+    return { identifier, result: 'failed', error: message(err) };
+  }
+}
+
 export interface SettleTiming {
   /** How often the ticket is read while waiting for Linear's own move. */
   every: number;

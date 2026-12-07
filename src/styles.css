@@ -3643,6 +3643,15 @@ button.ov-pill:hover {
   font-size: 13px;
   line-height: 1.4;
 }
+.close-ticket {
+  display: block;
+  margin: 0 0 10px;
+}
+.close-ticket .field-select {
+  width: 100%;
+  min-width: 0;
+  margin-top: 4px;
+}
 /* By the message box, the confirmation opens upward, right-aligned with its button. */
 .composer .confirm-pop {
   top: auto;

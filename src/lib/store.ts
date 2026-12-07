@@ -1218,9 +1218,12 @@ export async function moveWork(id: string, to: 'review' | 'pr') {
   reportBoard(item.ticket?.id, board);
 }
 
-/** Close work without a pull request: Done, and nothing else changes. */
-export async function closeWork(id: string) {
-  upsertWorkItem(await workAction(id, 'close'));
+/** Close work without a pull request: Done, and its ticket to the status the person picked, if any. Nothing else changes. */
+export async function closeWork(id: string, ticketState?: { to: string; from: string }) {
+  const { board, ...item } = await workAction<WorkItem & { board?: BoardResult }>(id, 'close', { ticketState });
+  upsertWorkItem(item);
+  toast('Closed. You can reopen it, or remove its worktree.');
+  if (board) reportBoard(item.ticket?.id, board);
 }
 
 /** Work the person closed goes back to Work, and its session opens. */

@@ -254,6 +254,8 @@ Verified read-only against the real services: Linear accepts every document (`te
 - Work that was in Review, was sent back, and is then closed from Work is not listed in Review: it had left it.
 - *Done this week* on the Overview counts what Review lists, because it opens Review.
 
+**Close work can move the ticket too** (asked for after the first use, 2026-12-07): work that needed no code still had to be moved on the board by hand. The question has *Then move … to*, as Merge has, starting on leaving the ticket where it is. `POST …/close` takes `ticketState: { to, from }` and moves the ticket after the work is closed, only from the status that was shown (B1, B3, B4). There is no wait as after a merge (B5): nothing in Linear reacts to closing work in Vactory.
+
 **The ticket list by status:** Todo, In Progress, then See more. Linear returns the 50 most recently updated; when that cuts the list off, Todo and In Progress are asked for separately.
 
 **Session titles:** a session started from a ticket is titled *ENG-42 · title*, unless the person renamed it. The full title is the row's tooltip.

@@ -123,7 +123,7 @@ describe('the ticket follows the work', () => {
     expect([status(2), writes(2)]).toEqual(['In Progress', ['In Progress']]);
   });
 
-  it('refining a ticket, checking work and closing it never move the ticket', async () => {
+  it('refining a ticket, checking work and closing it without picking a status never move the ticket', async () => {
     const skill = join(root, '.claude', 'skills', 'look');
     mkdirSync(skill, { recursive: true });
     writeFileSync(join(skill, 'SKILL.md'), '---\nname: look\ndescription: Look at a ticket.\n---\nLook.\n');
@@ -136,6 +136,33 @@ describe('the ticket follows the work', () => {
     await act(w.id, 'checks', { skill: 'look' });
     await act(w.id, 'close');
     expect(writes(3)).toHaveLength(before);
+  });
+
+  it('Close work moves the ticket to the status picked with it, only from the one that was shown, and closes whatever happens to the ticket', async () => {
+    const pick = (to: keyof typeof STATES, from: keyof typeof STATES) => ({ ticketState: { to: STATES[to].id, from: STATES[from].id } });
+    const w = await startWork(19);
+    const before = writes(19).length;
+    const r = (await act(w.id, 'close', pick('Done', 'In Progress'))).body;
+    expect(r).toMatchObject({ phase: 'done', board: { identifier: 'ENG-19', result: 'moved', from: { name: 'In Progress' }, to: { name: 'Done' } } });
+    expect((await act(w.id, 'close', pick('Done', 'In Progress'))).body.board).toMatchObject({ result: 'left' }); // clicked twice
+    expect([status(19), writes(19).slice(before)]).toEqual(['Done', ['Done']]);
+    expect(await copy(w.id)).not.toHaveProperty('board');
+
+    // Someone moved it while the question was open; its team has no such status; Linear is away.
+    const tries: [object, RegExp, () => void][] = [
+      [pick('Canceled', 'In Progress'), /ENG-20 is in QA now/, () => void (ticket(20).state = STATES.QA)],
+      [{ ticketState: { to: 'another-teams', from: STATES.QA.id } }, /no such status/, () => {}],
+      [pick('Done', 'QA'), /could not reach Linear/, () => void (linear.state.unreachable = true)],
+    ];
+    const x = await startWork(20);
+    const had = writes(20).length;
+    for (const [body, error, first] of tries) {
+      first();
+      expect((await act(x.id, 'close', body)).body).toMatchObject({ phase: 'done', board: { result: 'failed', error: expect.stringMatching(error) } });
+      linear.state.unreachable = false;
+      await act(x.id, 'reopen');
+    }
+    expect([status(20), writes(20).length]).toEqual(['QA', had]);
   });
 
   it('B3: with Linear unreachable the work still moves and says the ticket did not; Create PR is the second chance', async () => {
@@ -283,8 +310,10 @@ describe('a pull request that is not merged', () => {
   it('work sent back from Monitor keeps its open pull request: it returns to Monitor, and is not closed while GitHub has it open', async () => {
     const p = await inMonitor(17);
     await act(p.id, 'send-back', { note: 'One more thing.' });
-    const refused = await act(p.id, 'close');
+    const before = writes(17).length;
+    const refused = await act(p.id, 'close', { ticketState: { to: STATES.Done.id, from: ticket(17).state.id } });
     expect([refused.status, refused.body.error]).toEqual([409, expect.stringContaining('is open, so GitHub decides')]);
+    expect(writes(17)).toHaveLength(before); // not closed, so not moved
     expect((await act(p.id, 'phase', { to: 'pr' })).body.phase).toBe('pr');
     // Closed on GitHub meanwhile, which Vactory has not read yet: now the person decides.
     await act(p.id, 'send-back', { note: 'No, drop it.' });

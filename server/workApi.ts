@@ -15,7 +15,7 @@ import { requestCheckout } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
 import { SESSION_ID_RE } from './claude/transcripts';
-import { followWork, type AfterMerge } from './board';
+import { followWork, pickedStatus, type AfterMerge } from './board';
 import { badRequest, conflict, HttpError, parseBody as body } from './errors';
 import { baseBranchOf, changedFiles, checkoutListed, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, refExists, safeRef } from './git';
 import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
@@ -199,15 +199,10 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     );
   });
 
-  /**
-   * Close work: the person says it is done without a pull request. Only the phase changes: no session,
-   * file, branch or ticket is touched. Not while a pull request is open, where GitHub decides. Twice is
-   * the same as once.
-   */
-  api.post('/projects/:projectId/work/:item/close', async (req, res) => {
-    const p = project(req);
-    let item = await work.get(p.id, itemParam(req));
-    if (item.phase === 'done') return res.json(item);
+  /** Not while a pull request is open, where GitHub decides. Twice is the same as once. */
+  async function closeWork(p: Project, id: string): Promise<WorkItem> {
+    let item = await work.get(p.id, id);
+    if (item.phase === 'done') return item;
     const openPr = `Pull request${item.pr?.number ? ` #${item.pr.number}` : ''} is open, so GitHub decides when this work is done: merge it in Monitor, or close it on GitHub.`;
     if (item.phase === 'pr') throw conflict(openPr);
     // Work sent back from Monitor still has its pull request, which is not polled meanwhile: ask GitHub.
@@ -215,15 +210,24 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       const facts = await github.view((await itemRoot(p, item)) ?? p.path, item.pr.url);
       if (!facts) throw conflict('GitHub did not answer about this work’s pull request. Is `gh` signed in?');
       item = await observePr(p.id, item, facts);
-      if (item.phase === 'done') return res.json(item);
+      if (item.phase === 'done') return item;
       if (facts.state === 'open') throw conflict(openPr);
     }
-    res.json(
-      await work.update(p.id, item.id, (i) => {
-        if (i.phase === 'work' || i.phase === 'review') movePhase(i, 'done', 'you');
-        else if (i.phase === 'pr') throw conflict(openPr); // a pull request was created at the same moment
-      }),
-    );
+    return work.update(p.id, item.id, (i) => {
+      if (i.phase === 'work' || i.phase === 'review') movePhase(i, 'done', 'you');
+      else if (i.phase === 'pr') throw conflict(openPr); // a pull request was created at the same moment
+    });
+  }
+
+  /**
+   * Close work: the person says it is done without a pull request. Only the phase changes: no session,
+   * file or branch is touched, and the ticket only moves to a status the person picked with it, once the
+   * work is done (B1, B3). `from`: the status they were shown.
+   */
+  api.post('/projects/:projectId/work/:item/close', async (req, res) => {
+    const { ticketState } = body(z.object({ ticketState: z.object({ to: STATE_ID, from: STATE_ID }).strict().optional() }).strict(), req);
+    const item = await closeWork(project(req), itemParam(req));
+    res.json({ ...item, ...(ticketState && item.ticket ? { board: await pickedStatus(linear, item.ticket, ticketState) } : {}) });
   });
 
   /** Reopen work the person closed: back to Work, unless its checkout is gone or other open work has it. */
