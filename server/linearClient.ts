@@ -5,9 +5,9 @@
  * only to api.linear.app and uploads.linear.app, and never to the browser.
  */
 import type { ImageType } from '../shared/attachments';
-import { IDENTIFIER_RE, LINEAR_UPLOAD_PREFIX, type LinearConnection, type TicketDetail, type TicketList, type TicketScope, type TicketSummary, type TicketTeam } from '../shared/tickets';
+import { FINISHED_TYPES, IDENTIFIER_RE, LINEAR_UPLOAD_PREFIX, TO_DO_NAMES, type LinearConnection, type TicketDetail, type TicketList, type TicketScope, type TicketState, type TicketSummary, type TicketTeam } from '../shared/tickets';
 import { sniffImage } from './attachments';
-import { conflict, forbidden, HttpError, notFound } from './errors';
+import { badRequest, conflict, forbidden, HttpError, notFound } from './errors';
 import type { SecretStore } from './secrets';
 
 const API = 'https://api.linear.app/graphql';
@@ -15,11 +15,14 @@ const PAGE = 50;
 /** The most Linear returns at once. */
 const MAX_TEAMS = 250;
 const CONNECTION_TTL = 5 * 60_000;
+const STATES_TTL = 5 * 60_000;
+/** Linear's board order: by category, then each status's own position. */
+const TYPE_ORDER = ['triage', 'backlog', 'unstarted', 'started', 'completed', 'canceled', 'duplicate'];
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 /** Personal API keys are lin_api_ followed by letters and digits. */
 export const LINEAR_KEY_RE = /^[A-Za-z0-9_-]{20,256}$/;
 
-const STATE = 'state { name type color }';
+const STATE = 'state { id name type color }';
 const SUMMARY = `id identifier title url priority priorityLabel updatedAt ${STATE} assignee { id name } team { key name } project { name } labels(first: 20) { nodes { name color } }`;
 const DETAIL = `${SUMMARY} description branchName createdAt creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } comments(first: 100) { nodes { id body createdAt user { name } } }`;
 
@@ -27,6 +30,7 @@ const DETAIL = `${SUMMARY} description branchName createdAt creator { name } est
 export const DOCUMENTS = {
   viewer: 'query VactoryViewer { viewer { id name email } organization { name urlKey } }',
   teams: 'query VactoryTeams($first: Int) { teams(first: $first) { nodes { key name } } }',
+  states: 'query VactoryStates($team: String!) { teams(filter: { key: { eq: $team } }, first: 1) { nodes { states(first: 100) { nodes { id name type color position } } } } }',
   issues: `query VactoryTickets($filter: IssueFilter, $first: Int) { issues(filter: $filter, first: $first, orderBy: updatedAt) { nodes { ${SUMMARY} } pageInfo { hasNextPage } } }`,
   issue: `query VactoryTicket($id: String!) { issue(id: $id) { ${DETAIL} } }`,
   update: `mutation VactoryUpdateTicket($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${DETAIL} } } }`,
@@ -104,6 +108,7 @@ export class LinearRejected extends HttpError {
 export class LinearClient {
   private key: string | null | undefined;
   private conn: { at: number; value: LinearConnection } | null = null;
+  private teamStates = new Map<string, { at: number; value: TicketState[] }>();
 
   constructor(
     private readonly secret: SecretStore,
@@ -177,6 +182,7 @@ export class LinearClient {
     }
     await this.secret.set(key);
     this.key = key;
+    this.teamStates.clear(); // the key may be for another workspace
     this.conn = { at: Date.now(), value: { status: 'connected', viewer: d.viewer, organization: d.organization } };
     return this.conn.value;
   }
@@ -185,6 +191,7 @@ export class LinearClient {
     await this.secret.delete();
     this.key = null;
     this.conn = null;
+    this.teamStates.clear();
   }
 
   private async me() {
@@ -202,7 +209,21 @@ export class LinearClient {
     return d.teams.nodes.map(({ key, name }) => ({ key, name })).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  /** Open tickets (not completed or canceled), most recently updated first; `team` is a team's key. An identifier finds that ticket wherever it is. */
+  /** A team's statuses, in the order of its board. Kept for a few minutes. */
+  async states(team: string): Promise<TicketState[]> {
+    const hit = this.teamStates.get(team);
+    if (hit && Date.now() - hit.at < STATES_TTL) return hit.value;
+    const d = await this.gql<{ teams: { nodes: { states: { nodes: (TicketState & { position: number })[] } }[] } }>(DOCUMENTS.states, { team });
+    if (!d.teams.nodes[0]) throw notFound(`Linear has no team ${team}, or this key cannot see it.`);
+    const rank = (t: string) => (TYPE_ORDER.includes(t) ? TYPE_ORDER.indexOf(t) : TYPE_ORDER.length);
+    const value = d.teams.nodes[0].states.nodes
+      .sort((a, b) => rank(a.type) - rank(b.type) || a.position - b.position)
+      .map(({ id, name, type, color }) => ({ id, name, type, color }));
+    this.teamStates.set(team, { at: Date.now(), value });
+    return value;
+  }
+
+  /** Open tickets (not completed, canceled or duplicates), most recently updated first; `team` is a team's key. An identifier finds that ticket wherever it is. */
   async list(scope: TicketScope, query = '', team = ''): Promise<TicketList> {
     const q = query.trim();
     if (IDENTIFIER_RE.test(q)) {
@@ -215,13 +236,18 @@ export class LinearClient {
       }
     }
     const filter: Record<string, unknown> = {
-      state: { type: { nin: ['completed', 'canceled'] } },
+      state: { type: { nin: FINISHED_TYPES } },
       assignee: scope === 'mine' ? { isMe: { eq: true } } : { null: true },
       ...(team ? { team: { key: { eq: team } } } : {}),
       ...(q ? { searchableContent: { contains: q } } : {}),
     };
-    const d = await this.gql<{ issues: { nodes: RawIssue[]; pageInfo: { hasNextPage: boolean } } }>(DOCUMENTS.issues, { filter, first: PAGE });
-    return { tickets: d.issues.nodes.map(summary), more: d.issues.pageInfo.hasNextPage };
+    const ask = (f: object) => this.gql<{ issues: { nodes: RawIssue[]; pageInfo: { hasNextPage: boolean } } }>(DOCUMENTS.issues, { filter: f, first: PAGE });
+    const all = (await ask(filter)).issues;
+    if (!all.pageInfo.hasNextPage) return { tickets: all.nodes.map(summary), more: false };
+    // Cut off: a ticket to do that was updated long ago must not be missing because others were updated since.
+    const toDo = (await ask({ ...filter, state: { type: { nin: FINISHED_TYPES }, or: TO_DO_NAMES.map((name) => ({ name: { eqIgnoreCase: name } })) } })).issues;
+    const tickets = new Map([...all.nodes, ...toDo.nodes].map((i) => [i.id, summary(i)]));
+    return { tickets: [...tickets.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), more: true, ...(toDo.pageInfo.hasNextPage ? { moreToDo: true } : {}) };
   }
 
   async issue(idOrKey: string): Promise<TicketDetail> {
@@ -254,6 +280,31 @@ export class LinearClient {
     if (current.assignee?.id === me.id) return current;
     if (current.assignee) throw conflict(`${current.identifier} is already assigned to ${current.assignee.name}.`);
     return this.update(current.id, { assigneeId: me.id });
+  }
+
+  /**
+   * Moves a ticket to another of its team's statuses, if it still has the one the person was shown
+   * (`from`, B4); otherwise nothing is written. Linear has no compare-and-set: a change made in the
+   * moment between the read and the write is not seen.
+   */
+  async setState(idOrKey: string, to: string, from: string): Promise<TicketDetail> {
+    const current = await this.issue(idOrKey);
+    if (current.state.id === to) return current;
+    if (current.state.id !== from) throw conflict(`${current.identifier} is in ${current.state.name} now: it was moved in Linear meanwhile.`);
+    await this.requireState(current, to);
+    return this.update(current.id, { stateId: to });
+  }
+
+  /** Moves a ticket whatever its status is now: only for the status chosen at a merge, after Linear's own move (B5). */
+  async moveTo(idOrKey: string, to: string): Promise<TicketDetail> {
+    return this.update(idOrKey, { stateId: to });
+  }
+
+  /** The status, if the ticket's team has it. */
+  async requireState(ticket: Pick<TicketDetail, 'identifier' | 'team'>, id: string): Promise<TicketState> {
+    const s = (await this.states(ticket.team.key)).find((x) => x.id === id);
+    if (!s) throw badRequest(`${ticket.identifier}’s team has no such status.`);
+    return s;
   }
 
   // ---------------------------------------------------------------- files

@@ -3,13 +3,16 @@
  * I3: a session belongs to at most one work item; ticket sessions are read from one place per purpose.
  * I4: a phase changes only by the person's action (or, later, GitHub's observed state).
  * I9: one work item per checkout; Start Review is idempotent.
+ * Close work, Reopen and Wait for confirmation (docs/plans/board-and-merge.md):
+ * B6: without a pull request, only the person finishes work, and only the phase changes.
+ * B8: waiting work is in Review with a reason, and every way out of waiting clears it.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { checkIsStale, type WorkGitSummary } from '../shared/work';
+import { checkIsStale, inReview, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { forgetCheckouts } from '../server/git';
@@ -31,12 +34,13 @@ let plain: string;
 let factory: Awaited<ReturnType<typeof createFactory>>;
 let projectId: string;
 let plainId: string;
+let linear: ReturnType<typeof fakeLinear>;
 const call = apiClient(PORT, () => factory.token);
 const log = () => launches(process.env.FAKE_CLAUDE_LOG!);
 
 async function start() {
-  const linear = fakeLinear();
-  linear.state.issues.push(issue(42, { title: 'Rounding in checkout' }), issue(43, { title: 'Second ticket' }));
+  linear = fakeLinear();
+  linear.state.issues.push(issue(42, { title: 'Rounding in checkout' }), issue(43, { title: 'Second ticket' }), issue(44, { title: 'Investigate only' }), issue(45, { title: 'In the folder' }), issue(46, { title: 'Maybe done' }), issue(47, { title: 'Waits, then goes on' }));
   factory = await createFactory({
     port: PORT,
     home,
@@ -159,7 +163,7 @@ describe('phases (I4)', () => {
     const item = (await factory.work.bySession(projectId, sessionId))!;
     const phase = (to: string, note?: string) => call(`/projects/${projectId}/work/${item.id}/phase`, { method: 'POST', body: { to, note } });
     expect((await phase('done')).status).toBe(400);
-    expect((await phase('pr')).status).toBe(400);
+    expect((await phase('pr')).status).toBe(409); // only work with an open pull request returns to Monitor
     expect((await phase('review')).body.phase).toBe('review');
     const back = (await phase('work', 'Tests are missing')).body;
     expect(back.phase).toBe('work');
@@ -538,5 +542,241 @@ describe('Findings and the improvement loop (Step 5)', () => {
     const links = (await call(`/projects/${projectId}/improve`)).body.sessions;
     expect(links.find((l: any) => l.sessionId === r.sessionId)).toMatchObject({ purpose: 'reflect-work', workItemId: itemId });
     expect((await call(`/projects/${projectId}/work/${itemId}/reflect`, { method: 'POST', body: { skill: 'nope' } })).status).toBe(400);
+  });
+});
+
+describe('Close work and Reopen (B6)', () => {
+  const act = (id: string, action: string, body?: object) => call(`/projects/${projectId}/work/${id}/${action}`, { method: 'POST', ...(body ? { body } : {}) });
+  const itemOf = async (sessionId: string) => (await factory.work.bySession(projectId, sessionId))!;
+  /** Copied: the store hands out the item it then changes in place. */
+  const copy = async (id: string): Promise<WorkItem> => structuredClone(await factory.work.get(projectId, id));
+  const linearWrites = () => linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket').length;
+
+  it('closes work from Work: Done by you, not in Review, and nothing else changes', async () => {
+    const { sessionId, worktree } = await runSession();
+    const wt = worktreePath(root, worktree!);
+    commit(wt, 'kept.ts');
+    writeFileSync(join(wt, 'loose.txt'), 'x\n');
+    const { id } = await itemOf(sessionId);
+    const before = { launches: log().length, messages: factory.manager.get(sessionId).state.items.length, head: git(wt, 'rev-parse', 'HEAD'), status: git(wt, 'status', '--porcelain'), writes: linearWrites() };
+    // What is there is known before confirming.
+    expect((await call(`/projects/${projectId}/work/${id}`)).body.git).toMatchObject({ exists: true, ahead: 1, uncommitted: [{ path: 'loose.txt' }] });
+    const r = await act(id, 'close');
+    expect(r.body).toMatchObject({ phase: 'done' });
+    expect(r.body.history.map((h: any) => [h.phase, h.by])).toEqual([['work', 'you'], ['done', 'you']]);
+    expect(inReview(r.body)).toBe(false);
+    expect({ launches: log().length, messages: factory.manager.get(sessionId).state.items.length, head: git(wt, 'rev-parse', 'HEAD'), status: git(wt, 'status', '--porcelain'), writes: linearWrites() }).toEqual(before);
+    // Twice is the same as once.
+    expect((await act(id, 'close')).body.history).toHaveLength(2);
+    // Start Review would bring it to Review without being reopened: refused.
+    const again = await review(sessionId);
+    expect([again.status, again.body.error]).toEqual([409, 'This work is closed. Reopen it first.']);
+  });
+
+  it('closing does not stop a session that is still working', async () => {
+    const { sessionId } = await runSession();
+    const { id } = await itemOf(sessionId);
+    const first = factory.manager.get(sessionId).state.lastTurn!.ts;
+    await call(`/sessions/${sessionId}/messages`, { method: 'POST', body: { text: 'SLOW' } });
+    await waitFor(() => factory.manager.get(sessionId).state.cli === 'running', TURN, 'running');
+    expect((await act(id, 'close')).body.phase).toBe('done');
+    const turn = await waitFor(() => factory.manager.get(sessionId).state.lastTurn!.ts !== first && factory.manager.get(sessionId).state.lastTurn, TURN, 'the run to end by itself');
+    expect(turn).not.toMatchObject({ interrupted: true });
+    expect(factory.manager.get(sessionId).state.items.findLast((i) => i.kind === 'text')).toMatchObject({ text: expect.stringMatching(/nine ten\s*$/) });
+  });
+
+  it('closes work from Review, where it stays listed; refuses in Monitor; and /phase cannot close', async () => {
+    const { sessionId, worktree } = await runSession();
+    commit(worktreePath(root, worktree!), 'reviewed.ts');
+    const { id } = (await review(sessionId)).body;
+    expect((await call(`/projects/${projectId}/work/${id}/phase`, { method: 'POST', body: { to: 'done' } })).status).toBe(400);
+    await factory.work.update(projectId, id, (i) => (i.phase = 'pr'));
+    const refused = await act(id, 'close');
+    expect([refused.status, refused.body.error]).toEqual([409, expect.stringContaining('GitHub decides')]);
+    await factory.work.update(projectId, id, (i) => (i.phase = 'review'));
+    const done = (await act(id, 'close')).body;
+    expect(done.history.map((h: any) => h.phase)).toEqual(['work', 'review', 'done']);
+    expect(inReview(done)).toBe(true);
+    // Sent back to Work first, it left Review: closed from there, it is not listed there.
+    await act(id, 'reopen');
+    expect(inReview((await act(id, 'close')).body)).toBe(false);
+  });
+
+  it('reopens work closed by hand, back to Work, which can then be reviewed', async () => {
+    const { sessionId, worktree } = await runSession();
+    const { id } = await itemOf(sessionId);
+    await act(id, 'close');
+    const open = (await act(id, 'reopen')).body;
+    expect(open.phase).toBe('work');
+    expect(open.history.at(-1)).toMatchObject({ phase: 'work', by: 'you', note: 'Reopened' });
+    expect((await act(id, 'reopen')).body.history).toHaveLength(open.history.length); // twice is once
+    commit(worktreePath(root, worktree!), 'after-all.ts');
+    expect((await review(sessionId)).body).toMatchObject({ id, phase: 'review' });
+  });
+
+  it('does not reopen work GitHub finished', async () => {
+    const { sessionId } = await runSession();
+    const { id } = await itemOf(sessionId);
+    await factory.work.update(projectId, id, (i) => {
+      i.phase = 'done';
+      i.pr = { title: '', body: '', base: 'staging', branch: 'b', draft: false, state: 'merged' };
+      i.history.push({ phase: 'done', at: new Date().toISOString(), by: 'github' });
+    });
+    const r = await act(id, 'reopen');
+    expect([r.status, r.body.error]).toEqual([409, expect.stringContaining('GitHub finished this work: its pull request was merged')]);
+    expect((await copy(id)).phase).toBe('done');
+  });
+
+  it('does not reopen work whose worktree other open work has', async () => {
+    const { sessionId } = await runSession();
+    const closed = await copy((await itemOf(sessionId)).id);
+    await act(closed.id, 'close');
+    const other = await factory.work.create(projectId, { title: 'Newer work', checkout: closed.checkout }, { sessionId: randomUUID(), role: 'work' });
+    const r = await act(closed.id, 'reopen');
+    expect([r.status, r.body.error]).toEqual([409, expect.stringContaining('“Newer work”, is in this worktree')]);
+    await act(other.id, 'close');
+    expect((await act(closed.id, 'reopen')).body.phase).toBe('work');
+  });
+
+  it('in the project’s folder, does not reopen work whose ticket or branch other open work has', async () => {
+    const ticket = { id: 'issue-45', identifier: 'ENG-45' };
+    const make = (title: string, over: object) => factory.work.create(projectId, { title, checkout: { kind: 'main' }, ...over }, { sessionId: randomUUID(), role: 'work' });
+    const a = await make('First', { ticket });
+    await act(a.id, 'close');
+    const b = await make('Second', { ticket });
+    expect((await act(a.id, 'reopen')).body.error).toContain('“Second”, is open for ENG-45 in the project’s folder');
+    await act(b.id, 'close');
+    const c = await make('On a branch', { checkout: { kind: 'main', branch: 'shared' } });
+    await act(c.id, 'close');
+    const d = await make('Has it now', { checkout: { kind: 'main', branch: 'shared' } });
+    expect((await act(c.id, 'reopen')).body.error).toContain('“Has it now”, is on shared');
+    // Another ticket, or no branch in common, does not stand in the way.
+    expect((await act(a.id, 'reopen')).body.phase).toBe('work');
+    await act(a.id, 'close');
+    await act(d.id, 'close');
+  });
+
+  it('removes a closed worktree only when nothing would be lost; the session is still read, never continued or started again', async () => {
+    const { sessionId, worktree } = await runSession();
+    const wt = worktreePath(root, worktree!);
+    const { id } = await itemOf(sessionId);
+    const remove = () => act(id, 'worktree/remove');
+    expect((await remove()).body.error).toContain('Only finished work');
+    await act(id, 'close');
+    writeFileSync(join(wt, 'loose.txt'), 'x\n');
+    expect((await remove()).body.code).toBe('uncommitted');
+    execFileSync('rm', [join(wt, 'loose.txt')]);
+    commit(wt, 'local.ts');
+    expect((await remove()).body.code).toBe('unpushed');
+    git(wt, 'push', '-q', '-u', 'origin', `worktree-${worktree}`);
+    expect((await remove()).body).toEqual({ ok: true });
+    expect(existsSync(wt)).toBe(false);
+    expect(git(root, 'branch', '--list', `worktree-${worktree}`)).toContain(`worktree-${worktree}`);
+    const gone = await act(id, 'reopen');
+    expect([gone.status, gone.body.error]).toEqual([409, expect.stringContaining(`Its worktree, ${worktree}, was removed`)]);
+
+    // While Vactory still holds the session, and after a restart, when only the transcript is left.
+    for (const restarted of [false, true]) {
+      if (restarted) {
+        await factory.close();
+        await start();
+      }
+      const before = log().length;
+      const p = factory.store.getProject(projectId);
+      const entry = await factory.manager.load(p, sessionId);
+      expect(entry.state.items.some((i) => i.kind === 'user' && i.text === 'hello')).toBe(true);
+      expect((await call(`/projects/${projectId}/sessions?limit=500`)).body.sessions.map((x: any) => x.sessionId)).toContain(sessionId);
+      expect((await call(`/projects/${projectId}/git?session=${sessionId}&review=1`)).body).toMatchObject({ isRepo: false, checkout: { exists: false, removed: true } });
+      const sent = await call(`/sessions/${sessionId}/messages`, { method: 'POST', body: { text: 'one more thing' } });
+      expect([sent.status, sent.body.error]).toEqual([409, expect.stringContaining(`the worktree ${worktree}, which was removed`)]);
+      expect(log().length).toBe(before); // I1: no second --session-id, and the worktree is not made again
+      expect(existsSync(wt)).toBe(false);
+    }
+  });
+
+  it('starts new work on the same ticket after closing, in a worktree of its own', async () => {
+    const work = async () => {
+      const r = (await call(`/projects/${projectId}/tickets/ENG-44/work`, { method: 'POST', body: { checkout: 'worktree' } })).body;
+      await waitFor(() => factory.manager.get(r.sessionId).state.lastTurn, TURN, 'turn');
+      return r;
+    };
+    const first = await work();
+    expect((await work()).workItemId).toBe(first.workItemId); // still open: it continues
+    await act(first.workItemId, 'close');
+    const second = await work();
+    expect(second.workItemId).not.toBe(first.workItemId);
+    expect((await copy(second.workItemId)).checkout).toMatchObject({ kind: 'worktree', name: 'eng-44-investigate-only-2' });
+    // And again once the first one's worktree is gone: only its branch is left.
+    await act(first.workItemId, 'worktree/remove');
+    await act(second.workItemId, 'close');
+    expect((await copy((await work()).workItemId)).checkout).toMatchObject({ name: 'eng-44-investigate-only-3' });
+  });
+});
+
+describe('Wait for confirmation (B8)', () => {
+  const act = (id: string, action: string, body?: object) => call(`/projects/${projectId}/work/${id}/${action}`, { method: 'POST', ...(body ? { body } : {}) });
+
+  it('puts work with nothing to review in Review, with what it waits for, and leaves the session and ticket alone', async () => {
+    const { sessionId } = (await call(`/projects/${projectId}/tickets/ENG-46/work`, { method: 'POST', body: { checkout: 'worktree' } })).body;
+    await waitFor(() => factory.manager.get(sessionId).state.lastTurn, TURN, 'turn');
+    const { id } = (await factory.work.bySession(projectId, sessionId))!;
+    expect((await review(sessionId)).body.error).toContain('Nothing to review yet');
+    expect((await act(id, 'wait', { on: '  ' })).status).toBe(400);
+    const before = { launches: log().length, writes: linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket').length };
+    const w = (await act(id, 'wait', { on: 'Product: should N count only members who picked?' })).body;
+    expect(w).toMatchObject({ phase: 'review', waiting: { on: 'Product: should N count only members who picked?', since: expect.any(String) } });
+    expect(w.history.at(-1)).toMatchObject({ phase: 'review', by: 'you', waiting: true });
+    expect(inReview(w)).toBe(true);
+    expect({ launches: log().length, writes: linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket').length }).toEqual(before);
+    // Changing the text is not a new wait.
+    const edited = (await act(id, 'wait', { on: 'Also the app’s pull request' })).body;
+    expect(edited).toMatchObject({ waiting: { on: 'Also the app’s pull request', since: w.waiting.since } });
+    expect(edited.history).toHaveLength(w.history.length);
+    // With nothing to review, the wait cannot end in a review; with a change, it can.
+    expect((await act(id, 'phase', { to: 'review' })).body.error).toContain('Nothing to review yet');
+    const { checkout } = await factory.work.get(projectId, id);
+    commit((checkout as { path: string }).path, 'answer.ts');
+    const back = (await act(id, 'phase', { to: 'review' })).body;
+    expect(back.phase).toBe('review');
+    expect(back.waiting).toBeUndefined();
+  });
+
+  it('every other way out clears it: sent back, closed, and starting work on the ticket again', async () => {
+    const fresh = async () => {
+      const { sessionId } = await runSession();
+      const { id } = (await factory.work.bySession(projectId, sessionId))!;
+      await act(id, 'wait', { on: 'QA' });
+      return id;
+    };
+    const back = (await act(await fresh(), 'send-back', { note: 'Build it.' })).body.item;
+    expect([back.phase, back.waiting]).toEqual(['work', undefined]);
+    const closed = (await act(await fresh(), 'close')).body;
+    expect([closed.phase, closed.waiting, inReview(closed)]).toEqual(['done', undefined, true]);
+    expect((await act(closed.id, 'wait', { on: 'x' })).status).toBe(409);
+
+    const start = async () => (await call(`/projects/${projectId}/tickets/ENG-47/work`, { method: 'POST', body: { checkout: 'worktree' } })).body.workItemId;
+    const id = await start();
+    await act(id, 'wait', { on: 'QA' });
+    expect(await start()).toBe(id);
+    const again = await factory.work.get(projectId, id);
+    expect([again.phase, again.waiting]).toEqual(['work', undefined]);
+  });
+
+  it('work in the project’s folder with no branch of its own never shows what the folder has checked out', async () => {
+    const { sessionId } = await runSession('main');
+    const item = await factory.work.create(projectId, { title: 'Looked only', checkout: { kind: 'main' } }, { sessionId, role: 'work' });
+    await act(item.id, 'wait', { on: 'QA' });
+    git(root, 'checkout', '-q', '-b', 'someone-elses');
+    try {
+      commit(root, 'not-mine.ts');
+      const c = (await call(`/projects/${projectId}/work/${item.id}/changes`)).body;
+      expect([c.files, c.commits, c.error]).toEqual([[], [], expect.stringContaining('no branch of its own')]);
+      expect((await call(`/projects/${projectId}/work/${item.id}/pr`)).body).toEqual({ exists: false });
+      expect((await act(item.id, 'phase', { to: 'review' })).status).toBe(409);
+      // Close says what its session's own branch has, not the folder's.
+      expect((await call(`/projects/${projectId}/work/${item.id}`)).body.git).toMatchObject({ branch: 'staging', uncommitted: [] });
+    } finally {
+      git(root, 'checkout', '-q', 'staging');
+    }
   });
 });

@@ -261,8 +261,8 @@ export function Composer({
         <span className="compose-facts">
           {worktree && !worktree.exists ? (
             <>
-              <span className="compose-branch" title={`Claude Code creates the worktree ${worktree.name} with your first message, on a new branch from the base branch.`}>
-                <GitBranch size={11} /> new worktree {worktree.name}
+              <span className="compose-branch" title={worktree.removed ? `The worktree ${worktree.name} was removed. This session can be read, not continued.` : `Claude Code creates the worktree ${worktree.name} with your first message, on a new branch from the base branch.`}>
+                <GitBranch size={11} /> {worktree.removed ? 'removed worktree' : 'new worktree'} {worktree.name}
               </span>
               {' · '}
             </>

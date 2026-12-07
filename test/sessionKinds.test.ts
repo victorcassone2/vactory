@@ -9,13 +9,14 @@
  * K-D3: the blue unread count counts Work and Other sessions only.
  */
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { MemorySecret } from '../server/secrets';
+import { kindLabel } from '../src/lib/overview';
 import { fakeLinear, GOOD_KEY, issue } from './fake-linear';
 import { apiClient, commit, FAKE_CLAUDE, git, gitRepo, tempDir, waitFor } from './helpers';
 
@@ -139,6 +140,25 @@ describe('kinds (K1)', () => {
     expect(byId.get(s.terminal)).toMatchObject({ kind: 'other' });
     expect(byId.get(s.terminal).about).toBeUndefined();
     expect(byId.get(s.folder)).toMatchObject({ kind: 'other' });
+  });
+
+  it('titles a session by the ticket it was started from, unless the person named it', async () => {
+    const titles = async (limit = 500) => Object.fromEntries((await call(`/projects/${projectId}/sessions?limit=${limit}`)).body.sessions.map((x: any) => [x.sessionId, x]));
+    const t = await titles();
+    const ticket = `ENG-42 · ${(await factory.work.get(projectId, workItemId)).ticket!.title}`;
+    expect([s.work, s.check, s.refine].map((id) => t[id].title)).toEqual([ticket, ticket, ticket]);
+    for (const id of [s.improve, s.terminal, s.folder]) expect(t[id].title).not.toContain('ENG-42 ·');
+    // The second line says what kind it is, without repeating the ticket.
+    expect([s.work, s.check, s.refine].map((id) => kindLabel(t[id]))).toEqual([null, 'Check · /run-specs', 'Refine']);
+    const transcript = (await factory.manager.transcriptOf(factory.store.getProject(projectId), s.work))!;
+    const before = readFileSync(transcript, 'utf8');
+    appendFileSync(transcript, `${JSON.stringify({ type: 'custom-title', customTitle: 'Mine', sessionId: s.work })}\n`);
+    try {
+      expect((await titles())[s.work].title).toBe('Mine');
+      expect((await titles(1))[s.work].title).toBe('Mine'); // held by Vactory, whether or not the page reaches it
+    } finally {
+      writeFileSync(transcript, before);
+    }
   });
 
   it('gives a session recorded both as a check and as work the kind Check (K-D1)', async () => {

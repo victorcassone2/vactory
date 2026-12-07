@@ -8,7 +8,7 @@ import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { LinearClient } from '../server/linearClient';
 import { KeychainSecret, MemorySecret } from '../server/secrets';
-import { fakeLinear, GOOD_KEY, issue, TINY_PNG } from './fake-linear';
+import { fakeLinear, GOOD_KEY, issue, stateOf, TINY_PNG } from './fake-linear';
 import { FAKE_CLAUDE, launches, tempDir, waitFor } from './helpers';
 
 describe('Linear client', () => {
@@ -52,7 +52,7 @@ describe('Linear client', () => {
     const me = { id: 'user-me', name: 'Me Myself' };
     linear.state.issues.push(
       issue(1, { assignee: me, title: 'Fix checkout rounding' }),
-      issue(2, { assignee: me, state: { name: 'Done', type: 'completed', color: '#0f0' } }),
+      issue(2, { assignee: me, state: stateOf('Done') }),
       issue(3, { title: 'Unowned import bug' }),
       issue(4, { assignee: { id: 'user-x', name: 'Someone' } }),
       issue(5, { assignee: me, title: 'Newer', updatedAt: '2026-12-04T00:00:00.000Z' }),
@@ -63,7 +63,7 @@ describe('Linear client', () => {
     expect((await client.list('unassigned', 'eng-4')).tickets.map((t) => t.identifier)).toEqual(['ENG-4']);
     expect((await client.list('mine', 'ENG-404')).tickets).toEqual([]);
     const mine = linear.state.operations.find((o) => o.name === 'VactoryTickets')!;
-    expect(mine.variables.filter).toEqual({ state: { type: { nin: ['completed', 'canceled'] } }, assignee: { isMe: { eq: true } } });
+    expect(mine.variables.filter).toEqual({ state: { type: { nin: ['completed', 'canceled', 'duplicate'] } }, assignee: { isMe: { eq: true } } });
   });
 
   it('lists one team’s tickets within Mine or Unassigned, and still finds an identifier in any team', async () => {

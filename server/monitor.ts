@@ -3,7 +3,7 @@
  * Vactory keeps no copy: they are read again when needed (at most once a minute per piece of work),
  * and the work item records only which comment ids were used, where and when.
  */
-import type { PrActivity, PrComment, PrCommentReply, WorkItem } from '../shared/work';
+import type { MergeMethod, PrActivity, PrCheck, PrComment, PrCommentReply, PrMerge } from '../shared/work';
 import { git, refExists, safeRef } from './git';
 import type { GitHub } from './github';
 
@@ -14,8 +14,51 @@ const TTL = 60_000;
 const REVIEW_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'] as const;
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 
-/** gh's JSON for one pull request, as Vactory shows it. A deleted account is GitHub's "ghost". */
-export function normalizeActivity(pr: Record<string, any>, you: string | null, readAt: string): PrRead {
+const FAILED = ['FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED'];
+
+/**
+ * The checks on the latest commit, each judged by its own latest run. GitHub's overall state is not
+ * used: it says FAILURE when a review bot's check was merely cancelled. A re-run is listed next to the
+ * run it replaced, so only the newest of the same check, workflow and event counts.
+ */
+function checksOf(contexts: any[]): PrCheck[] {
+  const latest = new Map<string, { at: string; check: PrCheck }>();
+  for (const c of contexts) {
+    const run = c?.__typename === 'CheckRun';
+    const name = str(run ? c.name : c?.context);
+    if (!name) continue;
+    const finished = !run || c.status === 'COMPLETED';
+    const said = str(run ? (finished ? c.conclusion : c.status) : c.state);
+    const state: PrCheck['state'] = !finished || said === 'PENDING' || said === 'EXPECTED' ? 'running' : said === 'SUCCESS' ? 'passed' : FAILED.includes(said) ? 'failed' : 'other';
+    const url = str(run ? c.detailsUrl : c.targetUrl);
+    const workflow = c.checkSuite?.workflowRun;
+    const key = [c.__typename, name, str(workflow?.workflow?.name), str(workflow?.event)].join('\0');
+    const at = str(run ? c.startedAt : c.createdAt);
+    const had = latest.get(key);
+    // A run that has not started has no start time: it is the newest.
+    if (!had || !at || (had.at && at >= had.at)) latest.set(key, { at, check: { name, state, said: said.toLowerCase().replace(/_/g, ' '), ...(/^https:\/\//.test(url) ? { url } : {}) } });
+  }
+  return [...latest.values()].map((x) => x.check);
+}
+
+function mergeOf(repository: Record<string, any>): PrMerge {
+  const pr = repository.pullRequest;
+  const allowed: [MergeMethod, unknown][] = [['merge', repository.mergeCommitAllowed], ['squash', repository.squashMergeAllowed], ['rebase', repository.rebaseMergeAllowed]];
+  const preferred = str(repository.viewerDefaultMergeMethod).toLowerCase();
+  const contexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+  return {
+    head: str(pr.headRefOid),
+    mergeable: pr.mergeable === 'MERGEABLE' ? 'yes' : pr.mergeable === 'CONFLICTING' ? 'conflicts' : 'unknown',
+    state: str(pr.mergeStateStatus),
+    checks: checksOf(contexts?.nodes ?? []),
+    checksTruncated: contexts?.pageInfo?.hasNextPage === true,
+    methods: allowed.filter(([, ok]) => ok === true).map(([m]) => m).sort((a, b) => Number(b === preferred) - Number(a === preferred)),
+  };
+}
+
+/** gh's JSON for one pull request (and its repository's merge settings), as Vactory shows it. A deleted account is GitHub's "ghost". */
+export function normalizeActivity(repository: Record<string, any>, you: string | null, readAt: string): PrRead {
+  const pr = repository.pullRequest as Record<string, any>;
   const by = (a: any) => {
     const login = str(a?.login) || 'ghost';
     return { author: login, bot: a?.__typename === 'Bot', you: !!you && login.toLowerCase() === you.toLowerCase() };
@@ -46,6 +89,7 @@ export function normalizeActivity(pr: Record<string, any>, you: string | null, r
       isDraft: pr.isDraft === true,
       ...(pr.reviewDecision ? { reviewDecision: str(pr.reviewDecision) } : {}),
     },
+    merge: mergeOf(repository),
     comments,
     truncated: [pr.comments, pr.reviews, pr.reviewThreads].some((c) => c?.pageInfo?.hasNextPage === true),
     readAt,
@@ -53,8 +97,8 @@ export function normalizeActivity(pr: Record<string, any>, you: string | null, r
 }
 
 /**
- * Reads of each item's pull request, kept for a minute so opening, polling and acting on comments
- * cost one query. `fresh` says whether this call asked GitHub (only then is the state observed, M6);
+ * Reads of each pull request, by its URL (work can get a new one after the first was closed), kept for a
+ * minute so opening, polling and acting on comments cost one query. `fresh` says whether this call asked GitHub (only then is the state observed, M6);
  * requests at the same moment share one read.
  */
 export class PrActivityCache {
@@ -62,21 +106,20 @@ export class PrActivityCache {
 
   constructor(private readonly github: GitHub) {}
 
-  async read(projectId: string, item: WorkItem, cwd: string, refresh = false): Promise<{ read: PrRead; fresh: boolean }> {
-    const key = `${projectId}/${item.id}`;
-    const hit = this.reads.get(key);
+  async read(url: string, cwd: string, refresh = false): Promise<{ read: PrRead; fresh: boolean }> {
+    const hit = this.reads.get(url);
     if (hit && !refresh && Date.now() - hit.at < TTL) return { read: await hit.read, fresh: false };
-    const read = this.ask(item.pr!.url!, cwd);
+    const read = this.ask(url, cwd);
     const entry = { at: Date.now(), read };
-    this.reads.set(key, entry);
-    read.catch(() => this.reads.get(key) === entry && this.reads.delete(key));
+    this.reads.set(url, entry);
+    read.catch(() => this.reads.get(url) === entry && this.reads.delete(url));
     return { read: await read, fresh: true };
   }
 
   private async ask(url: string, cwd: string): Promise<PrRead> {
     const [r, you] = await Promise.all([this.github.activity(cwd, url), this.github.login(cwd)]);
     if (!r.ok) throw new Error(r.error);
-    return normalizeActivity(r.pr, you, new Date().toISOString());
+    return normalizeActivity(r.repository, you, new Date().toISOString());
   }
 }
 

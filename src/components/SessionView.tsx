@@ -14,8 +14,8 @@ export function SessionView({ sessionId }: { sessionId: string }) {
   const factoryDefault = useStore((s) => s.defaultPermissionMode);
   const item = useStore((s) => s.work.items.find((i) => i.sessions.some((x) => x.sessionId === sessionId)));
   // The checkout this session works in (its worktree, if it has one): the branch under the message
-  // box, and what Start Review needs. Read again after each turn and when its work changes phase.
-  const [checkout] = useCheckout(project?.id, sessionId, `${state?.lastTurn?.ts}|${item?.phase}`, true);
+  // box, and what Start Review needs. Read again after each turn, and when its work changes phase or its worktree is removed.
+  const [checkout] = useCheckout(project?.id, sessionId, `${state?.lastTurn?.ts}|${item?.phase}|${item?.checkoutExists}`, true);
 
   if (error && !state) {
     return (

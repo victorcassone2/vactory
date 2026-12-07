@@ -2,8 +2,8 @@
  * Monitor: the phase after the pull request. Its conversation comments, reviews and review threads,
  * as GitHub returned them (Observed · GitHub; Vactory keeps no copy), read when Monitor opens, on
  * Refresh and every 5 minutes. The person chooses comments and hands them, with their own notes, to a
- * session for this step (Address), or learns from them (Learn from these). Vactory posts nothing to
- * GitHub; Push is its only outward action, on the person's click.
+ * session for this step (Address), or learns from them (Learn from these). Vactory posts no comments or
+ * reviews; Push, Mark ready for review and Merge are its outward actions, each on the person's click.
  */
 import { Ellipsis, Flag, LoaderCircle, RefreshCw, Upload } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
@@ -15,7 +15,9 @@ import { addressComments, goToObservation, goToSession, hiddenAuthors, learnFrom
 import { htmlToText, Markdown } from '../Markdown';
 import { SessionLine } from '../SessionLine';
 import { ListPane } from '../Sidebar';
+import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
+import { MergeCard, MergedCard } from './MergeCard';
 
 /** A pull request's review decision, as GitHub reports it. */
 export const DECISION: Record<string, { label: string; tone: string }> = {
@@ -54,7 +56,7 @@ export function MonitorWorkspace() {
           {loaded ? (
             <div className="empty">
               <h2>Monitor</h2>
-              <p>Once a pull request is open, its review comments show up here: from people and from review bots. Choose comments to address them in a session, or to learn from them. Vactory posts nothing to GitHub.</p>
+              <p>Once a pull request is open, its review comments show up here: from people and from review bots. Choose comments to address them in a session, or to learn from them, and merge when it is ready. Vactory posts no comments to GitHub.</p>
             </div>
           ) : (
             <div className="empty">
@@ -217,6 +219,7 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
               {item.ticket.identifier}
             </button>
           ) : null}
+          <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
           <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : activity?.pr.isDraft ? 'Draft' : 'Open'}</span>
           {decision ? <span className={`tag ${decision.tone}`}>{decision.label}</span> : null}
           <span className="review-branches">
@@ -231,7 +234,7 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
         </div>
         <p className="small monitor-read">
           <EvidenceLabel evidence="observed" source={{ kind: 'github' }} />
-          {activity ? ` · read ${relativeTime(Date.parse(activity.readAt)).toLowerCase()}` : ''} · nothing is posted to GitHub from here
+          {activity ? ` · read ${relativeTime(Date.parse(activity.readAt)).toLowerCase()}` : ''} · no comments are posted from here
         </p>
 
         {error ? <p className="form-error">{error}</p> : null}
@@ -421,6 +424,7 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
   const [newSession, setNewSession] = useState(false);
   const [busy, setBusy] = useState<'address' | 'learn' | null>(null);
   const open = item.phase === 'pr';
+  const git = useWorkGit(item);
   const continues = open && !newSession && item.sessions.some((s) => s.role === 'monitor');
   const where = item.checkout.kind === 'worktree' ? 'the work’s worktree' : `the project’s folder, asked first to switch to ${item.pr!.branch}`;
 
@@ -445,6 +449,7 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
         <p className="small">{open ? 'Choose comments, add your context, and hand them to Claude. You answer the reviewers on GitHub.' : `The pull request is ${item.pr?.state ?? 'closed'}: its comments can still teach the system.`}</p>
       </div>
       <div className="panel">
+        {item.phase === 'done' && item.pr?.state === 'merged' ? <MergedCard item={item} /> : null}
         <section className="card">
           <h3>{chosen.length ? `${chosen.length} comment${chosen.length === 1 ? '' : 's'} chosen` : 'No comments chosen'}</h3>
           <textarea className="field" rows={4} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Your notes for Claude (optional). Start with /skill-name to use a skill." aria-label="Notes for Claude" />
@@ -471,7 +476,8 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
           ) : null}
           <p className="card-note">Learn from these records an observation in Improve and asks Claude, in Plan mode, where earlier in the line each comment should have been caught.</p>
         </section>
-        {open ? <PushCard item={item} activity={activity} /> : null}
+        {open ? <PushCard item={item} activity={activity} git={git} /> : null}
+        {open && activity ? <MergeCard item={item} activity={activity} git={git} /> : null}
         <MonitorSessions item={item} />
       </div>
     </aside>
@@ -479,9 +485,8 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
 }
 
 /** Push (M2): git push origin <branch>, on a click, never with force. Shown when there is something to push or commit. */
-function PushCard({ item, activity }: { item: WorkItemListed; activity?: PrActivity }) {
+function PushCard({ item, activity, git }: { item: WorkItemListed; activity?: PrActivity; git: WorkGitSummary | null }) {
   const projectId = useStore((s) => s.projectId);
-  const git = useWorkGit(item);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const branch = item.pr!.branch;

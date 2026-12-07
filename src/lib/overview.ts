@@ -12,7 +12,7 @@ import type { SessionKind, SessionKindInfo, SessionListItem } from '../../shared
 import type { Attention, SessionStatus } from '../../shared/session';
 import type { Observation } from '../../shared/system';
 import type { TicketSummary } from '../../shared/tickets';
-import { isNewComment, type PrActivity, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { inReview, isNewComment, type PrActivity, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { sessionTitle } from './format';
 
 /** What Vactory reports live about a session it holds (the store's `statuses`). */
@@ -49,9 +49,9 @@ export interface PrNews {
 
 const DAY = 86_400_000;
 
-/** "Refine · ENG-42", "Check · /run-specs", "Monitor · #2921", "Improve"; a work session's ticket; null for Other. */
-export function kindLabel(s: SessionKindInfo): string | null {
-  const ticket = s.about?.identifier;
+/** "Refine · ENG-42", "Check · /run-specs", "Monitor · #2921", "Improve"; a work session's ticket; null for Other. Without the ticket where the title starts with it. */
+export function kindLabel(s: SessionKindInfo & { title?: string }): string | null {
+  const ticket = s.about?.identifier && !s.title?.startsWith(`${s.about.identifier} ·`) ? s.about.identifier : undefined;
   switch (s.kind) {
     case 'work':
       return s.about?.pr ? `Monitor · #${s.about.pr}` : (ticket ?? null);
@@ -129,9 +129,12 @@ export function board(items: WorkItemListed[], tickets: TicketSummary[] | null, 
     upNext: tickets === null ? null : tickets.filter((t) => !items.some((i) => i.ticket?.id === t.id || i.ticket?.identifier === t.identifier)),
     // A worktree is created by the session's first message; work that never started is not listed (as in Review).
     inWork: of('work').filter((i) => i.checkoutExists),
-    inReview: of('review'),
+    inReview: of('review').filter((i) => !i.waiting),
+    // In Review, but waiting for someone's confirmation rather than for the person.
+    waiting: of('review').filter((i) => i.waiting),
     prs: of('pr'),
-    doneThisWeek: of('done').filter((i) => now - lastMove(i) < 7 * DAY),
+    // As Review lists it: work closed straight from Work never got there.
+    doneThisWeek: of('done').filter((i) => inReview(i) && now - lastMove(i) < 7 * DAY),
   };
 }
 
@@ -146,7 +149,7 @@ export const openFindings = (item: Pick<WorkItem, 'findings'>) => item.findings.
 
 // ------------------------------------------------------------------ activity
 
-export type ActivityTarget = { kind: 'session'; sessionId: string } | { kind: 'work'; item: Pick<WorkItem, 'id' | 'phase' | 'sessions'> } | { kind: 'observation'; id: string };
+export type ActivityTarget = { kind: 'session'; sessionId: string } | { kind: 'work'; item: Pick<WorkItem, 'id' | 'phase' | 'history' | 'sessions'> } | { kind: 'observation'; id: string };
 
 export type ActivityType = 'run' | 'phase' | 'check' | 'verdict' | 'finding' | 'review' | 'comments' | 'observation';
 
@@ -181,11 +184,13 @@ const prName = (i: WorkItem, a?: PrActivity) => {
 
 function phaseTitle(i: WorkItem, index: number): { title: string; tone?: ActivityEntry['tone'] } {
   const h = i.history[index];
+  const before = i.history[index - 1];
   switch (h.phase) {
     case 'work':
-      return { title: index === 0 ? 'Work started' : 'Sent back to work' };
+      return { title: index === 0 ? 'Work started' : before.phase === 'done' ? 'Reopened' : before.waiting ? 'Back to work after waiting' : 'Sent back to work' };
     case 'review':
-      return { title: 'Moved to Review' };
+      if (h.by === 'github') return { title: 'Pull request closed, back in Review', tone: 'amber' };
+      return { title: h.waiting ? 'Waiting for confirmation' : before?.waiting ? 'Back to review after waiting' : 'Moved to Review' };
     case 'pr':
       return { title: `Pull request ${prName(i)} opened` };
     case 'done':

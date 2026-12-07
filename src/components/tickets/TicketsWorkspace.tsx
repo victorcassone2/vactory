@@ -2,9 +2,9 @@
  * Work › Tickets: the first phase of the work. Tickets come from Linear; the person hones one, by
  * hand or with a skill in a separate session, then starts work on it in a session tied back to it.
  */
-import { LoaderCircle, Pencil, RefreshCw, Search } from 'lucide-react';
+import { ChevronDown, ChevronRight, LoaderCircle, Pencil, RefreshCw, Search } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import type { TicketDetail, TicketSessionLink, TicketSummary } from '../../../shared/tickets';
+import { groupTickets, type TicketDetail, type TicketGroup, type TicketSessionLink, type TicketSummary } from '../../../shared/tickets';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
@@ -27,6 +27,7 @@ import { ConnectLinear } from './ConnectLinear';
 import { DescriptionEditor, hasDraft } from './DescriptionEditor';
 import { SessionLine } from '../SessionLine';
 import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
+import { StatusMenu } from '../TicketStatus';
 import { StartWork } from './StartWork';
 
 /** Skills offered to refine tickets until the person chooses: ones whose name or description is about tickets or specs. */
@@ -152,9 +153,22 @@ function phaseOf(links: TicketSessionLink[], ticketId: string): string | null {
   return null;
 }
 
+/** Whether the list also shows the statuses other than Todo and In Progress; remembered in this browser. */
+const ALL_STATUSES = 'factory.ticketsAllStatuses';
+
 function TicketList() {
   const t = useStore((s) => s.tickets);
   const [q, setQ] = useState(t.query);
+  const [all, setAll] = useState(() => localStorage.getItem(ALL_STATUSES) === '1');
+  const { first, rest } = useMemo(() => groupTickets(t.list), [t.list]);
+  const others = rest.reduce((n, g) => n + g.tickets.length, 0);
+  // A search looks for a ticket whatever its status.
+  const searching = !!t.query.trim();
+  const showOthers = all || searching;
+  const toggle = () => {
+    localStorage.setItem(ALL_STATUSES, all ? '0' : '1');
+    setAll(!all);
+  };
   useEffect(() => {
     if (q === t.query) return;
     const timer = setTimeout(() => setTicketFilter({ query: q }), 350);
@@ -212,10 +226,18 @@ function TicketList() {
           {t.loaded && !t.error && t.list.length === 0 ? (
             <p className="sidebar-note">{t.query.trim() ? `No open ${t.scope === 'mine' ? 'tickets of yours' : 'unassigned tickets'}${inTeam} match “${t.query.trim()}”.` : t.scope === 'mine' ? `No open tickets${inTeam} are assigned to you.` : `No open tickets${inTeam} are unassigned.`}</p>
           ) : null}
-          {t.list.map((x) => (
-            <TicketRow key={x.id} t={x} active={x.identifier === t.selected} phase={phaseOf(t.links, x.id)} />
+          {t.loaded && !t.error && t.list.length > 0 && first.length === 0 && !searching ? <p className="sidebar-note">Nothing in Todo or In Progress{inTeam}.</p> : null}
+          {first.map((g) => (
+            <TicketGroupRows key={g.key} group={g} />
           ))}
-          {t.more ? <p className="sidebar-note">The 50 most recently updated. Search to find others.</p> : null}
+          {t.moreToDo ? <p className="sidebar-note">The 50 most recently updated of these. Search to find others.</p> : null}
+          {others && !searching ? (
+            <button className="link ticket-see-more" aria-expanded={all} onClick={toggle} title={rest.map((g) => `${g.name}: ${g.tickets.length}`).join('\n')}>
+              {all ? <ChevronDown size={12} /> : <ChevronRight size={12} />} {all ? 'See less' : `See more · ${others}${t.more ? '+' : ''} in other statuses`}
+            </button>
+          ) : null}
+          {showOthers ? rest.map((g) => <TicketGroupRows key={g.key} group={g} />) : null}
+          {t.more && showOthers ? <p className="sidebar-note">Not all are listed, only the most recently updated. Search to find others.</p> : null}
         </section>
       ) : (
         <p className="sidebar-note">Connect Linear to see the tickets assigned to you.</p>
@@ -224,14 +246,28 @@ function TicketList() {
   );
 }
 
+function TicketGroupRows({ group }: { group: TicketGroup }) {
+  const selected = useStore((s) => s.tickets.selected);
+  const links = useStore((s) => s.tickets.links);
+  return (
+    <div className="ticket-group" role="group" aria-label={group.name}>
+      <p className="ticket-group-head">
+        <i className="status-dot" style={{ background: group.color }} /> {group.name} <span className="item-count">{group.tickets.length}</span>
+      </p>
+      {group.tickets.map((x) => (
+        <TicketRow key={x.id} t={x} active={x.identifier === selected} phase={phaseOf(links, x.id)} />
+      ))}
+    </div>
+  );
+}
+
 function TicketRow({ t, active, phase }: { t: TicketSummary; active: boolean; phase: string | null }) {
   return (
     <button className={`item ${active ? 'active' : ''}`} onClick={() => selectTicket(t.identifier)} title={`${t.identifier} ${t.title}`}>
-      <i className="status-dot" style={{ background: t.state.color }} aria-label={t.state.name} />
       <span>
         <span className="item-title">{t.title}</span>
         <small className="small">
-          {t.identifier} · {t.state.name}
+          {t.identifier}
           {phase ? ` · ${phase}` : ''}
         </small>
       </span>
@@ -289,9 +325,7 @@ function TicketView({ ticket, reload, replace }: { ticket: TicketDetail; reload:
         </div>
         <h1 className="ticket-title">{ticket.title}</h1>
         <div className="ticket-facts">
-          <span className="ticket-fact">
-            <i className="status-dot" style={{ background: ticket.state.color }} /> {ticket.state.name}
-          </span>
+          <StatusMenu ticket={ticket} onMoved={replace} />
           <span className="ticket-fact">{ticket.priorityLabel}</span>
           <span className="ticket-fact">{ticket.assignee ? (ticket.assignee.id === me ? 'Assigned to you' : `Assigned to ${ticket.assignee.name}`) : 'Unassigned'}</span>
           {!ticket.assignee ? (

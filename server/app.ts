@@ -11,6 +11,7 @@ import type { ClaudeCodeAdapter } from './claude/adapter';
 import { StreamJsonAdapter } from './claude/streamJsonAdapter';
 import { JsonlEventSource } from './jsonlSource';
 import { GitHub } from './github';
+import { AfterMerge, type SettleTiming } from './board';
 import { ImproveStore } from './improve';
 import { LinearClient } from './linearClient';
 import { KeychainSecret, type SecretStore } from './secrets';
@@ -44,6 +45,8 @@ export interface FactoryOptions {
   linear?: { secret?: SecretStore; fetch?: typeof fetch };
   /** The GitHub CLI (default: FACTORY_GH_PATH, else gh on PATH). */
   gh?: string;
+  /** How long Linear's own move after a merge is waited for (tests). */
+  settle?: SettleTiming;
 }
 
 export function claudeVersion(path = process.env.FACTORY_CLAUDE_PATH || 'claude'): Promise<string | null> {
@@ -79,6 +82,7 @@ export async function createFactory(o: FactoryOptions) {
     eventsDir: o.eventsDir,
     factoryHome: o.home,
     externalEvents: (id) => jsonl.eventsFor(id),
+    formerWorktrees: (projectId) => work.worktrees(projectId),
     defaultPermissionMode: () => store.getPreferences().defaultPermissionMode ?? undefined,
   });
   // An observation from a finding in Review, or from review comments on a pull request, is investigated with the work it was found in.
@@ -89,6 +93,8 @@ export async function createFactory(o: FactoryOptions) {
     workContext: async (p, o) => (o.workItem ? workItemContext(p, await work.get(p.id, o.workItem.id), manager, tickets) : null),
   });
   recordFolderBranches({ store, manager, work });
+  const afterMerge = new AfterMerge(linear, work, o.settle);
+  void afterMerge.resume(store.listProjects().map((p) => p.id)).catch((err: Error) => console.warn(`[factory] pending ticket moves could not be read: ${err.message}`));
   const jsonl = new JsonlEventSource(
     o.eventsDir,
     (e) => manager.ingestExternal(e),
@@ -107,7 +113,7 @@ export async function createFactory(o: FactoryOptions) {
     (req: express.Request, res: express.Response, next: express.NextFunction) => (LARGE_ROUTES.some((r) => r.test(req.path)) ? largeJson : smallJson)(req, res, next),
     createSystemApi({ store, manager, improve, adapter, system, investigate }),
     createTicketsApi({ store, manager, linear, tickets, system, work }),
-    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github: new GitHub(o.gh), adapter }),
+    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github: new GitHub(o.gh), adapter, afterMerge }),
     createApi({ store, manager, improve, work, tickets, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
@@ -162,6 +168,7 @@ export async function createFactory(o: FactoryOptions) {
       for (const client of wss.clients) client.terminate();
       server.closeAllConnections();
       jsonl.stop();
+      await afterMerge.stop();
       await manager.shutdown();
       await vite?.close();
       await closed;

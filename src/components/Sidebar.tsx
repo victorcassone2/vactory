@@ -78,7 +78,8 @@ function NavList() {
   const linear = useStore((s) => s.tickets.connection?.status);
   const mine = useStore((s) => s.tickets.mine);
   const openObservations = useStore((s) => s.improve.observations.filter((o) => o.status !== 'closed').length);
-  const inReview = useStore((s) => s.work.items.filter((i) => i.phase === 'review').length);
+  // Work waiting for someone else's confirmation asks nothing of the person, so it is not counted.
+  const inReview = useStore((s) => s.work.items.filter((i) => i.phase === 'review' && !i.waiting).length);
   const openPrs = useStore((s) => s.work.items.filter((i) => i.phase === 'pr').length);
   // Any open pull request with comments newer than the person's last look (from authors they have not hidden).
   const newOnPrs = useStore((s) => s.work.items.some((i) => i.phase === 'pr' && newComments(s, i).length > 0));

@@ -11,6 +11,7 @@ import { linearImageFile } from '../../lib/linearImages';
 import { startTicketWork, toast, useStore } from '../../lib/store';
 import { AttachmentList, usePendingFiles } from '../Attachments';
 import { MODES } from '../Composer';
+import { MoveBackBox, useBoardMove } from '../TicketStatus';
 
 /** What the person prepared for each ticket, kept while this page is open. */
 const drafts = new Map<string, { notes: string; files: Pending[]; dropped: string[] }>();
@@ -42,6 +43,8 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
   const [mode, setMode] = useState(() => lastChoice().mode ?? '');
   const [busy, setBusy] = useState(false);
   const [mainCheckout, setMainCheckout] = useState(false);
+  const [moveTicketBack, setMoveTicketBack] = useState(false);
+  const move = useBoardMove(ticket, 'working');
   const [dragging, setDragging] = useState(false);
   // Ticket images still being read from Linear: starting now would send fewer than the card shows.
   const [fetching, setFetching] = useState(0);
@@ -98,6 +101,7 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
         attachments: files.map(toPayload),
         ticketImages: files.filter((f) => f.source).length,
         checkout: inWorktree ? 'worktree' : 'main',
+        moveTicketBack,
       });
       drafts.delete(ticket.id);
     } catch (err) {
@@ -191,6 +195,7 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
       ) : worktrees ? (
         <p className="card-note">{worktrees.reason} Work starts in the project’s folder.</p>
       ) : null}
+      <MoveBackBox ticket={ticket} decision={move} checked={moveTicketBack} onChange={setMoveTicketBack} />
       {skillValue && pending.files.length ? <p className="attachment-note">With attachments, /{skillValue} reaches Claude as text: skills usually still run.</p> : null}
       <button className="primary wide" disabled={busy || pending.reading > 0 || fetching > 0} onClick={() => void start()}>
         {busy ? <LoaderCircle size={14} className="spin" /> : <Play size={13} fill="currentColor" />} Start work
@@ -198,7 +203,8 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
       <p className="card-note">
         Starts a new session {inWorktree ? <>in its own worktree, from <code>{worktrees?.base ?? 'the base branch'}</code>,</> : <>in {project?.name ?? 'this project'}’s folder{worktrees?.available ? <>, asking Claude to put the work on {folderBranch ? <>the branch <code>{folderBranch}</code></> : 'a branch of its own'} first,</> : null}</>} with a link to the ticket, which Claude reads in Linear
         {notes.trim() ? ', your notes' : ''}
-        {pending.files.length ? ` and ${pending.files.length} file${pending.files.length > 1 ? 's' : ''}${fromTicket ? ` (${fromTicket} from the ticket)` : ''}` : ''}. The session stays linked to {ticket.identifier}.
+        {pending.files.length ? ` and ${pending.files.length} file${pending.files.length > 1 ? 's' : ''}${fromTicket ? ` (${fromTicket} from the ticket)` : ''}` : ''}. The session stays linked to {ticket.identifier}
+        {move?.do === 'move' || (move?.do === 'ask' && moveTicketBack) ? `, which moves from ${ticket.state.name} to ${move.to.name} in Linear` : ''}.
       </p>
     </div>
   );

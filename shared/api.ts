@@ -21,11 +21,12 @@ export const SESSION_KINDS: readonly SessionKind[] = ['work', 'refine', 'check',
 export interface SessionKindInfo {
   kind: SessionKind;
   /** What the kind is about, for the row: a ticket identifier, a skill, a work item. */
-  about?: { identifier?: string; skill?: string; workItemId?: string; /** A Monitor session's pull request number. */ pr?: number };
+  about?: { identifier?: string; /** The ticket's title when the session started from it. */ ticketTitle?: string; skill?: string; workItemId?: string; /** A Monitor session's pull request number. */ pr?: number };
 }
 
 export interface SessionListItem extends SessionKindInfo {
   sessionId: string;
+  /** The person's own name for it; else "ENG-42 · the ticket's title" for a session started from a ticket; else Claude Code's title or the first prompt. */
   title: string;
   lastModified: number;
   status: SessionStatus;
@@ -51,6 +52,8 @@ export interface CheckoutInfo {
   name?: string;
   /** false: a worktree Claude Code has not created yet (before the first message), or one that was removed. */
   exists: boolean;
+  /** The session worked there and the worktree is gone: it can be read, not continued. */
+  removed?: boolean;
 }
 
 /** GET /projects/:id/git[?session=…]: the working tree of a session's checkout, or of the project. */

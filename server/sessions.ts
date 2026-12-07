@@ -8,7 +8,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { ServerMessage } from '../shared/api';
 import { attachmentMeta, type Attachment } from '../shared/attachments';
 import { applyVizEvent, type ComponentMap, type DecisionPayload, type VizEvent } from '../shared/protocol';
@@ -30,7 +30,7 @@ import { ALLOWED_PERMISSION_MODES, type ClaudeCodeAdapter, type ClaudeCodeProces
 import { findForeignProcess, type ForeignProcess } from './claude/liveSessions';
 import { findTranscript, readHistory, SESSION_ID_RE, summarize } from './claude/transcripts';
 import { badRequest, conflict, forbidden, notFound } from './errors';
-import { forgetCheckouts, projectCheckouts } from './git';
+import { checkoutListed, forgetCheckouts, projectCheckouts } from './git';
 import type { Malformed } from './jsonlSource';
 import { NativeVisualizer, permissionComponentId } from './nativeViz';
 import type { Project } from './store';
@@ -65,6 +65,8 @@ export interface ManagerOptions {
   factoryHome: string;
   externalEvents?: (sessionId: string) => VizEvent[];
   findForeign?: (sessionId: string, ownPids: Set<number>) => Promise<ForeignProcess | null>;
+  /** Worktrees the project's work has used, also removed ones (git no longer lists those, but Claude Code keeps their transcripts). */
+  formerWorktrees?: (projectId: string) => Promise<string[]>;
   /** Vactory's own starting permission mode (a preference); undefined leaves it to Claude Code's settings. */
   defaultPermissionMode?: () => PermissionMode | undefined;
 }
@@ -97,13 +99,18 @@ export class SessionManager {
     return sessionId;
   }
 
+  /** Every folder the project's sessions may have worked in: its own, its worktrees, and worktrees its work used that are gone. */
+  async sessionFolders(project: Project): Promise<string[]> {
+    return [...new Set([...(await projectCheckouts(project.path)).map((c) => c.path), ...((await this.opts.formerWorktrees?.(project.id)) ?? [])])];
+  }
+
   /**
    * Where Claude Code stored this session's transcript: under the project's folder or one of its
-   * worktrees. On a miss the worktree list is read again (`retry`), since it is cached and Claude Code
+   * worktrees, removed ones included. On a miss the worktree list is read again (`retry`), since it is cached and Claude Code
    * may have created the worktree moments ago.
    */
   private async findTranscript(project: Project, sessionId: string, retry = true) {
-    const paths = async () => (await projectCheckouts(project.path)).map((c) => c.path);
+    const paths = () => this.sessionFolders(project);
     const found = await findTranscript(await paths(), sessionId);
     if (found || !retry) return found;
     forgetCheckouts();
@@ -179,6 +186,14 @@ export class SessionManager {
     const s = new Set<number>();
     for (const e of this.entries.values()) if (e.proc?.pid) s.add(e.proc.pid);
     return s;
+  }
+
+  /** A session whose worktree was removed can be read, not continued: there is no folder to work in, whether or not its process is still there. */
+  private async requireFolder(entry: Entry): Promise<void> {
+    if (entry.isNew) return; // Claude Code creates its worktree with this message
+    const found = await this.findTranscript(entry.project, entry.state.sessionId);
+    if (!found || found.cwd === entry.project.path || (await checkoutListed(entry.project.path, found.cwd))) return;
+    throw conflict(`This session worked in the worktree ${basename(found.cwd)}, which was removed. You can still read it, but not continue it.`);
   }
 
   private async ensureProcess(entry: Entry): Promise<void> {
@@ -393,6 +408,7 @@ export class SessionManager {
     const body = text.trim();
     if (!body && !attachments.length) throw badRequest('Message is empty');
     if (body.length > 200_000) throw badRequest('Message is too long');
+    await this.requireFolder(entry);
     await this.ensureProcess(entry);
     const meta = attachments.length ? { attachments: attachments.map(attachmentMeta) } : {};
     this.emit(entry, { t: 'user', id: `u-${randomUUID()}`, text: body, ts: new Date().toISOString(), origin: 'factory', ...meta });

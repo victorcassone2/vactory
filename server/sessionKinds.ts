@@ -29,15 +29,23 @@ export async function sessionKinds(projectId: string, { tickets, work, improve }
     const had = out.get(sessionId);
     if (!had || PRECEDENCE.indexOf(info.kind) < PRECEDENCE.indexOf(had.kind)) out.set(sessionId, info);
   };
-  for (const l of refines) add(l.sessionId, { kind: 'refine', about: { identifier: l.identifier, ...(l.skill ? { skill: l.skill } : {}) } });
+  for (const l of refines) add(l.sessionId, { kind: 'refine', about: { identifier: l.identifier, ...(l.title ? { ticketTitle: l.title } : {}), ...(l.skill ? { skill: l.skill } : {}) } });
   for (const i of items) {
     for (const s of i.sessions) {
       const pr = s.role === 'monitor' && i.pr?.number ? { pr: i.pr.number } : {};
-      add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
+      add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier, ...(i.ticket.title ? { ticketTitle: i.ticket.title } : {}) } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
     }
   }
   for (const l of improvements.sessions) add(l.sessionId, { kind: 'improve', ...(l.workItemId ? { about: { workItemId: l.workItemId } } : {}) });
   return out;
+}
+
+/**
+ * "ENG-42 · Rounding in checkout", for a session started from a ticket to work on it, check it or refine
+ * it: its first prompt says only that work starts on a ticket. A name the person gave it wins.
+ */
+export function titleFromTicket({ kind, about }: SessionKindInfo, renamed = false): string | undefined {
+  return !renamed && kind !== 'improve' && about?.identifier && about.ticketTitle ? `${about.identifier} · ${about.ticketTitle}` : undefined;
 }
 
 export const kindOf = (kinds: Map<string, SessionKindInfo>, sessionId: string): SessionKindInfo => kinds.get(sessionId) ?? { kind: 'other' };

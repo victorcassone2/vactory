@@ -4,6 +4,7 @@ import type { ChangedFile } from './api';
  * Work items: one piece of work in progress, from its first session to its pull request. A work item
  * is one checkout (a worktree, or the project's own folder on one branch) and the sessions that
  * worked or checked there. Its phase changes only by the person's action or by what GitHub reports.
+ * Work is done when GitHub says its pull request is merged, or when the person closes it (B6).
  */
 
 export type Phase = 'work' | 'review' | 'pr' | 'done';
@@ -83,6 +84,19 @@ export interface PhaseChange {
   at: string;
   by: 'you' | 'github';
   note?: string;
+  /** Moved to wait for someone's confirmation, not to be reviewed (phase review). */
+  waiting?: true;
+}
+
+/** The status the person chose for the ticket when they merged, until Linear's own automation has run and it holds (B5). */
+export interface TicketMove {
+  to: { id: string; name: string };
+  /** The ticket's status just before the merge. */
+  from: { id: string; name: string };
+  at: string;
+  /** Absent while pending. already: the ticket had the chosen status without Vactory writing it. */
+  result?: 'moved' | 'already' | 'failed';
+  note?: string;
 }
 
 export interface WorkItem {
@@ -95,6 +109,9 @@ export interface WorkItem {
   ticket?: WorkTicket;
   checkout: WorkCheckout;
   phase: Phase;
+  /** Only in phase review: what the work waits for, instead of being reviewed. Every move clears it (B8). */
+  waiting?: { since: string; on: string };
+  ticketMove?: TicketMove;
   history: PhaseChange[];
   sessions: WorkSession[];
   checks: Check[];
@@ -141,6 +158,7 @@ export interface PrComment extends PrCommentReply {
 /** GET /projects/:id/work/:item/monitor: the pull request's comments as GitHub returned them at `readAt`. */
 export interface PrActivity {
   pr: { number: number; url: string; state: 'open' | 'merged' | 'closed'; isDraft: boolean; reviewDecision?: string };
+  merge: PrMerge;
   /** Oldest first. */
   comments: PrComment[];
   /** GitHub had more than the first 100 of some kind. */
@@ -148,6 +166,72 @@ export interface PrActivity {
   /** Commits on the branch that origin does not have (origin/<branch>..refs/heads/<branch>); null when origin has no such branch. */
   unpushed: number | null;
   readAt: string;
+}
+
+export type MergeMethod = 'merge' | 'squash' | 'rebase';
+
+/** One check on the pull request's latest commit, its latest run. other: cancelled, skipped or neutral, neither passed nor failed. */
+export interface PrCheck {
+  name: string;
+  state: 'passed' | 'failed' | 'running' | 'other';
+  /** GitHub's own word for it, e.g. "cancelled". */
+  said: string;
+  url?: string;
+}
+
+/** What GitHub says about merging the pull request. Branch rules and mergeability are GitHub's; checks are judged one by one. */
+export interface PrMerge {
+  /** The commit a merge would merge. */
+  head: string;
+  mergeable: 'yes' | 'conflicts' | 'unknown';
+  /** GitHub's mergeStateStatus, e.g. CLEAN, BLOCKED, BEHIND. */
+  state: string;
+  checks: PrCheck[];
+  /** GitHub has more checks than the first 100. */
+  checksTruncated: boolean;
+  /** The methods the repository allows; the person's default first. */
+  methods: MergeMethod[];
+}
+
+/** Reviewers whose latest decision asks for changes. GitHub's reviewDecision is empty where no review is required, so reviews are read one by one. */
+export function changesRequestedBy(comments: PrComment[]): string[] {
+  const latest = new Map<string, string>();
+  for (const c of comments) if (c.review && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(c.review.state)) latest.set(c.author, c.review.state); // oldest first
+  return [...latest].filter(([, s]) => s === 'CHANGES_REQUESTED').map(([a]) => a);
+}
+
+export interface MergeGate {
+  /** Why it cannot be merged now; null when it can. */
+  blocked: { code: string; error: string } | null;
+  /** What the person should confirm first: GitHub itself may not stop any of it. */
+  problems: string[];
+}
+
+/** Whether a pull request can be merged, and what to confirm first (B-D9). The page and the server use the same rule. */
+export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unpushed'>, local: { uncommitted: number; working: number }): MergeGate {
+  const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+  const problems: string[] = [];
+  const names = (state: PrCheck['state']) => a.merge.checks.filter((c) => c.state === state).map((c) => c.name);
+  if (names('failed').length) problems.push(`Failed: ${names('failed').join(', ')}.`);
+  if (names('running').length) problems.push(`Still running: ${names('running').join(', ')}.`);
+  if (a.merge.checksTruncated) problems.push('GitHub has more checks than Vactory read.');
+  const asked = changesRequestedBy(a.comments);
+  if (asked.length) problems.push(`Changes requested by ${asked.join(', ')}.`);
+  const threads = a.comments.filter((c) => c.thread && !c.thread.resolved).length;
+  if (threads) problems.push(`${n(threads, 'unresolved thread')}.`);
+  if (a.unpushed === null) problems.push('Vactory cannot tell whether every commit here is on GitHub.');
+  if (local.uncommitted) problems.push(`${n(local.uncommitted, 'uncommitted file')} here will not be in the merge.`);
+  if (local.working) problems.push(`${n(local.working, 'session')} of this work ${local.working === 1 ? 'is' : 'are'} still running.`);
+  const blocked = (code: string, error: string): MergeGate => ({ blocked: { code, error }, problems });
+  if (a.pr.state !== 'open') return blocked('phase', `The pull request is ${a.pr.state}.`);
+  if (a.pr.isDraft) return blocked('draft', 'It is a draft. Mark it ready for review first.');
+  if (a.merge.mergeable === 'conflicts' || a.merge.state === 'DIRTY') return blocked('conflicts', 'It has conflicts with its base branch. Ask the Monitor session to merge the base into this branch and resolve them.');
+  if (a.unpushed) return blocked('unpushed', `${n(a.unpushed, 'commit')} here ${a.unpushed === 1 ? 'is' : 'are'} not on GitHub. Push first.`);
+  if (a.merge.state === 'BLOCKED') return blocked('rules', 'The base branch’s rules on GitHub do not allow it yet (a required review or check).');
+  if (a.merge.state === 'BEHIND') return blocked('behind', 'The base branch’s rules require this branch to be up to date. Ask the Monitor session to merge the base into it.');
+  if (a.merge.mergeable === 'unknown') return blocked('unknown', 'GitHub is still working out whether it can be merged. Try again in a moment.');
+  if (!a.merge.head || !a.merge.methods.length) return blocked('unknown', 'GitHub did not say how this can be merged.');
+  return { blocked: null, problems };
 }
 
 /** New since the person last looked (`seenAt`; never looked: everything is new): written, or replied to, by someone else since then. */
@@ -173,6 +257,20 @@ export interface WorkGitSummary {
   checkedOutInstead?: string;
   /** A fingerprint of the uncommitted changes now; with `head`, what a check's verdict is compared with. */
   tree?: string;
+}
+
+/** Done because the person closed it, not because of what GitHub said: only this work can be reopened. */
+export function closedByYou(item: Pick<WorkItem, 'phase' | 'history'>): boolean {
+  return item.phase === 'done' && item.history.at(-1)?.by === 'you';
+}
+
+/**
+ * Whether Review has the work: only once the person moved it there. Work still in Work, or closed
+ * straight from it, was not promoted (or was sent back): it is found in its session.
+ */
+export function inReview(item: Pick<WorkItem, 'phase' | 'history'>): boolean {
+  if (item.phase === 'work') return false;
+  return !(closedByYou(item) && item.history.at(-2)?.phase === 'work');
 }
 
 const WORKING: WorkSessionRole[] = ['work', 'follow-up', 'monitor'];

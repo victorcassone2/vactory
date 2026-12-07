@@ -4,10 +4,11 @@
  */
 import { ExternalLink, GitPullRequestArrow, LoaderCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import type { BoardResult } from '../../../shared/board';
 import type { WorkItem, WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
-import { goToSession, loadWork, toast, upsertWorkItem, useStore } from '../../lib/store';
+import { goToSession, moveWork, reportBoard, toast, upsertWorkItem, useStore } from '../../lib/store';
 import { Markdown } from '../Markdown';
 import { EvidenceLabel } from '../viz/Evidence';
 
@@ -39,8 +40,15 @@ function loadDraft(id: string): Draft {
   }
 }
 
+/** The work's pull request; in Review, the form for a new one, also when the last one was closed without merging. */
 export function PullRequestCard({ item }: { item: WorkItemListed }) {
-  return item.pr?.url ? <OpenPullRequest item={item} /> : item.phase === 'review' ? <NewPullRequest item={item} /> : null;
+  const wantsOne = item.phase === 'review' && !item.waiting && (!item.pr?.url || item.pr.state === 'closed');
+  return (
+    <>
+      {item.pr?.url ? <OpenPullRequest item={item} /> : null}
+      {wantsOne ? <NewPullRequest item={item} /> : null}
+    </>
+  );
 }
 
 function NewPullRequest({ item }: { item: WorkItemListed }) {
@@ -87,7 +95,7 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
     setBlocked(null);
     try {
       localStorage.setItem(DRAFT_PR, asDraft ? '1' : '0');
-      const r = await api<{ item: WorkItem; url: string; steps: string[] }>(`/projects/${projectId}/work/${item.id}/pr`, {
+      const r = await api<{ item: WorkItem; url: string; steps: string[]; board?: BoardResult }>(`/projects/${projectId}/work/${item.id}/pr`, {
         method: 'POST',
         body: { title: draft.title, body: draft.body, base, branch, draft: asDraft, draftedByClaude: !!draft.draftedByClaude, confirm },
       });
@@ -95,6 +103,8 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
       localStorage.removeItem(DRAFT_KEY(item.id));
       window.open(r.url, '_blank', 'noopener,noreferrer');
       toast(r.steps.join(' · '));
+      // Only when it did not go as the steps say: usually the ticket is already there.
+      if (r.board && (r.board.result === 'failed' || r.board.result === 'moved')) reportBoard(r.item.ticket?.id, r.board);
     } catch (err) {
       if (err instanceof ApiError && err.data?.code) setBlocked(err.data as unknown as Blocked);
       else toast((err as Error).message, 'error');
@@ -118,7 +128,7 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
   return (
     <section className="card">
       <div className="card-head">
-        <h3>Pull request</h3>
+        <h3>{item.pr?.url ? 'New pull request' : 'Pull request'}</h3>
         <button className="link" disabled={drafting} onClick={() => void draftWithClaude()} title="One turn of Claude Code in Plan mode, saving no session">
           {drafting ? <LoaderCircle size={11} className="spin" /> : <Sparkles size={11} />} Draft with Claude
         </button>
@@ -222,8 +232,8 @@ function BlockedNote({ blocked, onAskCommit, onConfirm }: { blocked: Blocked; on
 function OpenPullRequest({ item }: { item: WorkItemListed }) {
   const projectId = useStore((s) => s.projectId);
   const [busy, setBusy] = useState(false);
-  const [removing, setRemoving] = useState(false);
   const pr = item.pr!;
+  const open = pr.state !== 'merged' && pr.state !== 'closed';
 
   async function refresh(quiet = false) {
     setBusy(true);
@@ -237,21 +247,8 @@ function OpenPullRequest({ item }: { item: WorkItemListed }) {
   }
   // Read from GitHub when the work is opened.
   useEffect(() => {
-    if (item.phase === 'pr') void refresh(true);
+    if (item.phase !== 'done' && open) void refresh(true);
   }, [item.id]);
-
-  async function removeWorktree() {
-    setRemoving(true);
-    try {
-      await api(`/projects/${projectId}/work/${item.id}/worktree/remove`, { method: 'POST' });
-      toast('Worktree removed. The branch is kept.');
-      void loadWork();
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    } finally {
-      setRemoving(false);
-    }
-  }
 
   return (
     <section className="card">
@@ -272,11 +269,15 @@ function OpenPullRequest({ item }: { item: WorkItemListed }) {
       <a className="secondary bordered tiny pr-link" href={pr.url} target="_blank" rel="noopener noreferrer">
         <ExternalLink size={12} /> Open on GitHub
       </a>
-      {item.phase === 'done' && item.checkout.kind === 'worktree' && item.checkoutExists ? (
-        <button className="secondary bordered tiny" style={{ marginLeft: 8 }} disabled={removing} onClick={() => void removeWorktree()} title="git worktree remove, without --force: refused if anything would be lost. The branch is kept.">
-          Remove worktree
-        </button>
+      {item.phase === 'review' && open ? (
+        <>
+          <button className="primary wide" style={{ marginTop: 10 }} onClick={() => void moveWork(item.id, 'pr').catch((e: Error) => toast(e.message, 'error'))}>
+            Back to Monitor
+          </button>
+          <p className="card-note">Its pull request is still open. Push new commits, and merge, in Monitor.</p>
+        </>
       ) : null}
+      {item.phase === 'review' && pr.state === 'closed' ? <p className="card-note">Closed without merging, so the work is not done. Create a new pull request below (one that was reopened is found), or close the work.</p> : null}
     </section>
   );
 }

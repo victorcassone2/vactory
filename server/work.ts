@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Phase, WorkItem, WorkSession } from '../shared/work';
+import { closedByYou, type Phase, type WorkItem, type WorkSession } from '../shared/work';
 import { conflict, notFound } from './errors';
 import { writeJsonAtomic } from './store';
 import type { TicketStore } from './tickets';
@@ -21,10 +21,16 @@ interface WorkFile {
 
 export type NewWorkItem = Pick<WorkItem, 'title' | 'checkout'> & Partial<Pick<WorkItem, 'ticket'>>;
 
-/** Moves an item to a phase and records who moved it and when. Callers decide whether the move is allowed. */
-export function movePhase(item: WorkItem, to: Phase, by: 'you' | 'github', note?: string) {
+/**
+ * Moves an item to a phase and records who moved it and when. Callers decide whether the move is
+ * allowed. Every move ends a wait (B8); `waiting` starts one, saying what for.
+ */
+export function movePhase(item: WorkItem, to: Phase, by: 'you' | 'github', note?: string, waiting?: string) {
+  const at = new Date().toISOString();
   item.phase = to;
-  item.history.push({ phase: to, at: new Date().toISOString(), by, ...(note ? { note } : {}) });
+  if (waiting) item.waiting = { since: at, on: waiting };
+  else delete item.waiting;
+  item.history.push({ phase: to, at, by, ...(note ? { note } : {}), ...(waiting ? { waiting: true as const } : {}) });
 }
 
 const ownerOf = (d: WorkFile, sessionId: string) => d.items.find((i) => i.sessions.some((s) => s.sessionId === sessionId));
@@ -167,6 +173,32 @@ export class WorkStore {
     item.checkout.branch = branch;
     await this.persist(projectId, d);
     return item;
+  }
+
+  /**
+   * Work the person closed goes back to Work. Found and moved without a pause in between, so it cannot
+   * share a checkout with open work (I9): its worktree, or in the project's folder its branch or ticket.
+   */
+  async reopen(projectId: string, id: string): Promise<WorkItem> {
+    const d = await this.load(projectId);
+    const item = d.items.find((i) => i.id === id);
+    if (!item) throw notFound('No such work item');
+    if (item.phase !== 'done') return item; // reopened already
+    if (!closedByYou(item)) throw conflict(`GitHub finished this work: its pull request was ${item.pr?.state ?? 'merged'}. Start new work instead.`);
+    const a = item.checkout;
+    const same = (b: WorkItem) =>
+      a.kind === 'worktree' ? b.checkout.kind === 'worktree' && b.checkout.path === a.path : b.checkout.kind === 'main' && ((!!a.branch && b.checkout.branch === a.branch) || (!!item.ticket && b.ticket?.id === item.ticket.id));
+    const other = d.items.find((b) => b !== item && b.phase !== 'done' && same(b));
+    if (other) throw conflict(`Another open piece of work, “${other.title || 'untitled'}”, ${a.kind === 'worktree' ? 'is in this worktree' : a.branch && other.checkout.kind === 'main' && other.checkout.branch === a.branch ? `is on ${a.branch}` : `is open for ${item.ticket!.identifier} in the project’s folder`}. Close it first, or continue there.`);
+    movePhase(item, 'work', 'you', 'Reopened');
+    item.updatedAt = new Date().toISOString();
+    await this.persist(projectId, d);
+    return item;
+  }
+
+  /** Every worktree the project's work has used, whether or not it still exists: Claude Code keeps the transcripts of a removed one. */
+  async worktrees(projectId: string): Promise<string[]> {
+    return [...new Set((await this.load(projectId)).items.flatMap((i) => (i.checkout.kind === 'worktree' ? [i.checkout.path] : [])))];
   }
 
   /** Adds a session to an item; a session that already belongs to another item is refused (I3). */

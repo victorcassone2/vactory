@@ -55,6 +55,8 @@ export interface TranscriptSummary {
   /** The checkout the session works in: the folder whose transcripts hold it. */
   cwd: string;
   title: string;
+  /** The title is the person's own (/rename), not generated or the first prompt. */
+  renamed: boolean;
   lastModified: number;
   createdAt?: string;
   gitBranch?: string;
@@ -162,6 +164,7 @@ export async function summarize(path: string, sessionId: string, cwd: string): P
     sessionId,
     cwd,
     title: (custom ?? ai ?? first.prompt).replace(/\s+/g, ' ').slice(0, 160),
+    renamed: custom !== undefined,
     lastModified: st.mtimeMs,
     createdAt: first.created,
     gitBranch: branch,

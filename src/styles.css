@@ -329,7 +329,8 @@ textarea.field:focus {
   background: var(--paper);
   box-shadow: var(--shadow-pop);
 }
-.menu button {
+/* A popover that asks something (confirm-pop) has ordinary buttons. */
+.menu:not(.confirm-pop) button {
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -348,7 +349,7 @@ textarea.field:focus {
   top: 6px;
   font-size: 11px;
 }
-.menu button:hover:not(:disabled) {
+.menu:not(.confirm-pop) button:hover:not(:disabled) {
   background: var(--blue);
   color: #fff;
 }
@@ -3485,6 +3486,78 @@ button.ov-pill:hover {
   color: var(--blue);
 }
 
+/* a ticket's status in Linear: a chip that opens its team's statuses */
+.ticket-status {
+  display: inline-flex;
+  flex: none;
+}
+.ticket-status .ticket-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ticket-status .menu {
+  left: 0;
+  right: auto;
+  min-width: 190px;
+  max-height: 340px;
+  overflow: auto;
+}
+.session-bar .ticket-status .menu,
+.panel .ticket-status .menu {
+  left: auto;
+  right: 0;
+}
+.ticket-status-loading {
+  padding: 6px 10px;
+}
+
+/* tickets by status: Todo, In Progress, then the rest behind See more */
+.ticket-group {
+  margin-bottom: 12px;
+}
+.ticket-group-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 10px 3px;
+  font-size: 11.5px;
+  font-weight: 620;
+  color: var(--ink-2);
+}
+.ticket-see-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 12px 8px;
+  font-size: 12px;
+}
+
+/* Start Review and its arrow */
+.start-review {
+  display: flex;
+  align-items: center;
+}
+.start-review .start-review-more {
+  width: 22px;
+  height: 26px;
+  color: var(--muted);
+}
+.composer .start-review > .menu {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+.wait-form {
+  min-width: 340px;
+}
+.confirm-pop .small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.session-bar .confirm-pop {
+  min-width: 320px;
+}
+
 /* worktrees */
 .new-session-row {
   display: flex;
@@ -3693,6 +3766,73 @@ textarea.field.mono {
   gap: 5px;
   margin-top: 6px;
   text-decoration: none;
+}
+
+.done-actions {
+  gap: 8px;
+  margin-top: 8px;
+}
+.waiting-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.waiting-card .md {
+  font-size: 13.5px;
+}
+.waiting-comments {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+/* Merge */
+.merge-checks {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  font-size: 12.5px;
+}
+.merge-checks li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+}
+.merge-checks li > :first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: inherit;
+}
+.merge-checks .p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.merge-checks .small {
+  flex: none;
+}
+.merge-blocked {
+  margin: 8px 0;
+  font-size: 13px;
+}
+.merge-problems {
+  margin: 8px 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--amber, #b26b00);
+}
+.merge-confirm {
+  overflow-wrap: anywhere;
+}
+.ov-waiting-on {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 /* Monitor */

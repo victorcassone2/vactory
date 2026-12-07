@@ -8,6 +8,7 @@ import { IMAGE_TYPES } from '../shared/attachments';
 import type { TicketSessionLink, TicketSkill } from '../shared/tickets';
 import { AttachmentsInput, checkAttachments, sniffImage } from './attachments';
 import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
+import { followWork } from './board';
 import { badRequest, parseBody as body } from './errors';
 import { defaultBase, refExists } from './git';
 import { LinearClient, MAX_IMAGE_BYTES } from './linearClient';
@@ -16,7 +17,7 @@ import type { Project, Store } from './store';
 import type { SystemService } from './systemApi';
 import { refineTicketPrompt, workTicketPrompt, type FolderBranch } from './ticketPrompts';
 import type { TicketStore } from './tickets';
-import type { WorkStore } from './work';
+import { movePhase, type WorkStore } from './work';
 import { newWorktreeCheckout, ticketWorktreeName } from './worktrees';
 
 /** A Linear id or identifier (ENG-123); nothing else reaches Linear as one. */
@@ -28,6 +29,9 @@ function ticketParam(req: Request): string {
 
 /** A skill or command name, as /name runs it (plugin skills are namespaced: plugin:skill). */
 export const SKILL_NAME = z.string().regex(/^[\w:.-]{1,100}$/, 'Invalid skill name');
+
+/** A status's id in Linear. */
+export const STATE_ID = z.string().regex(/^[\w-]{1,64}$/, 'Invalid status');
 
 const UploadInput = z.object({ name: z.string().trim().min(1).max(255), mediaType: z.enum(IMAGE_TYPES), data: z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/, 'Not base64') }).strict();
 
@@ -41,6 +45,8 @@ const WorkInput = z
     ticketImages: z.number().int().min(0).max(20).default(0),
     /** worktree: Claude Code works in a worktree of its own for this ticket; main: in the project's folder. */
     checkout: z.enum(['worktree', 'main']).default('main'),
+    /** The ticket is already past In Progress (in review, QA, done): move it back there. */
+    moveTicketBack: z.boolean().default(false),
   })
   .strict();
 
@@ -98,6 +104,13 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     res.json(await linear.teams());
   });
 
+  /** A team's statuses, in the order of its board. */
+  api.get('/linear/teams/:key/states', async (req, res) => {
+    const key = String(req.params.key);
+    if (!/^[A-Za-z0-9]{1,20}$/.test(key)) throw badRequest('Invalid team');
+    res.json(await linear.states(key));
+  });
+
   api.get('/tickets', async (req, res) => {
     const scope = req.query.scope === 'unassigned' ? 'unassigned' : 'mine';
     res.json(await linear.list(scope, String(req.query.q ?? '').slice(0, 200), String(req.query.team ?? '').slice(0, 50)));
@@ -129,6 +142,12 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     res.json(await linear.assignToMe(ticketParam(req)));
   });
 
+  /** The status menu: `from` is the status the page showed; a ticket moved meanwhile is left alone (B4). */
+  api.post('/tickets/:ticket/state', async (req, res) => {
+    const { to, from } = body(z.object({ to: STATE_ID, from: STATE_ID }).strict(), req);
+    res.json(await linear.setState(ticketParam(req), to, from));
+  });
+
   // ---------------------------------------------------------------- sessions from tickets (per project)
 
   /** Sessions per ticket: refining sessions, and the work sessions of work items started from a ticket. */
@@ -138,7 +157,7 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
       i.ticket
         ? i.sessions
             .filter((s) => s.role === 'work' || s.role === 'follow-up')
-            .map((s) => ({ sessionId: s.sessionId, ticketId: i.ticket!.id, identifier: i.ticket!.identifier, purpose: 'work' as const, ...(s.skill ? { skill: s.skill } : {}), createdAt: s.createdAt }))
+            .map((s) => ({ sessionId: s.sessionId, ticketId: i.ticket!.id, identifier: i.ticket!.identifier, ...(i.ticket!.title ? { title: i.ticket!.title } : {}), purpose: 'work' as const, ...(s.skill ? { skill: s.skill } : {}), createdAt: s.createdAt }))
         : [],
     );
     res.json([...(await tickets.sessions(id)), ...fromWork].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
@@ -155,7 +174,7 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     await skillFor(p, skill);
     const t = await linear.issue(ticketParam(req));
     const sessionId = await manager.startWith(p, refineTicketPrompt(t, skill), 'plan');
-    res.json(await tickets.link(p.id, { sessionId, ticketId: t.id, identifier: t.identifier, purpose: 'refine', skill }));
+    res.json(await tickets.link(p.id, { sessionId, ticketId: t.id, identifier: t.identifier, title: t.title, purpose: 'refine', skill }));
   });
 
   /** The handoff into development: a session tied to the ticket, with the person's notes and files. */
@@ -183,8 +202,11 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
       { title: t.title, ticket, checkout: wt ?? { kind: 'main' } },
       { sessionId, role: 'work', ...(input.skill ? { skill: input.skill } : {}) },
     );
-    const link: TicketSessionLink & { workItemId: string } = { sessionId, ticketId: t.id, identifier: t.identifier, purpose: 'work', ...(input.skill ? { skill: input.skill } : {}), createdAt: new Date().toISOString(), workItemId: item.id };
-    res.json(link);
+    // Working on it again ends a wait for someone's confirmation.
+    if (item.waiting) await work.update(p.id, item.id, (i) => movePhase(i, 'work', 'you', 'Work started again'));
+    const board = await followWork(linear, t, 'working', { back: input.moveTicketBack });
+    const link: TicketSessionLink & { workItemId: string } = { sessionId, ticketId: t.id, identifier: t.identifier, title: t.title, purpose: 'work', ...(input.skill ? { skill: input.skill } : {}), createdAt: new Date().toISOString(), workItemId: item.id };
+    res.json({ ...link, board });
   });
 
   return api;

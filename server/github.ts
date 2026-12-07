@@ -1,13 +1,15 @@
 /**
- * Vactory's only writes outside its own data: pushing a branch and creating a pull request, both on
- * the person's click (Create PR, and Push in Monitor). Everything here runs with fixed argument lists
- * and no shell; text the person wrote reaches gh as one argument (the title) or on standard input (the
- * body) (I8). Nothing here force-pushes, resets, removes with --force or deletes a branch (I6), and
- * nothing posts to a pull request (M2): comments are only read.
+ * Vactory's only writes to git remotes and GitHub: pushing a branch, creating a pull request, marking
+ * it ready for review and merging it, each on the person's click. Everything here runs with fixed
+ * argument lists and no shell; text the person wrote reaches gh as one argument (the title) or on
+ * standard input (the body) (I8). Nothing here force-pushes, resets, removes with --force, deletes a
+ * branch (I6) or merges past GitHub's rules (B7), and nothing posts comments or reviews to a pull
+ * request (M2): they are only read.
  *
  * gh runs with the person's own login; Vactory keeps no GitHub token.
  */
 import { execFile } from 'node:child_process';
+import type { MergeMethod } from '../shared/work';
 import { git, refExists, safeRef, type GitRun } from './git';
 
 /** gh, with a fixed argument list; `input` goes on standard input. */
@@ -50,12 +52,18 @@ export function prRef(url: string): { host: string; owner: string; repo: string;
 
 /**
  * A pull request's state, conversation comments, reviews and review threads (the first 100 of each,
- * and 50 comments per thread). Read-only. Verified with gh 2.15.0 (docs/plans/monitor-phase.md §3).
+ * and 50 comments per thread), and what GitHub says about merging it: mergeability, the checks on its
+ * latest commit, and the methods the repository allows. Read-only. Verified with gh 2.15.0
+ * (docs/plans/monitor-phase.md §3, docs/plans/board-and-merge.md §3).
  */
 export const PR_ACTIVITY_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod
     pullRequest(number: $number) {
-      number state isDraft url headRefName reviewDecision updatedAt
+      number state isDraft url headRefName reviewDecision updatedAt mergeable mergeStateStatus headRefOid
+      commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename
+        ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { workflowRun { event workflow { name } } } }
+        ... on StatusContext { context state targetUrl createdAt } } } } } } }
       comments(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } createdAt url body } }
       reviews(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } state submittedAt url body } }
       reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line originalLine
@@ -105,18 +113,18 @@ export class GitHub {
   }
 
   /**
-   * The pull request's activity, as GitHub returns it (the raw `pullRequest` object). The query is a
+   * The pull request's activity, as GitHub returns it (the raw `repository` object). The query is a
    * constant on standard input; the only arguments are the host, owner, repository and number taken
    * from the pull request's URL (I8). Nothing from a comment or the person goes into them.
    */
-  async activity(cwd: string, url: string): Promise<{ ok: true; pr: Record<string, any> } | { ok: false; error: string }> {
+  async activity(cwd: string, url: string): Promise<{ ok: true; repository: Record<string, any> } | { ok: false; error: string }> {
     const ref = prRef(url);
     if (!ref) return { ok: false, error: 'This is not a pull request URL Vactory can read.' };
     const args = ['api', 'graphql', '--hostname', ref.host, '-f', `owner=${ref.owner}`, '-f', `repo=${ref.repo}`, '-F', `number=${ref.number}`, '-F', 'query=@-'];
     const r = await gh(this.path, args, cwd, PR_ACTIVITY_QUERY);
     try {
-      const pr = JSON.parse(r.stdout)?.data?.repository?.pullRequest;
-      if (r.ok && pr) return { ok: true, pr };
+      const repository = JSON.parse(r.stdout)?.data?.repository;
+      if (r.ok && repository?.pullRequest) return { ok: true, repository };
     } catch {
       /* reported below */
     }
@@ -130,6 +138,22 @@ export class GitHub {
     const login = r.ok ? r.stdout.trim() : '';
     if (/^[\w-]{1,100}$/.test(login)) this.you = login;
     return this.you ?? null;
+  }
+
+  /** gh pr ready: a draft becomes ready for review. */
+  async ready(cwd: string, url: string): Promise<GitRun> {
+    if (!prRef(url)) return { ok: false, stdout: '', stderr: 'This is not a pull request URL Vactory can use.' };
+    return gh(this.path, ['pr', 'ready', url], cwd);
+  }
+
+  /**
+   * gh pr merge, for exactly the commit the person was shown: GitHub refuses if the branch has moved
+   * since (B7). Never --admin (GitHub's rules stand), never --auto, and no branch is deleted. Whether it
+   * merged is read back from GitHub by the caller, not taken from this.
+   */
+  async merge(cwd: string, url: string, method: MergeMethod, head: string): Promise<GitRun> {
+    if (!prRef(url) || !/^[0-9a-f]{40}$/.test(head)) return { ok: false, stdout: '', stderr: 'This is not a pull request Vactory can merge.' };
+    return gh(this.path, ['pr', 'merge', url, `--${method}`, '--match-head-commit', head], cwd);
   }
 
   /** git push origin <branch>: Monitor's Push (M2). Never --force; a rejected push is reported. */

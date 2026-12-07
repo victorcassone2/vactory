@@ -12,6 +12,29 @@ type Issue = Record<string, any>;
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8cfc0f01f0005000201a1e0a6c40000000049454e44ae426082', 'hex');
 export const TINY_PNG = PNG;
 
+/** The statuses of each team's board, as a typical team has them (ids are per team in Linear; here one set serves all). */
+export const STATES = Object.fromEntries(
+  (
+    [
+      ['Triage', 'triage', 0],
+      ['Backlog', 'backlog', 0],
+      ['Todo', 'unstarted', 1],
+      ['QA', 'started', 3],
+      ['In Review', 'started', 2],
+      ['In Progress', 'started', 1],
+      ['Done', 'completed', 0],
+      ['Canceled', 'canceled', 0],
+      ['Duplicate', 'duplicate', 0],
+    ] as const
+  ).map(([name, type, position]) => [name, { id: `state-${name.toLowerCase().replace(/ /g, '-')}`, name, type, position, color: name === 'Todo' ? '#e2e2e2' : '#5e6ad2' }]),
+) as Record<'Triage' | 'Backlog' | 'Todo' | 'In Progress' | 'In Review' | 'QA' | 'Done' | 'Canceled' | 'Duplicate', { id: string; name: string; type: string; position: number; color: string }>;
+
+/** A status as an issue has it (without its place on the board). */
+export const stateOf = (name: keyof typeof STATES) => {
+  const { id, type, color } = STATES[name];
+  return { id, name, type, color };
+};
+
 export function issue(n: number, fields: Partial<Issue> = {}): Issue {
   return {
     id: `issue-${n}`,
@@ -21,7 +44,7 @@ export function issue(n: number, fields: Partial<Issue> = {}): Issue {
     priority: 2,
     priorityLabel: 'High',
     updatedAt: new Date(Date.UTC(2026, 11, 1, 0, n)).toISOString(),
-    state: { name: 'Todo', type: 'unstarted', color: '#e2e2e2' },
+    state: stateOf('Todo'),
     assignee: null,
     team: { key: 'ENG', name: 'Engineering' },
     project: null,
@@ -47,6 +70,8 @@ export function fakeLinear() {
     viewer,
     issues: [] as Issue[],
     teams: [{ key: 'ENG', name: 'Engineering' }] as { key: string; name: string }[],
+    /** Each team's statuses, in no particular order, as Linear returns them. */
+    states: Object.values(STATES) as { id: string; name: string; type: string; position: number; color: string }[],
     /** GraphQL operations received: name, variables and the Authorization header. */
     operations: [] as { name: string; variables: any; auth: string | null }[],
     /** Every request, with its Authorization header. */
@@ -67,9 +92,12 @@ export function fakeLinear() {
         return { viewer, organization: { name: 'Acme', urlKey: 'acme' } };
       case 'VactoryTeams':
         return { teams: { nodes: state.teams.slice(0, v.first) } };
+      case 'VactoryStates':
+        return { teams: { nodes: state.teams.some((t) => t.key === v.team) ? [{ states: { nodes: state.states.map((s) => ({ ...s })) } }] : [] } };
       case 'VactoryTickets': {
         const f = v.filter ?? {};
         let list = state.issues.filter((i) => !(f.state?.type?.nin ?? []).includes(i.state.type));
+        if (f.state?.or) list = list.filter((i) => f.state.or.some((c: any) => c.name.eqIgnoreCase.toLowerCase() === i.state.name.toLowerCase()));
         if (f.assignee?.isMe?.eq) list = list.filter((i) => i.assignee?.id === viewer.id);
         if (f.assignee?.null) list = list.filter((i) => !i.assignee);
         if (f.team?.key?.eq) list = list.filter((i) => i.team.key === f.team.key.eq);
@@ -88,6 +116,11 @@ export function fakeLinear() {
         if (!i) throw new Error('Entity not found: Issue');
         if ('description' in v.input) i.description = v.input.description;
         if ('assigneeId' in v.input) i.assignee = v.input.assigneeId === viewer.id ? { id: viewer.id, name: viewer.name } : { id: v.input.assigneeId, name: 'Someone' };
+        if ('stateId' in v.input) {
+          const s = state.states.find((x) => x.id === v.input.stateId);
+          if (!s) throw new Error('Argument Validation Error - stateId');
+          i.state = { id: s.id, name: s.name, type: s.type, color: s.color };
+        }
         i.updatedAt = new Date().toISOString();
         return { issueUpdate: { success: true, issue: i } };
       }

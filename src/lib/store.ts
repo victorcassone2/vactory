@@ -7,9 +7,10 @@ import type { LinearLinks } from './linear';
 import type { CheckoutStatus, ServerMessage, SessionKind, SessionListItem } from '../../shared/api';
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
-import type { LinearConnection, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketSummary, TicketTeam } from '../../shared/tickets';
+import type { BoardResult } from '../../shared/board';
+import type { LinearConnection, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
-import { isNewComment, workSessionOf, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { inReview, isNewComment, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -138,6 +139,11 @@ export interface AppState {
     teams: TicketTeam[] | null;
     list: TicketSummary[];
     more: boolean;
+    moreToDo: boolean;
+    /** Each team's statuses in the order of its board, by the team's key, once read. */
+    states: Record<string, TicketState[]>;
+    /** Tickets of work on screen as Linear last returned them, by id: their status is read, never kept. */
+    read: Record<string, TicketDetail>;
     loading: boolean;
     loaded: boolean;
     /** Why the list could not be read; an unread list is never shown as empty. */
@@ -215,7 +221,7 @@ let state: AppState = {
   overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
   system: { inventory: null, effective: null, liveSession: null, loading: false, error: null, selection: null, artifactId: null, version: 0 },
   improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
-  tickets: { connection: null, scope: 'mine', team: '', query: '', teams: null, list: [], more: false, loading: false, loaded: false, error: null, mine: null, selected: null, links: [], skills: [] },
+  tickets: { connection: null, scope: 'mine', team: '', query: '', teams: null, list: [], more: false, moreToDo: false, states: {}, read: {}, loading: false, loaded: false, error: null, mine: null, selected: null, links: [], skills: [] },
   ticketSkills: null,
   worktrees: null,
   work: { items: [], loaded: false, error: null, selected: null },
@@ -869,13 +875,13 @@ export async function loadLinearConnection(refresh = false): Promise<LinearConne
 export async function connectLinear(apiKey: string) {
   const connection = await api<LinearConnection>('/linear/connection', { method: 'PUT', body: { apiKey } });
   // The key may be for another workspace, with other teams.
-  setTickets({ connection, loaded: false, error: null, team: '', teams: null });
+  setTickets({ connection, loaded: false, error: null, team: '', teams: null, states: {}, read: {} });
   void loadTickets();
 }
 
 export async function disconnectLinear() {
   await api('/linear/connection', { method: 'DELETE' });
-  setTickets({ connection: { status: 'disconnected' }, list: [], more: false, loaded: false, error: null, mine: null, team: '', teams: null });
+  setTickets({ connection: { status: 'disconnected' }, list: [], more: false, moreToDo: false, loaded: false, error: null, mine: null, team: '', teams: null, states: {}, read: {} });
 }
 
 let ticketsRequest = 0;
@@ -887,7 +893,7 @@ export async function loadTickets() {
   try {
     const r = await api<TicketList>(`/tickets?scope=${scope}&team=${encodeURIComponent(team)}&q=${encodeURIComponent(query.trim())}`);
     if (n !== ticketsRequest) return;
-    setTickets({ list: r.tickets, more: r.more, loading: false, loaded: true, error: null, ...(scope === 'mine' && !team && !query.trim() ? { mine: r.tickets.length } : {}) });
+    setTickets({ list: r.tickets, more: r.more, moreToDo: !!r.moreToDo, loading: false, loaded: true, error: null, ...(scope === 'mine' && !team && !query.trim() ? { mine: r.tickets.length } : {}) });
   } catch (err) {
     if (n !== ticketsRequest) return;
     setTickets({ loading: false, error: (err as Error).message });
@@ -921,15 +927,47 @@ export function openTicket(identifier: string) {
   showList('tickets');
 }
 
-/** Keeps the list row in step with a ticket just read or changed. */
-export function upsertTicket(t: TicketDetail | TicketSummary) {
-  setState((s) => {
-    const i = s.tickets.list.findIndex((x) => x.id === t.id);
-    if (i < 0) return {};
-    const list = [...s.tickets.list];
-    list[i] = { ...list[i], ...pickSummary(t) };
-    return { tickets: { ...s.tickets, list } };
-  });
+/** Keeps the list row, and what work screens show of the ticket, in step with a ticket just read or changed. */
+export function upsertTicket(t: TicketDetail) {
+  setState((s) => ({ tickets: { ...s.tickets, read: { ...s.tickets.read, [t.id]: t }, list: s.tickets.list.map((x) => (x.id === t.id ? { ...x, ...pickSummary(t) } : x)) } }));
+}
+
+/** Reads a ticket from Linear for a work screen: its status, and its comments. Quiet when Linear cannot be asked: the screen then shows no status. */
+export async function readTicket(id: string): Promise<void> {
+  const connection = state.tickets.connection ?? (await loadLinearConnection());
+  if (connection.status !== 'connected') return;
+  const t = await api<TicketDetail>(`/tickets/${encodeURIComponent(id)}`).catch(() => null);
+  if (t) upsertTicket(t);
+}
+
+/** A team's statuses, for the status menus and to say where a ticket will move. */
+export async function loadTeamStates(team: string): Promise<void> {
+  if (state.tickets.states[team]) return;
+  const states = await api<TicketState[]>(`/linear/teams/${encodeURIComponent(team)}/states`).catch(() => null);
+  if (states) setState((s) => ({ tickets: { ...s.tickets, states: { ...s.tickets.states, [team]: states } } }));
+}
+
+/** The status menu: moves the ticket, if it still has the status the page shows; otherwise says so and shows the current one. */
+export async function moveTicket(t: Pick<TicketDetail, 'id' | 'identifier' | 'state'>, to: TicketState): Promise<TicketDetail | null> {
+  try {
+    const moved = await api<TicketDetail>(`/tickets/${encodeURIComponent(t.id)}/state`, { method: 'POST', body: { to: to.id, from: t.state.id } });
+    upsertTicket(moved);
+    toast(`${t.identifier}: ${t.state.name} → ${moved.state.name}`);
+    return moved;
+  } catch (err) {
+    toast((err as Error).message, 'error');
+    void readTicket(t.id);
+    return null;
+  }
+}
+
+/** Says what happened to the ticket because the work moved, and shows its new status. */
+export function reportBoard(ticketId: string | undefined, b: BoardResult | undefined) {
+  if (!b) return;
+  if (b.result === 'moved') toast(`${b.identifier}: ${b.from.name} → ${b.to.name}`);
+  else if (b.result === 'failed') toast(`${b.identifier} was not moved in Linear: ${b.error}`, 'error');
+  else if (b.reason) toast(`${b.identifier} stays where it is in Linear: ${b.reason}.`);
+  if (ticketId) void readTicket(ticketId);
 }
 
 function pickSummary(t: TicketSummary): TicketSummary {
@@ -957,10 +995,11 @@ export async function setSkillPref(key: 'ticketSkills' | 'reviewSkills' | 'impro
   setState({ [key]: names });
 }
 
-async function started(link: TicketSessionLink) {
+async function started({ board, ...link }: TicketSessionLink & { board?: BoardResult }) {
   setTickets({ links: [link, ...state.tickets.links] });
   void loadWork(); // starting work makes (or continues) a work item
   await goToSession(link.sessionId);
+  reportBoard(link.ticketId, board);
 }
 
 /** Refine with a skill: a separate session, in plan mode, opened in Work. */
@@ -969,8 +1008,8 @@ export async function refineTicket(identifier: string, skill: string) {
 }
 
 /** The handoff into development: a session tied to the ticket, with the person's notes and files. */
-export async function startTicketWork(identifier: string, input: { notes: string; skill?: string; mode?: string; attachments: Attachment[]; ticketImages: number; checkout: 'worktree' | 'main' }) {
-  await started(await api<TicketSessionLink>(`/projects/${state.projectId}/tickets/${encodeURIComponent(identifier)}/work`, { method: 'POST', body: input }));
+export async function startTicketWork(identifier: string, input: { notes: string; skill?: string; mode?: string; attachments: Attachment[]; ticketImages: number; checkout: 'worktree' | 'main'; moveTicketBack: boolean }) {
+  await started(await api<TicketSessionLink & { board?: BoardResult }>(`/projects/${state.projectId}/tickets/${encodeURIComponent(identifier)}/work`, { method: 'POST', body: input }));
 }
 
 // ------------------------------------------------------------------ Overview
@@ -1039,7 +1078,9 @@ export function upsertWorkItem(item: WorkItem) {
   setState((s) => {
     const prev = s.work.items.find((x) => x.id === item.id);
     const listed: WorkItemListed = { ...item, checkoutExists: prev?.checkoutExists ?? true };
-    return { work: { ...s.work, items: prev ? s.work.items.map((x) => (x.id === item.id ? listed : x)) : [listed, ...s.work.items] } };
+    // A new pull request replaced the one these comments are from.
+    const stale = !!s.monitor.activity[item.id] && s.monitor.activity[item.id].pr.url !== item.pr?.url;
+    return { ...(stale ? { monitor: { ...s.monitor, activity: omit(s.monitor.activity, item.id) } } : {}), work: { ...s.work, items: prev ? s.work.items.map((x) => (x.id === item.id ? listed : x)) : [listed, ...s.work.items] } };
   });
 }
 
@@ -1060,10 +1101,13 @@ export function openMonitor(id: string) {
   showList('monitor');
 }
 
-/** Where a piece of work is looked at now: its session until Start Review, then Review, then Monitor once its pull request is open. */
-export function openWork(item: Pick<WorkItem, 'id' | 'phase' | 'sessions'>) {
+/**
+ * Where a piece of work is looked at now: its session until the person moves it to Review (and after they
+ * closed it straight from Work), then Review, then Monitor once its pull request is open.
+ */
+export function openWork(item: Pick<WorkItem, 'id' | 'phase' | 'history' | 'sessions'>) {
   if (item.phase === 'pr') return openMonitor(item.id);
-  if (item.phase !== 'work') return openReview(item.id);
+  if (inReview(item)) return openReview(item.id);
   const s = workSessionOf(item) ?? item.sessions.at(-1);
   if (s) void goToSession(s.sessionId);
 }
@@ -1073,18 +1117,54 @@ export function openWork(item: Pick<WorkItem, 'id' | 'phase' | 'sessions'>) {
  * on it. The session itself is left alone.
  */
 export async function startReview(sessionId: string) {
-  const item = await api<WorkItem>(`/projects/${state.projectId}/sessions/${sessionId}/review`, { method: 'POST' });
+  const { board, ...item } = await api<WorkItem & { board?: BoardResult }>(`/projects/${state.projectId}/sessions/${sessionId}/review`, { method: 'POST' });
   upsertWorkItem(item);
   void loadWork();
   openReview(item.id);
+  reportBoard(item.ticket?.id, board);
   return item;
 }
 
+const workAction = <T extends object = WorkItem>(id: string, action: string, body?: object) => api<T>(`/projects/${state.projectId}/work/${id}/${action}`, { method: 'POST', ...(body ? { body } : {}) });
+
+/** Wait for confirmation: the work goes to its own group in Review, saying what it waits for; or that text is changed. */
+export async function waitForConfirmation(id: string, on: string) {
+  upsertWorkItem(await workAction(id, 'wait', { on }));
+}
+
+/** The wait is over and there is something to review; or the open pull request was worked on and goes back to Monitor. */
+export async function moveWork(id: string, to: 'review' | 'pr') {
+  const { board, ...item } = await workAction<WorkItem & { board?: BoardResult }>(id, 'phase', { to });
+  upsertWorkItem(item);
+  openWork(item);
+  reportBoard(item.ticket?.id, board);
+}
+
+/** Close work without a pull request: Done, and nothing else changes. */
+export async function closeWork(id: string) {
+  upsertWorkItem(await workAction(id, 'close'));
+}
+
+/** Work the person closed goes back to Work, and its session opens. */
+export async function reopenWork(id: string) {
+  const item = await workAction(id, 'reopen');
+  upsertWorkItem(item);
+  openWork(item);
+}
+
+/** Remove a finished worktree; the server refuses if anything would be lost. The branch is kept. */
+export async function removeWorktree(id: string) {
+  await workAction(id, 'worktree/remove');
+  toast('Worktree removed. The branch is kept.');
+  await loadWork();
+}
+
 /** Send back to Work: the note (and chosen findings) go to the work session, or a new follow-up session; that session opens. */
-export async function sendBack(id: string, input: { note: string; findings: string[]; newSession: boolean }) {
-  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${id}/send-back`, { method: 'POST', body: input });
+export async function sendBack(id: string, input: { note: string; findings: string[]; newSession: boolean; moveTicketBack: boolean }) {
+  const r = await workAction<{ item: WorkItem; sessionId: string; board?: BoardResult }>(id, 'send-back', input);
   upsertWorkItem(r.item);
   await goToSession(r.sessionId);
+  reportBoard(r.item.ticket?.id, r.board);
 }
 
 export async function loadReviewSkills() {
@@ -1152,6 +1232,28 @@ export async function loadMonitor(itemId: string, refresh = false): Promise<void
     if (state.projectId === projectId) setMonitor((m) => ({ errors: { ...m.errors, [itemId]: (err as Error).message } }));
     if (refresh) throw err;
   }
+}
+
+/** A draft becomes ready for review on GitHub. */
+export async function markReady(itemId: string) {
+  const r = await workAction<{ activity: PrActivity; item: WorkItem }>(itemId, 'pr/ready');
+  setMonitor((m) => ({ activity: { ...m.activity, [itemId]: r.activity } }));
+  upsertWorkItem(r.item);
+}
+
+/** Merge the commit the person was shown, with the problems they accepted; the ticket then gets the status they chose, if any. */
+export async function mergePullRequest(itemId: string, input: { head: string; method: MergeMethod; accepted: string[]; ticketState?: string }) {
+  const r = await workAction<{ item: WorkItem; board?: BoardResult }>(itemId, 'pr/merge', input);
+  upsertWorkItem(r.item);
+  toast(`Merged${r.item.pr?.number ? ` #${r.item.pr.number}` : ''} into ${r.item.pr?.base}`);
+  reportBoard(r.item.ticket?.id, r.board);
+  void loadMonitor(itemId, true).catch(() => {});
+}
+
+/** The item as Vactory has it now: its ticket's move after a merge happens in the background. */
+export async function reloadWorkItem(itemId: string) {
+  const r = await api<{ item: WorkItem }>(`/projects/${state.projectId}/work/${itemId}`).catch(() => null);
+  if (r) upsertWorkItem(r.item);
 }
 
 /** Reads every open pull request of the project. */

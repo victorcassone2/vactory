@@ -86,8 +86,8 @@ export function formatTokens(n: number): string {
 export const NEW_SESSION = 'New session';
 
 /**
- * A session's title, the same in the sidebar and the top bar: Claude Code's own title (custom or
- * generated, from the session list) once there is one, otherwise the first prompt as soon as it is
+ * A session's title, the same in the sidebar and the top bar: the one the session list gives it (the
+ * person's own, the ticket it was started from, or Claude Code's) once there is one, otherwise the first prompt as soon as it is
  * sent (live state), otherwise "New session".
  */
 export function sessionTitle(listed: string | undefined, live: string | undefined): string {

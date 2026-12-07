@@ -26,16 +26,21 @@ export async function itemBase(project: Project, item: WorkItem): Promise<string
 /** The branch an item's commits are on: what its worktree has checked out, or its recorded branch in the project's folder. */
 export const itemHead = (item: WorkItem) => (item.checkout.kind === 'main' && item.checkout.branch ? `refs/heads/${item.checkout.branch}` : 'HEAD');
 
+/** Work in the project's folder that never got a branch of its own. What the folder has checked out now is not this work's change. */
+export const hasNoBranch = (item: WorkItem) => item.checkout.kind === 'main' && !item.checkout.branch;
+export const NO_BRANCH = 'This work has no branch of its own in the project’s folder, so there is no change of its own to show or review.';
+
 /**
  * The item's checkout and what git says about it now. `tree`: also fingerprint the uncommitted
- * changes, which only a check's staleness needs (I5).
+ * changes, which only a check's staleness needs (I5). `branch`: for work in the project's folder with no
+ * branch recorded, the one its session worked on, measured instead of what the folder has checked out (K5).
  */
-export async function itemCheckout(project: Project, item: WorkItem, opts: { tree?: boolean } = {}): Promise<{ root: string | null; git: WorkGitSummary }> {
+export async function itemCheckout(project: Project, item: WorkItem, opts: { tree?: boolean; branch?: string } = {}): Promise<{ root: string | null; git: WorkGitSummary }> {
   const [root, baseRef] = await Promise.all([itemRoot(project, item), itemBase(project, item)]);
   const status = root ? await gitStatus(root) : null;
   if (!root || !status?.isRepo) return { root: null, git: { exists: false, baseRef, uncommitted: [] } };
   const [facts, tree] = await Promise.all([
-    branchFacts(root, baseRef, item.checkout.kind === 'main' ? item.checkout.branch : undefined, status),
+    branchFacts(root, baseRef, item.checkout.kind === 'main' ? (item.checkout.branch ?? opts.branch) : undefined, status),
     opts.tree ? treeFingerprint(root, status.files) : undefined,
   ]);
   const git: WorkGitSummary = {
@@ -53,6 +58,7 @@ export async function itemCheckout(project: Project, item: WorkItem, opts: { tre
 
 /** The item's checkout, which must still exist. */
 export async function requireCheckout(project: Project, item: WorkItem, opts: { tree?: boolean } = {}): Promise<{ root: string; git: WorkGitSummary }> {
+  if (hasNoBranch(item)) throw conflict(NO_BRANCH);
   const c = await itemCheckout(project, item, opts);
   if (!c.root || !c.git.exists) throw conflict('This work’s checkout no longer exists.');
   return { root: c.root, git: c.git };

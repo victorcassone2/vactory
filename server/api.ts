@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { SESSION_KINDS, type CheckoutInfo, type CheckoutStatus, type SessionKind, type SessionListItem } from '../shared/api';
-import { listTranscripts, SESSION_ID_RE } from './claude/transcripts';
+import { listTranscripts, SESSION_ID_RE, summarize } from './claude/transcripts';
 import { badRequest, HttpError, notFound, parseBody as body } from './errors';
 import { AttachmentsInput, checkAttachments } from './attachments';
 
@@ -13,7 +13,7 @@ import { detectLinear, type LinearLinks } from './linear';
 import { checkoutListed, checkoutName, defaultBase, gitDiff, gitStatus, projectCheckouts, worktreeSupport } from './git';
 import type { ImproveStore } from './improve';
 import type { SessionManager } from './sessions';
-import { kindOf, sessionKinds } from './sessionKinds';
+import { kindOf, sessionKinds, titleFromTicket } from './sessionKinds';
 import { projectSkills } from './skills';
 import { Preferences, type Project, type Store } from './store';
 import type { TicketStore } from './tickets';
@@ -63,14 +63,15 @@ export async function requestCheckout(manager: SessionManager, project: Project,
   if (session === undefined || session === '') return { kind: 'main', path: project.path, exists: true };
   const path = await manager.checkoutOf(project, String(session));
   if (path === project.path) return { kind: 'main', path, exists: true };
-  return { kind: 'worktree', path, name: checkoutName(path), exists: await checkoutListed(project.path, path) };
+  const exists = await checkoutListed(project.path, path);
+  return { kind: 'worktree', path, name: checkoutName(path), exists, ...(!exists && (await manager.transcriptOf(project, String(session))) ? { removed: true } : {}) };
 }
 
 export function createApi({ store, manager, improve, work, tickets, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
   const existingCheckout = async (project: Project, session: unknown) => {
     const c = await requestCheckout(manager, project, session);
-    if (!c.exists) throw notFound('This session’s worktree does not exist (yet). Claude Code creates it with the first message.');
+    if (!c.exists) throw notFound(c.removed ? 'This session’s worktree was removed.' : 'This session’s worktree does not exist yet. Claude Code creates it with the first message.');
     return c.path;
   };
 
@@ -129,19 +130,23 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
     const checkouts = await projectCheckouts(project.path);
     const checkoutRef = (cwd: string | undefined, gitBranch?: string): SessionListItem['checkout'] =>
       cwd && cwd !== project.path ? { name: checkoutName(cwd), branch: checkouts.find((c) => c.path === cwd)?.branch ?? gitBranch } : undefined;
-    const transcripts = await listTranscripts(checkouts.map((c) => c.path), limit + 1, wanted ? listed : undefined);
+    // A removed worktree's sessions stay listed, as long as its work is recorded.
+    const transcripts = await listTranscripts(await manager.sessionFolders(project), limit + 1, wanted ? listed : undefined);
     const hasMore = transcripts.length > limit;
     const list: SessionListItem[] = transcripts.slice(0, limit).map((t) => {
       const s = live.get(t.sessionId);
       live.delete(t.sessionId);
-      return { sessionId: t.sessionId, title: t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false, checkout: checkoutRef(t.cwd, t.gitBranch), ...kindOf(kinds, t.sessionId) };
+      const kind = kindOf(kinds, t.sessionId);
+      return { sessionId: t.sessionId, title: titleFromTicket(kind, t.renamed) ?? t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false, checkout: checkoutRef(t.cwd, t.gitBranch), ...kind };
     });
     // Sessions Vactory started whose transcript is not on disk yet go first; older ones it holds go last.
     for (const [sessionId, s] of live) {
       if (!listed(sessionId)) continue;
       const transcript = s.isNew ? null : await manager.transcriptOf(project, sessionId);
       const lastModified = transcript ? await stat(transcript).then((st) => st.mtimeMs, () => Date.now()) : Date.now();
-      const item: SessionListItem = { sessionId, title: s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live, checkout: checkoutRef(s.checkout), ...kindOf(kinds, sessionId) };
+      const kind = kindOf(kinds, sessionId);
+      const own = transcript ? await summarize(transcript, sessionId, s.checkout ?? project.path).then((t) => (t?.renamed ? t.title : undefined), () => undefined) : undefined;
+      const item: SessionListItem = { sessionId, title: own ?? titleFromTicket(kind) ?? s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live, checkout: checkoutRef(s.checkout), ...kind };
       if (s.isNew) list.unshift(item);
       else list.push(item);
     }

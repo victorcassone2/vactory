@@ -2,15 +2,17 @@
  * What the person does with work in Review: run checks, record findings, send it back to Work, and
  * create the pull request. Each card says where its information comes from.
  */
-import { CornerUpLeft, Flag, LoaderCircle, Plus } from 'lucide-react';
+import { Archive, CornerUpLeft, Flag, LoaderCircle, Plus } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { checkIsStale, workSessionOf, type Check, type CheckReport, type Finding, type WorkChanges, type WorkItemListed, type WorkSessionRole } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
-import { addFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, reflectOnWork, runCheck, sendBack, setCheckVerdict, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { addFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, moveWork, reflectOnWork, runCheck, sendBack, setCheckVerdict, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { canClose, canRemoveWorktree, canReopen, CloseWorkForm, removeItsWorktree, reopen } from '../CloseWork';
 import { Markdown } from '../Markdown';
 import { SessionLine, useSessionStatus } from '../SessionLine';
 import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
+import { MoveBackBox, useBoardMove, useWorkTicket } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
 import { PullRequestCard } from './PullRequestCard';
 
@@ -27,21 +29,94 @@ const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up':
 export function ReviewPanel({ item, changes }: { item: WorkItemListed; changes: WorkChanges | null }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [sendBackWith, setSendBackWith] = useState<string[] | null>(null);
+  const hasChange = !!changes && (changes.files.length > 0 || changes.git.uncommitted.length > 0);
+  // Work that waits with no code has nothing to check; what it has is kept in view either way.
+  const reviewable = !item.waiting || hasChange || item.checks.length > 0 || item.findings.length > 0;
   return (
-    <aside className="inspector" aria-label="Review the work">
+    <aside className="inspector" aria-label={item.waiting ? 'When the answer comes' : 'Review the work'}>
       <div className="inspector-head">
-        <h2>Review the work</h2>
-        <p className="small">Final checks before a pull request. You decide what passes.</p>
+        <h2>{item.waiting ? 'When the answer comes' : 'Review the work'}</h2>
+        <p className="small">{item.waiting ? 'Send it back with the answer, or close it when nothing is left to do.' : 'Final checks before a pull request. You decide what passes.'}</p>
       </div>
       <div className="panel">
-        <ChecksCard item={item} changes={changes} onIssues={setDraft} />
-        <FindingsCard item={item} changes={changes} draft={draft} setDraft={setDraft} onFix={(id) => setSendBackWith([id])} />
-        {item.phase === 'review' || item.phase === 'pr' ? <SendBackCard key={sendBackWith?.join() ?? ''} item={item} preset={sendBackWith} onClose={() => setSendBackWith(null)} /> : null}
+        {item.phase === 'done' ? <DoneCard item={item} /> : null}
+        {item.waiting && hasChange ? <BackToReviewCard item={item} /> : null}
+        {item.waiting ? <EndCards item={item} sendBackWith={sendBackWith} setSendBackWith={setSendBackWith} /> : null}
+        {reviewable ? (
+          <>
+            <ChecksCard item={item} changes={changes} onIssues={setDraft} />
+            <FindingsCard item={item} changes={changes} draft={draft} setDraft={setDraft} onFix={(id) => setSendBackWith([id])} />
+          </>
+        ) : null}
+        {item.waiting ? null : <EndCards item={item} sendBackWith={sendBackWith} setSendBackWith={setSendBackWith} />}
         <PullRequestCard item={item} />
         <ReflectCard item={item} />
         <WorkSessions item={item} />
       </div>
     </aside>
+  );
+}
+
+/** Send back to Work, and Close work: the ways out of Review other than a pull request. */
+function EndCards({ item, sendBackWith, setSendBackWith }: { item: WorkItemListed; sendBackWith: string[] | null; setSendBackWith: (ids: string[] | null) => void }) {
+  return (
+    <>
+      {item.phase === 'review' || item.phase === 'pr' ? <SendBackCard key={sendBackWith?.join() ?? ''} item={item} preset={sendBackWith} onClose={() => setSendBackWith(null)} /> : null}
+      {canClose(item) ? <CloseCard item={item} /> : null}
+    </>
+  );
+}
+
+function CloseCard({ item }: { item: WorkItemListed }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="card">
+      {open ? (
+        <>
+          <h3>Close work</h3>
+          <CloseWorkForm item={item} onDone={() => setOpen(false)} />
+        </>
+      ) : (
+        <button className="secondary bordered wide" onClick={() => setOpen(true)} title="Done, without a pull request">
+          <Archive size={13} /> Close work
+        </button>
+      )}
+    </section>
+  );
+}
+
+/** The wait is over and the code is fine: on to its checks and pull request. */
+function BackToReviewCard({ item }: { item: WorkItemListed }) {
+  return (
+    <section className="card">
+      <button className="primary wide" onClick={() => void moveWork(item.id, 'review').catch((e: Error) => toast(e.message, 'error'))}>
+        Confirmed: back to review
+      </button>
+      <p className="card-note">For its checks and pull request.{item.ticket ? ` ${item.ticket.identifier} moves to review in Linear, unless it is already further.` : ''}</p>
+    </section>
+  );
+}
+
+/** Finished work: how it ended, and what is left to tidy up. */
+function DoneCard({ item }: { item: WorkItemListed }) {
+  const at = item.history.at(-1)?.at ?? item.updatedAt;
+  return (
+    <section className="card">
+      <h3>{canReopen(item) ? 'You closed this work' : item.pr?.state === 'closed' ? 'The pull request was closed' : 'The pull request was merged'}</h3>
+      <p className="small">{relativeTime(Date.parse(at))}</p>
+      <div className="flex done-actions">
+        {canReopen(item) ? (
+          <button className="secondary bordered tiny" onClick={() => void reopen(item)} title="It goes back to Work, and its session opens">
+            Reopen work
+          </button>
+        ) : null}
+        {canRemoveWorktree(item) ? (
+          <button className="secondary bordered tiny" onClick={() => void removeItsWorktree(item)} title="git worktree remove, without --force: refused if anything would be lost. The branch is kept.">
+            Remove worktree
+          </button>
+        ) : null}
+      </div>
+    </section>
   );
 }
 
@@ -51,14 +126,17 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
   const [note, setNote] = useState('');
   const [chosen, setChosen] = useState<string[]>(preset ?? []);
   const [newSession, setNewSession] = useState(false);
+  const [moveTicketBack, setMoveTicketBack] = useState(false);
   const [busy, setBusy] = useState(false);
+  const ticket = useWorkTicket(item.ticket);
+  const move = useBoardMove(ticket, 'working', true);
   const openFindings = item.findings.filter((f) => f.status === 'open');
   const hasWorkSession = !!workSessionOf(item);
 
   async function send() {
     setBusy(true);
     try {
-      await sendBack(item.id, { note, findings: chosen, newSession: newSession || !hasWorkSession });
+      await sendBack(item.id, { note, findings: chosen, newSession: newSession || !hasWorkSession, moveTicketBack });
     } catch (err) {
       toast((err as Error).message, 'error');
       setBusy(false);
@@ -77,7 +155,7 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
   return (
     <section className="card">
       <h3>Send back to Work</h3>
-      <textarea className="field" rows={4} autoFocus value={note} onChange={(e) => setNote(e.target.value)} placeholder="What needs to change before a pull request?" aria-label="Note for Claude" />
+      <textarea className="field" rows={4} autoFocus value={note} onChange={(e) => setNote(e.target.value)} placeholder={item.waiting ? 'The answer, and what to do now' : 'What needs to change before a pull request?'} aria-label="Note for Claude" />
       {openFindings.length ? (
         <div className="skill-chooser">
           {openFindings.map((f) => (
@@ -93,6 +171,7 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
           <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> Start a new follow-up session instead
         </label>
       ) : null}
+      <MoveBackBox ticket={ticket} decision={move} checked={moveTicketBack} onChange={setMoveTicketBack} />
       <div className="flex" style={{ marginTop: 10 }}>
         <span className="spacer" />
         <button className="secondary tiny" onClick={() => (setOpen(false), onClose())}>
@@ -104,7 +183,7 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
       </div>
       <p className="card-note">
         {newSession || !hasWorkSession ? 'A new session starts in the same ' : 'Your note goes to the session that did the work, in the same '}
-        {item.checkout.kind === 'worktree' ? 'worktree' : 'folder'}. The work moves back to Work.
+        {item.checkout.kind === 'worktree' ? 'worktree' : 'folder'}. The work moves back to Work{ticket && move?.do === 'move' ? `, and ${ticket.identifier} to ${move.to.name}` : ''}.
       </p>
     </section>
   );

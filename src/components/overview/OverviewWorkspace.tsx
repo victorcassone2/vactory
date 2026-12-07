@@ -142,6 +142,12 @@ export function OverviewWorkspace() {
                 <Lane title="In review" list="review" items={work.inReview} empty="Nothing in review. Choose Start Review in a session when its work is done.">
                   {(i) => <ReviewCard key={i.id} item={i} />}
                 </Lane>
+                {/* Only when there is any: nothing here asks for the person. */}
+                {work.waiting.length ? (
+                  <Lane title="Waiting for confirmation" list="review" items={work.waiting} empty="">
+                    {(i) => <WaitingItemCard key={i.id} item={i} />}
+                  </Lane>
+                ) : null}
                 <Lane title="Pull requests" list="monitor" items={work.prs} empty="No pull requests open.">
                   {(i) => <PrCard key={i.id} item={i} />}
                 </Lane>
@@ -276,13 +282,9 @@ const ACTIVITY_ICON: Record<ActivityEntry['type'], LucideIcon> = {
 function go(t: ActivityTarget) {
   if (t.kind === 'session') return void goToSession(t.sessionId);
   if (t.kind === 'observation') return goToObservation(t.id);
-  return t.item.phase === 'pr' || t.item.phase === 'done' ? openMonitorOrReview(t.item) : openWork(t.item);
-}
-
-/** Done work with a pull request is listed in Monitor; without one, in Review. */
-function openMonitorOrReview(item: { id: string }) {
-  const i = getState().work.items.find((x) => x.id === item.id);
-  return i?.pr?.url ? openMonitor(item.id) : openReview(item.id);
+  // Done work with a pull request is listed in Monitor; other work where it is looked at (closed straight from Work: its session).
+  const done = t.item.phase === 'done' && getState().work.items.find((x) => x.id === t.item.id);
+  return done && done.pr?.url ? openMonitor(done.id) : openWork(t.item);
 }
 
 function ActivityCard({ feed, loading }: { feed: ActivityEntry[]; loading: boolean }) {
@@ -419,6 +421,15 @@ function InWorkCard({ item, rows }: { item: WorkItemListed; rows: SessionRow[] }
         </span>
       ) : null}
       <span className="ov-fact muted">{relativeTime(row?.at || Date.parse(item.updatedAt))}</span>
+    </Card>
+  );
+}
+
+function WaitingItemCard({ item }: { item: WorkItemListed }) {
+  return (
+    <Card ticket={item.ticket?.identifier} title={item.title} onClick={() => openReview(item.id)}>
+      <span className="ov-fact muted">{relativeTime(Date.parse(item.waiting!.since))}</span>
+      <span className="ov-fact ov-waiting-on">{item.waiting!.on}</span>
     </Card>
   );
 }

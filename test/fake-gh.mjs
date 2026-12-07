@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// A stand-in for the GitHub CLI (gh 2.15.0's flags): `auth status`, `pr view`, `pr create`, and the
-// read-only `api graphql` (a pull request's comments, reviews and threads) and `api user`.
+// A stand-in for the GitHub CLI (gh 2.15.0's flags): `auth status`, `pr view`, `pr create`, `pr ready`,
+// `pr merge`, and the read-only `api graphql` (a pull request's comments, reviews, threads, checks and
+// mergeability) and `api user`.
 // Every call is appended to $FAKE_GH_LOG with its argv, stdin and cwd. Pull requests live in
 // $FAKE_GH_STATE (JSON: { auth: boolean, login?: string, prs: [...] }), so tests can see and seed them.
 // A pull request's `activity` is { comments, reviews, reviewThreads } (GraphQL nodes) and `more`
-// (which lists have a next page).
+// (which lists have a next page). Its `merge` is { mergeable, state, checks (GraphQL contexts), head, on }:
+// `head` overrides what the remote branch has; `on` says what `pr merge` does: 'queue' (accepts, merges
+// nothing), 'fail' (refuses), 'fail-merged' (merges, then fails, as when the answer is lost).
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -60,6 +63,38 @@ if (args[0] === 'pr' && args[1] === 'create') {
   process.exit(0);
 }
 
+const remoteHead = (pr) => {
+  if (pr.merge?.head) return pr.merge.head;
+  try {
+    return execFileSync('git', ['ls-remote', '--heads', 'origin', `refs/heads/${pr.headRefName}`], { encoding: 'utf8' }).split('\t')[0];
+  } catch {
+    return '';
+  }
+};
+
+if (args[0] === 'pr' && args[1] === 'ready') {
+  const pr = state.prs.find((p) => p.url === args[2]);
+  if (!pr || args.length !== 3) fail('fake gh: expected pr ready <url>');
+  pr.isDraft = false;
+  save(state);
+  process.exit(0);
+}
+
+if (args[0] === 'pr' && args[1] === 'merge') {
+  const pr = state.prs.find((p) => p.url === args[2]);
+  const method = args.filter((a) => ['--merge', '--squash', '--rebase'].includes(a));
+  if (!pr || method.length !== 1) fail('fake gh: expected pr merge <url> and one method');
+  if (pr.isDraft) fail('GraphQL: Pull Request is still a draft (mergePullRequest)');
+  if (pr.state !== 'OPEN') fail(`Pull request #${pr.number} is already ${pr.state.toLowerCase()}`);
+  if (flag('--match-head-commit') !== remoteHead(pr)) fail('GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)');
+  if (pr.merge?.on === 'fail') fail('GraphQL: Something went wrong while executing your query (mergePullRequest)');
+  if (pr.merge?.on === 'queue') process.exit(0);
+  Object.assign(pr, { state: 'MERGED', mergedAt: new Date().toISOString(), mergedWith: method[0] });
+  save(state);
+  if (pr.merge?.on === 'fail-merged') fail('error connecting to api.github.com');
+  process.exit(0);
+}
+
 if (args[0] === 'api' && args[1] === 'user') {
   if (!state.auth) fail('gh: To use GitHub CLI, please authenticate.');
   process.stdout.write(`${flag('--jq') === '.login' ? (state.login ?? 'octo-me') : JSON.stringify({ login: state.login ?? 'octo-me' })}\n`);
@@ -85,7 +120,15 @@ if (args[0] === 'api' && args[1] === 'graphql') {
   const a = pr.activity ?? {};
   const list = (k) => ({ pageInfo: { hasNextPage: !!a.more?.[k] }, nodes: a[k] ?? [] });
   const { number, state: st, isDraft, url, headRefName, reviewDecision } = pr;
-  process.stdout.write(`${JSON.stringify({ data: { repository: { pullRequest: { number, state: st, isDraft, url, headRefName, reviewDecision: reviewDecision || null, updatedAt: new Date().toISOString(), comments: list('comments'), reviews: list('reviews'), reviewThreads: list('reviewThreads') } } } })}\n`);
+  const m = pr.merge ?? {};
+  const merging = {
+    mergeable: m.mergeable ?? 'MERGEABLE',
+    mergeStateStatus: m.state ?? 'CLEAN',
+    headRefOid: remoteHead(pr),
+    commits: { nodes: [{ commit: { statusCheckRollup: m.checks ? { contexts: { pageInfo: { hasNextPage: false }, nodes: m.checks } } : null } }] },
+  };
+  const allowed = { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, viewerDefaultMergeMethod: 'SQUASH', ...state.repository };
+  process.stdout.write(`${JSON.stringify({ data: { repository: { ...allowed, pullRequest: { number, state: st, isDraft, url, headRefName, reviewDecision: reviewDecision || null, updatedAt: new Date().toISOString(), ...merging, comments: list('comments'), reviews: list('reviews'), reviewThreads: list('reviewThreads') } } } })}\n`);
   process.exit(0);
 }
 

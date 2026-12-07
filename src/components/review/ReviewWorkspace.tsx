@@ -5,15 +5,17 @@
  */
 import { GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw, TriangleAlert } from 'lucide-react';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { PHASE_LABEL, type WorkChanges, type WorkItemListed } from '../../../shared/work';
+import { inReview, PHASE_LABEL, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { loadWork, openMonitor, openTicket, selectWorkItem, showList, toast, useStore } from '../../lib/store';
 import { LETTER, LoadedDiff } from '../DiffView';
 import { ListPane } from '../Sidebar';
+import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
 import { ReviewPanel } from './ReviewPanel';
+import { WaitingCard } from './WaitingCard';
 
 /** The change of the selected item, read again when the code may have changed: a session's turn ended, the work moved, or a pull request was made (the branch may be renamed). */
 export function useWorkChanges(item: WorkItemListed | undefined) {
@@ -41,7 +43,7 @@ export function ReviewWorkspace() {
   const loaded = useStore((s) => s.work.loaded);
   const selected = useStore((s) => s.work.selected);
   // Work is in Review only once the person moved it there, whatever link or earlier selection names it.
-  const item = items.find((i) => i.id === selected && i.phase !== 'work');
+  const item = items.find((i) => i.id === selected && inReview(i));
   const [changes, reload] = useWorkChanges(item);
 
   useEffect(() => {
@@ -80,10 +82,14 @@ function ReviewIntro() {
 
 // ------------------------------------------------------------------ the list
 
-/** Work still in Work is in Sessions until Start Review. Work with an open pull request is in Monitor; Review links there. */
-const GROUPS: { phase: WorkItemListed['phase']; label: string }[] = [
-  { phase: 'review', label: 'In review' },
-  { phase: 'done', label: 'Done' },
+/**
+ * Work still in Work, or closed straight from it, is in Sessions: only the person moves work here. Work
+ * with an open pull request is in Monitor; Review links there.
+ */
+const GROUPS: { key: string; label: string; has: (i: WorkItemListed) => boolean; max?: number }[] = [
+  { key: 'review', label: 'In review', has: (i) => i.phase === 'review' && !i.waiting },
+  { key: 'waiting', label: 'Waiting for confirmation', has: (i) => !!i.waiting },
+  { key: 'done', label: 'Done', has: (i) => i.phase === 'done' && inReview(i), max: 10 },
 ];
 
 function ReviewList() {
@@ -99,12 +105,12 @@ function ReviewList() {
           {prs} pull request{prs === 1 ? '' : 's'} open: in Monitor →
         </button>
       ) : null}
-      {items.some((i) => i.phase === 'review') ? null : <p className="sidebar-note">Nothing in review. Start Review in a session brings its work here.</p>}
+      {items.some((i) => i.phase === 'review' && !i.waiting) ? null : <p className="sidebar-note">Nothing in review. Start Review in a session brings its work here.</p>}
       {GROUPS.map((g) => {
-        const list = items.filter((i) => i.phase === g.phase).slice(0, g.phase === 'done' ? 10 : undefined);
+        const list = items.filter(g.has).slice(0, g.max);
         if (!list.length) return null;
         return (
-          <section key={g.phase}>
+          <section key={g.key}>
             <p className="section-label">{g.label}</p>
             {list.map((i) => (
               <WorkRow key={i.id} item={i} active={i.id === selected} />
@@ -123,9 +129,15 @@ function WorkRow({ item, active }: { item: WorkItemListed; active: boolean }) {
     <button className={`item ${active ? 'active' : ''}`} onClick={() => selectWorkItem(item.id)} title={`${title}\n${where}`}>
       <span>
         <span className="item-title">{title}</span>
-        <small className="small">
-          {relativeTime(Date.parse(item.updatedAt))} · <GitBranch size={10} /> {where}
-        </small>
+        {item.waiting ? (
+          <small className="small">
+            {relativeTime(Date.parse(item.waiting.since))} · {item.waiting.on}
+          </small>
+        ) : (
+          <small className="small">
+            {relativeTime(Date.parse(item.updatedAt))} · <GitBranch size={10} /> {where}
+          </small>
+        )}
       </span>
     </button>
   );
@@ -159,7 +171,7 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
       <article className="system-inner review-view">
         <div className="eyebrow muted ticket-eyebrow">
           <span>
-            {PHASE_LABEL[item.phase]}
+            {item.waiting ? 'Waiting for confirmation' : PHASE_LABEL[item.phase]}
             {item.checkout.kind === 'worktree' ? ` · worktree ${item.checkout.name}` : ' · project folder'}
           </span>
           <span className="spacer" />
@@ -174,6 +186,7 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
               {item.ticket.identifier}
             </button>
           ) : null}
+          <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
           {git?.branch ? (
             <span className="review-branches">
               <code>{git.branch}</code> → <code>{base ?? '?'}</code>
@@ -193,6 +206,7 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
           <EvidenceLabel evidence="observed" source={{ kind: 'git' }} />
         </div>
 
+        {item.waiting ? <WaitingCard key={item.waiting.since} item={item} /> : null}
         {item.phase === 'pr' ? (
           <p className="notice">
             Its pull request is open. Review comments, Push and the Monitor sessions are in{' '}

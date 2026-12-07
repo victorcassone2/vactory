@@ -5,11 +5,15 @@
  */
 
 export interface TicketState {
+  id: string;
   name: string;
-  /** Linear's workflow category: triage, backlog, unstarted, started, completed, canceled. */
+  /** Linear's workflow category: triage, backlog, unstarted, started, completed, canceled, duplicate. */
   type: string;
   color: string;
 }
+
+/** Categories of tickets nobody works on any more; every other ticket is open. */
+export const FINISHED_TYPES = ['completed', 'canceled', 'duplicate'];
 
 export interface TicketTeam {
   /** "ENG": what the team's identifiers start with. */
@@ -51,9 +55,46 @@ export interface TicketDetail extends TicketSummary {
 export type TicketScope = 'mine' | 'unassigned';
 
 export interface TicketList {
+  /** Most recently updated first. */
   tickets: TicketSummary[];
-  /** More match than were returned (the most recently updated come first). */
+  /** More match than were returned. Tickets to do or in progress are then asked for on their own, so others never crowd them out. */
   more: boolean;
+  /** Even of the tickets to do or in progress there are more than were returned. */
+  moreToDo?: boolean;
+}
+
+/** The statuses of work that needs doing, in the order the list shows them. Teams name them alike; each has its own status. */
+const TO_DO: { key: string; names: string[] }[] = [
+  { key: 'todo', names: ['Todo', 'To Do'] },
+  { key: 'in progress', names: ['In Progress'] },
+];
+export const TO_DO_NAMES = TO_DO.flatMap((g) => g.names);
+/** The other open statuses, work not started before work nearly finished. */
+const REST_ORDER = ['unstarted', 'triage', 'backlog', 'started'];
+
+export interface TicketGroup {
+  key: string;
+  name: string;
+  color: string;
+  tickets: TicketSummary[];
+}
+
+/** The list by status: what needs doing (Todo, then In Progress), and the rest, each group keeping the list's order. */
+export function groupTickets(tickets: TicketSummary[]): { first: TicketGroup[]; rest: TicketGroup[] } {
+  const groups = new Map<string, TicketGroup & { type: string }>();
+  for (const t of tickets) {
+    const name = t.state.name.trim();
+    const key = TO_DO.find((g) => g.names.some((n) => n.toLowerCase() === name.toLowerCase()))?.key ?? name.toLowerCase();
+    const g = groups.get(key) ?? { key, name, color: t.state.color, type: t.state.type, tickets: [] };
+    g.tickets.push(t);
+    groups.set(key, g);
+  }
+  const rank = (type: string) => (REST_ORDER.includes(type) ? REST_ORDER.indexOf(type) : REST_ORDER.length);
+  const plain = ({ key, name, color, tickets: list }: TicketGroup): TicketGroup => ({ key, name, color, tickets: list });
+  return {
+    first: TO_DO.flatMap((g) => groups.get(g.key) ?? []).map(plain),
+    rest: [...groups.values()].filter((g) => !TO_DO.some((x) => x.key === g.key)).sort((a, b) => rank(a.type) - rank(b.type) || a.name.localeCompare(b.name)).map(plain),
+  };
 }
 
 /**
@@ -77,6 +118,8 @@ export interface TicketSessionLink {
   sessionId: string;
   ticketId: string;
   identifier: string;
+  /** The ticket's title then; absent on sessions started before it was recorded. */
+  title?: string;
   purpose: TicketSessionPurpose;
   /** The skill the session started with, if any. */
   skill?: string;

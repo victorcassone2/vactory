@@ -1,30 +1,34 @@
 /**
  * API for work items: the work in progress, from its sessions to its review and pull request.
- * A phase changes only here, by the person's action, or by what GitHub reports (I4).
+ * A phase changes only here, by the person's action, or by what GitHub reports (I4). The ticket follows
+ * the person's moves on the Linear board (shared/board.ts); what GitHub reports never moves it (B1).
  */
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { checkIsStale, workSessionOf, type CheckReport, type PrActivity, type ReviewSkill, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
+import type { BoardResult, BoardTarget } from '../shared/board';
+import { deriveStatus, isWorking } from '../shared/session';
+import { checkIsStale, closedByYou, inReview, mergeGate, workSessionOf, type CheckReport, type PrActivity, type ReviewSkill, type TicketMove, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
 import { requestCheckout } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
 import { SESSION_ID_RE } from './claude/transcripts';
-import { badRequest, conflict, parseBody as body } from './errors';
-import { baseBranchOf, changedFiles, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, refExists, safeRef } from './git';
+import { followWork, type AfterMerge } from './board';
+import { badRequest, conflict, HttpError, parseBody as body } from './errors';
+import { baseBranchOf, changedFiles, checkoutListed, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, refExists, safeRef } from './git';
 import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
 import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
 import { branchVsOrigin, PrActivityCache } from './monitor';
-import { itemBase, itemCheckout, itemHead, itemRoot, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
+import { hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
 import { checkPrompt, clip, learnEvidence, monitorPrompt, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
 import { CODE_REVIEW, type Investigator, type SystemService } from './systemApi';
-import { runnableSkills, SKILL_NAME } from './ticketsApi';
+import { runnableSkills, SKILL_NAME, STATE_ID } from './ticketsApi';
 import type { TicketStore } from './tickets';
 import { movePhase, type WorkStore } from './work';
 
@@ -39,6 +43,7 @@ export interface WorkDeps {
   investigate: Investigator;
   github: GitHub;
   adapter: ClaudeCodeAdapter;
+  afterMerge: AfterMerge;
 }
 
 /** Pull request templates GitHub recognises, in the order it looks for them. */
@@ -97,7 +102,7 @@ export async function reviewSkills(system: SystemService, manager: SessionManage
   return [...out.values()];
 }
 
-export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, adapter }: WorkDeps): Router {
+export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, adapter, afterMerge }: WorkDeps): Router {
   const api = Router();
   const prs = new PrActivityCache(github);
   const project = (req: Request) => store.getProject(String(req.params.projectId));
@@ -110,6 +115,24 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const { skill } = body(z.object({ skill: SKILL_NAME }).strict(), req);
     if (!(await reviewSkills(system, manager, p)).some((s) => s.name === skill)) throw badRequest(`/${skill} is not a skill or command available in this project`);
     return skill;
+  };
+
+  /** The ticket follows the work's move, after it (B3); undefined for work without a ticket. */
+  const follow = async (item: WorkItem, target: BoardTarget, opts: { sendingBack?: boolean; back?: boolean } = {}): Promise<{ board?: BoardResult }> => (item.ticket ? { board: await followWork(linear, item.ticket, target, opts) } : {});
+
+  /** What is in the item's checkout now. For work in the project's folder without a branch of its own, by the branch its session worked on (K5). */
+  async function gitOf(p: Project, item: WorkItem) {
+    const s = hasNoBranch(item) ? workSessionOf(item) : undefined;
+    const branch = s ? await manager.branchOf(p, s.sessionId) : undefined;
+    // A name from a transcript that git would not be safely given is not measured, and neither is another branch in its place.
+    if (branch && (await refExists(p.path, `refs/heads/${branch}`).catch(() => null)) === null) return { exists: true, branch, uncommitted: [] };
+    return (await itemCheckout(p, item, { branch })).git;
+  }
+
+  /** The item's sessions that change code or check it and are running now. */
+  const runningSessions = (p: Project, item: WorkItem) => {
+    const ids = new Set(item.sessions.filter((s) => s.role !== 'improve').map((s) => s.sessionId));
+    return manager.projectStates(p.id).filter((s) => ids.has(s.sessionId) && (isWorking(deriveStatus(s)) || s.background.length > 0)).length;
   };
 
   /** A ticketless item takes its first session's title once the session has one, and keeps it. */
@@ -133,25 +156,90 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   api.get('/projects/:projectId/work/:item', async (req, res) => {
     const p = project(req);
     const item = await titled(p, await work.get(p.id, itemParam(req)));
-    res.json({ item, git: (await itemCheckout(p, item)).git });
+    res.json({ item, git: await gitOf(p, item) });
   });
 
-  /** The person moves the work into Review, or sends it back to Work (I4). */
+  /**
+   * The person moves the work into Review (also when its wait for confirmation is over), sends it back
+   * to Work, or, once its open pull request has been worked on again, returns it to Monitor (I4).
+   */
   api.post('/projects/:projectId/work/:item/phase', async (req, res) => {
     const p = project(req);
-    const { to, note } = body(z.object({ to: z.enum(['review', 'work']), note: z.string().trim().max(20_000).optional() }).strict(), req);
+    const { to, note } = body(z.object({ to: z.enum(['review', 'work', 'pr']), note: z.string().trim().max(20_000).optional() }).strict(), req);
     const id = itemParam(req);
     const current = await work.get(p.id, id);
-    if (current.phase === to) return res.json(current);
-    const allowed = to === 'review' ? current.phase === 'work' : current.phase === 'review' || current.phase === 'pr';
-    if (!allowed) throw conflict(`This work is in ${current.phase}; it cannot move to ${to}.`);
-    res.json(await work.update(p.id, id, (i) => movePhase(i, to, 'you', note || undefined)));
+    if (current.phase === to && !current.waiting) return res.json(current);
+    const open = !!current.pr?.url && current.pr.state !== 'merged' && current.pr.state !== 'closed';
+    const allowed = to === 'review' ? current.phase === 'work' || !!current.waiting : to === 'pr' ? open && (current.phase === 'work' || current.phase === 'review') : current.phase === 'review' || current.phase === 'pr';
+    if (!allowed) throw conflict(to === 'pr' && !open ? 'This work has no open pull request.' : `This work is in ${current.phase}; it cannot move to ${to}.`);
+    if (to === 'review' && current.waiting) {
+      const { git } = await requireCheckout(p, current);
+      if (!git.ahead && !git.uncommitted.length) throw conflict(`Nothing to review yet: no changes against ${git.baseRef ? baseBranchOf(git.baseRef) : 'the base branch'}.`);
+    }
+    const moved = await work.update(p.id, id, (i) => movePhase(i, to, 'you', note || undefined));
+    res.json({ ...moved, ...(await follow(moved, to === 'work' ? 'working' : 'reviewing', { sendingBack: to === 'work' })) });
+  });
+
+  /**
+   * Wait for confirmation: the work may be finished, but someone else has to say so (product, another
+   * repository's pull request). It leaves Work for Review, in a group of its own, with what it waits for
+   * (B8). There need not be anything to review. The session and the ticket are left alone.
+   */
+  api.post('/projects/:projectId/work/:item/wait', async (req, res) => {
+    const p = project(req);
+    const { on } = body(z.object({ on: z.string().trim().min(1, 'Write what it is waiting for').max(5000) }).strict(), req);
+    res.json(
+      await work.update(p.id, itemParam(req), (i) => {
+        if (i.phase !== 'work' && i.phase !== 'review') throw conflict(i.phase === 'pr' ? 'Its pull request is open: it waits for its reviewers in Monitor.' : 'This work is done.');
+        if (i.waiting) i.waiting.on = on;
+        else movePhase(i, 'review', 'you', on.slice(0, 2000), on);
+      }),
+    );
+  });
+
+  /**
+   * Close work: the person says it is done without a pull request. Only the phase changes: no session,
+   * file, branch or ticket is touched. Not while a pull request is open, where GitHub decides. Twice is
+   * the same as once.
+   */
+  api.post('/projects/:projectId/work/:item/close', async (req, res) => {
+    const p = project(req);
+    let item = await work.get(p.id, itemParam(req));
+    if (item.phase === 'done') return res.json(item);
+    const openPr = `Pull request${item.pr?.number ? ` #${item.pr.number}` : ''} is open, so GitHub decides when this work is done: merge it in Monitor, or close it on GitHub.`;
+    if (item.phase === 'pr') throw conflict(openPr);
+    // Work sent back from Monitor still has its pull request, which is not polled meanwhile: ask GitHub.
+    if (item.pr?.url && item.pr.state !== 'closed') {
+      const facts = await github.view((await itemRoot(p, item)) ?? p.path, item.pr.url);
+      if (!facts) throw conflict('GitHub did not answer about this work’s pull request. Is `gh` signed in?');
+      item = await observePr(p.id, item, facts);
+      if (item.phase === 'done') return res.json(item);
+      if (facts.state === 'open') throw conflict(openPr);
+    }
+    res.json(
+      await work.update(p.id, item.id, (i) => {
+        if (i.phase === 'work' || i.phase === 'review') movePhase(i, 'done', 'you');
+        else if (i.phase === 'pr') throw conflict(openPr); // a pull request was created at the same moment
+      }),
+    );
+  });
+
+  /** Reopen work the person closed: back to Work, unless its checkout is gone or other open work has it. */
+  api.post('/projects/:projectId/work/:item/reopen', async (req, res) => {
+    const p = project(req);
+    const item = await work.get(p.id, itemParam(req));
+    if (closedByYou(item) && item.checkout.kind === 'worktree') {
+      forgetCheckouts(); // as it is now, not as cached
+      if (!(await checkoutListed(p.path, item.checkout.path))) throw conflict(`Its worktree, ${item.checkout.name}, was removed, so there is nowhere to continue. Start new work${item.ticket ? ` from ${item.ticket.identifier}` : ''} instead.`);
+    }
+    res.json(await work.reopen(p.id, item.id));
   });
 
   /** The change itself: files and commits since the merge-base with the base, and what is uncommitted. */
   api.get('/projects/:projectId/work/:item/changes', async (req, res) => {
     const p = project(req);
     const item = await work.get(p.id, itemParam(req));
+    if (hasNoBranch(item)) return res.json({ git: { exists: true, uncommitted: [] }, files: [], commits: [], error: NO_BRANCH } satisfies WorkChanges);
     const head = itemHead(item);
     // The fingerprint only matters for checks' staleness; the range is read at the same time.
     const [{ root, git }, range] = await Promise.all([
@@ -174,6 +262,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const item = await work.get(p.id, itemParam(req));
     const path = String(req.query.path ?? '');
     if (!path || path.length > 4096) throw badRequest('path is required');
+    if (hasNoBranch(item)) throw conflict(NO_BRANCH);
     const [root, base] = await Promise.all([itemRoot(p, item), itemBase(p, item)]);
     if (!root) throw conflict('This work’s checkout no longer exists.');
     if (req.query.uncommitted === '1') {
@@ -203,7 +292,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   api.post('/projects/:projectId/work/:item/send-back', async (req, res) => {
     const p = project(req);
     const id = itemParam(req);
-    const input = body(z.object({ note: z.string().trim().min(1, 'Write what needs to change').max(20_000), findings: z.array(z.string().max(40)).max(100).default([]), newSession: z.boolean().default(false) }).strict(), req);
+    const input = body(z.object({ note: z.string().trim().min(1, 'Write what needs to change').max(20_000), findings: z.array(z.string().max(40)).max(100).default([]), newSession: z.boolean().default(false), moveTicketBack: z.boolean().default(false) }).strict(), req);
     const item = await work.get(p.id, id);
     if (item.phase !== 'review' && item.phase !== 'pr') throw conflict('Only work in Review, or with a pull request, can be sent back.');
     if (!(await itemRoot(p, item))) throw conflict('This work’s checkout no longer exists.');
@@ -219,7 +308,8 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       await manager.load(p, sessionId);
       await manager.send(sessionId, text);
     }
-    res.json({ item: await work.update(p.id, id, (i) => movePhase(i, 'work', 'you', input.note.slice(0, 2000))), sessionId });
+    const sent = await work.update(p.id, id, (i) => movePhase(i, 'work', 'you', input.note.slice(0, 2000)));
+    res.json({ item: sent, sessionId, ...(await follow(sent, 'working', { sendingBack: true, back: input.moveTicketBack })) });
   });
 
   api.get('/projects/:projectId/review/skills', async (req, res) => {
@@ -377,7 +467,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const p = project(req);
     const item = await work.get(p.id, itemParam(req));
     const { root, git } = await itemCheckout(p, item);
-    if (!root || !git.exists || !git.branch) return res.json({ exists: false });
+    if (!root || !git.exists || !git.branch || hasNoBranch(item)) return res.json({ exists: false });
     const [upstream, bases, template] = await Promise.all([isPublished(root, git.branch), remoteBranches(root), prTemplate(root)]);
     const branchName = item.ticket?.branchName;
     res.json({
@@ -435,7 +525,8 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       throw badRequest((err as Error).message);
     }
     const item = await work.get(p.id, id);
-    if (item.pr?.url) return refuse(res, 'exists', 'This work already has a pull request.', { url: item.pr.url });
+    // One that was closed without merging does not stand in the way of a new one (B-D7).
+    if (item.pr?.url && item.pr.state !== 'closed') return refuse(res, 'exists', 'This work already has a pull request.', { url: item.pr.url });
     if (item.phase !== 'review') throw conflict('Create the pull request from Review.');
     const { root, git } = await requireCheckout(p, item, { tree: true });
     if (!git.branch) throw conflict('This work’s checkout has no branch.');
@@ -453,7 +544,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
         i.pr = { title: input.title, body: input.body, base, branch: target, draft: existing.isDraft, url: existing.url, number: existing.number, state: existing.state, readAt: new Date().toISOString() };
         movePhase(i, 'pr', 'you', 'Adopted the pull request already open for this branch');
       });
-      return res.json({ item: adopted, url: existing.url, adopted: true, steps: [`Found ${existing.url}, already open for this branch`] });
+      return res.json({ item: adopted, ...(await follow(adopted, 'reviewing')), url: existing.url, adopted: true, steps: [`Found ${existing.url}, already open for this branch`] });
     }
 
     const problems: string[] = [];
@@ -484,7 +575,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       i.pr = { title: input.title, body: input.body, ...(input.draftedByClaude ? { draftedByClaude: true } : {}), base, branch: target, draft: facts?.isDraft ?? input.draft, url: created.url, ...(facts ? { number: facts.number, state: facts.state } : {}), readAt: new Date().toISOString() };
       movePhase(i, 'pr', 'you');
     });
-    res.json({ item: updated, url: created.url, steps });
+    res.json({ item: updated, ...(await follow(updated, 'reviewing')), url: created.url, steps });
   });
 
   /** Ask Claude to commit: a message to the session doing the work (a Monitor session, once there is one), which commits in its own checkout (D3: Vactory never commits). */
@@ -500,19 +591,20 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   });
 
   /**
-   * What GitHub says about the pull request's state, observed (M6, I4): merged or closed makes the work
-   * done, by GitHub; nothing else moves it. Every read of the pull request goes through here. A read
+   * What GitHub says about the pull request's state, observed (M6, I4): merged makes the work done, by
+   * GitHub; closed without merging puts work in Monitor back in Review, where a new pull request can be
+   * made or the work closed (B-D7). Nothing else moves it, and the ticket is not touched (B1). Every read of the pull request goes through here. A read
    * that changes nothing is not a change to the work.
    */
   async function observePr(projectId: string, item: WorkItem, facts: Pick<PrFacts, 'state' | 'isDraft'>): Promise<WorkItem> {
-    const ends = (facts.state === 'merged' || facts.state === 'closed') && item.phase !== 'done';
-    const changed = ends || item.pr?.state !== facts.state || item.pr?.draft !== facts.isDraft;
+    const moves = (i: WorkItem) => (facts.state === 'merged' ? i.phase !== 'done' : facts.state === 'closed' && i.phase === 'pr');
+    const changed = moves(item) || item.pr?.state !== facts.state || item.pr?.draft !== facts.isDraft;
     return work.update(
       projectId,
       item.id,
       (i) => {
         i.pr = { ...i.pr!, state: facts.state, draft: facts.isDraft, readAt: new Date().toISOString() };
-        if ((facts.state === 'merged' || facts.state === 'closed') && i.phase !== 'done') movePhase(i, 'done', 'github', `Pull request ${facts.state}`);
+        if (moves(i)) movePhase(i, facts.state === 'merged' ? 'done' : 'review', 'github', facts.state === 'merged' ? 'Pull request merged' : `Pull request${i.pr.number ? ` #${i.pr.number}` : ''} closed without merging`);
       },
       { touch: changed },
     );
@@ -538,7 +630,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   async function activityOf(p: Project, item: WorkItem, refresh = false): Promise<{ activity: PrActivity; item: WorkItem }> {
     if (!item.pr?.url) throw conflict('This work has no pull request yet.');
     const root = await itemRoot(p, item);
-    const r = await prs.read(p.id, item, root ?? p.path, refresh).catch((err: Error) => {
+    const r = await prs.read(item.pr.url, root ?? p.path, refresh).catch((err: Error) => {
       throw conflict(`GitHub did not answer about this pull request: ${err.message}`);
     });
     const counted = root ? await branchVsOrigin(root, item.pr.branch).catch(() => null) : null;
@@ -651,6 +743,88 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     res.json({ ok: true, unpushed: (await branchVsOrigin(root, branch))?.ahead ?? null });
   });
 
+  /** Mark a draft ready for review, so it can be reviewed and merged. Read back from GitHub. */
+  api.post('/projects/:projectId/work/:item/pr/ready', async (req, res) => {
+    const p = project(req);
+    const item = await work.get(p.id, itemParam(req));
+    if (item.phase !== 'pr' || !item.pr?.url) return refuse(res, 'phase', 'Only an open pull request, in Monitor, can be marked ready for review.');
+    const r = await github.ready((await itemRoot(p, item)) ?? p.path, item.pr.url);
+    const read = await activityOf(p, item, true);
+    if (read.activity.pr.isDraft) return refuse(res, 'ready', `GitHub still has it as a draft: ${r.stderr.trim().slice(-600) || 'gh gave no reason'}`);
+    res.json(read);
+  });
+
+  const merging = new Set<string>();
+
+  /**
+   * Merge (B5–B7), on the person's click: the pull request is read from GitHub now; what they were shown
+   * must still be its latest commit; what blocks it is refused and what needs a decision is confirmed
+   * (B-D9); gh merges exactly that commit; and only GitHub saying it is merged makes the work done. The
+   * status they chose for the ticket is put in place after Linear's own move, in the background.
+   */
+  api.post('/projects/:projectId/work/:item/pr/merge', async (req, res) => {
+    const p = project(req);
+    const id = itemParam(req);
+    const input = body(z.object({ head: z.string().regex(/^[0-9a-f]{40}$/, 'Invalid commit'), method: z.enum(['merge', 'squash', 'rebase']), /** The problems the person was shown and accepted: any other one stops the merge. */ accepted: z.array(z.string().max(5000)).max(50).default([]), ticketState: STATE_ID.optional() }).strict(), req);
+    const key = `${p.id}/${id}`;
+    if (merging.has(key)) return refuse(res, 'busy', 'This pull request is being merged already.');
+    merging.add(key);
+    try {
+      const before = await work.get(p.id, id);
+      if (before.phase !== 'pr' || !before.pr?.url) return refuse(res, 'phase', 'Merge is for work in Monitor, while its pull request is open.');
+      const url = before.pr.url;
+      let read = await activityOf(p, before, true);
+      // GitHub works out mergeability when it is asked, so the first answer after a push can be unknown.
+      for (let n = 0; n < 3 && read.activity.pr.state === 'open' && read.activity.merge.mergeable === 'unknown'; n++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        read = await activityOf(p, before, true);
+      }
+      const { activity, item } = read;
+      if (item.phase !== 'pr') return refuse(res, 'phase', `The pull request was ${activity.pr.state} meanwhile.`, { item });
+      if (activity.merge.head !== input.head) return refuse(res, 'changed', 'The pull request has newer commits than the ones you were shown. Look at them, then merge.');
+      const { root, git } = await itemCheckout(p, item);
+      const gate = mergeGate(activity, { uncommitted: git.uncommitted.length, working: runningSessions(p, item) });
+      if (gate.blocked) return refuse(res, gate.blocked.code, gate.blocked.error);
+      if (!activity.merge.methods.includes(input.method)) return refuse(res, 'method', 'This repository does not allow that way of merging.');
+      const problems = [...gate.problems];
+      let move: Omit<TicketMove, 'at'> | undefined;
+      let moveError: string | undefined;
+      if (input.ticketState && item.ticket) {
+        try {
+          const t = await linear.issue(item.ticket.id);
+          const to = await linear.requireState(t, input.ticketState);
+          move = { to: { id: to.id, name: to.name }, from: { id: t.state.id, name: t.state.name } };
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 400) throw err;
+          moveError = (err as Error).message;
+          problems.push(`${item.ticket.identifier} will not be moved: ${moveError}`);
+        }
+      }
+      if (problems.some((x) => !input.accepted.includes(x))) return refuse(res, 'confirm', 'Something needs your decision before this is merged.', { problems });
+
+      const r = await github.merge(root ?? p.path, url, input.method, input.head);
+      let facts = await github.view(root ?? p.path, url);
+      // Read right after the merge, GitHub may still answer with the state before it.
+      for (let n = 0; n < 2 && r.ok && facts?.state !== 'merged'; n++) {
+        await new Promise((ok) => setTimeout(ok, 1500));
+        facts = await github.view(root ?? p.path, url);
+      }
+      if (!facts) return refuse(res, 'unread', `GitHub could not be asked whether it merged${r.ok ? '' : ` (gh said: ${r.stderr.trim().slice(-600)})`}. Refresh before trying again.`);
+      const after = await observePr(p.id, item, facts);
+      if (facts.state !== 'merged') {
+        return r.ok
+          ? refuse(res, 'queued', 'GitHub accepted the merge but has not merged it yet. The work is done once it has; the ticket was not moved.', { item: after })
+          : refuse(res, 'merge', `GitHub did not merge it: ${r.stderr.trim().slice(-600) || 'gh gave no reason'}`, { item: after });
+      }
+      const done = move ? await work.update(p.id, id, (i) => void (i.ticketMove = { ...move!, at: new Date().toISOString() })) : after;
+      if (move) afterMerge.start(p.id, id);
+      const board: BoardResult | undefined = moveError ? { identifier: item.ticket!.identifier, result: 'failed', error: moveError } : undefined;
+      res.json({ item: done, ...(board ? { board } : {}) });
+    } finally {
+      merging.delete(key);
+    }
+  });
+
   /** Remove a finished worktree: never with --force, never with unsaved or unpushed work, and the branch is kept. */
   api.post('/projects/:projectId/work/:item/worktree/remove', async (req, res) => {
     const p = project(req);
@@ -683,8 +857,9 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const refused = NOT_REVIEWED[kind];
     if (refused) throw conflict(refused);
     const checkout = await requestCheckout(manager, p, sessionId);
-    if (!checkout.exists) throw conflict('This session has not run yet, so there is nothing to review.');
+    if (!checkout.exists) throw conflict(checkout.removed ? 'This session’s worktree was removed, so there is nothing to review.' : 'This session has not run yet, so there is nothing to review.');
     let item = await work.bySession(p.id, sessionId);
+    if (item?.phase === 'done' && !inReview(item)) throw conflict('This work is closed. Reopen it first.');
     if (item && (item.phase !== 'work' || kind === 'check')) return res.json(item); // already in Review or further, or a check: open it
     const { baseRef, facts, blocked } = await reviewFacts(p, checkout.path, item, undefined, await reviewBranch(p, manager, checkout, item, sessionId));
     if (blocked) throw conflict(blocked);
@@ -708,11 +883,13 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     }
     // Work started in the project's folder records its branch now, if its sessions have not yet (I9).
     if (item.checkout.kind === 'main' && !item.checkout.branch) await work.claimBranch(p.id, item.id, branch);
-    res.json(
-      await work.update(p.id, item.id, (i) => {
-        if (i.phase === 'work') movePhase(i, 'review', 'you'); // else a request at the same moment already moved it
-      }),
-    );
+    let moved = false;
+    const reviewed = await work.update(p.id, item.id, (i) => {
+      if (i.phase !== 'work') return; // a request at the same moment already moved it
+      movePhase(i, 'review', 'you');
+      moved = true;
+    });
+    res.json({ ...reviewed, ...(moved ? await follow(reviewed, 'reviewing') : {}) });
   });
 
   return api;
