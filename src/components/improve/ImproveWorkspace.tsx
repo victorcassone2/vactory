@@ -21,7 +21,7 @@ import {
   useStore,
 } from '../../lib/store';
 import { experimentState } from '../system/ArtifactInspector';
-import { Sidebar } from '../Sidebar';
+import { ListPane } from '../Sidebar';
 
 export function ImproveWorkspace() {
   useClock();
@@ -38,7 +38,7 @@ export function ImproveWorkspace() {
 
   return (
     <div className={`layout ${selected && !imp.creating ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '400px' } as CSSProperties}>
-      <Sidebar>
+      <ListPane>
         <button className="new-session" onClick={() => selectObservation(null, true)}>
           <Plus size={15} strokeWidth={2.2} /> New observation
         </button>
@@ -69,7 +69,7 @@ export function ImproveWorkspace() {
             </button>
           ))}
         </section>
-      </Sidebar>
+      </ListPane>
       <main className="main">
         <div className="system-scroll">
           <div className="system-inner narrow">

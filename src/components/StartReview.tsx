@@ -9,9 +9,9 @@ import { openWork, startReview, toast, useStore } from '../lib/store';
  * Start Review, next to Stop: the way into Review from a Work or Other session with something to
  * review. It changes the work's phase only; Claude keeps running and is sent nothing. Hidden where
  * there can be no review (not a git repository, the session has not run yet, or it refines a ticket
- * or improves the system); disabled, saying why, when there is nothing to review yet. A check, and
- * work already in Review or further, offer Open Review instead, or Open Monitor once the pull
- * request is open (a Monitor session's work is always there, M7).
+ * or improves the system, or it is a check of work that is back in Work); disabled, saying why, when
+ * there is nothing to review yet. Work already in Review or further offers Open Review instead, or
+ * Open Monitor once the pull request is open (a Monitor session's work is always there, M7).
  */
 export function StartReview({ state, item, git }: { state: SessionState; item?: WorkItem; git: CheckoutStatus | null }) {
   const listedKind = useStore((s) => s.kinds[state.sessionId]);
@@ -19,7 +19,7 @@ export function StartReview({ state, item, git }: { state: SessionState; item?: 
   const [busy, setBusy] = useState(false);
   const kind = git?.review?.kind ?? listedKind;
   if (kind === 'refine' || kind === 'improve') return null;
-  if (item && (item.phase !== 'work' || kind === 'check')) {
+  if (item && item.phase !== 'work') {
     // Once the pull request is open, the work is looked at in Monitor.
     const monitor = item.phase === 'pr';
     return (

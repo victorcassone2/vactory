@@ -94,9 +94,13 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
 
   // ---------------------------------------------------------------- tickets (Linear)
 
+  api.get('/linear/teams', async (_req, res) => {
+    res.json(await linear.teams());
+  });
+
   api.get('/tickets', async (req, res) => {
     const scope = req.query.scope === 'unassigned' ? 'unassigned' : 'mine';
-    res.json(await linear.list(scope, String(req.query.q ?? '').slice(0, 200)));
+    res.json(await linear.list(scope, String(req.query.q ?? '').slice(0, 200), String(req.query.team ?? '').slice(0, 50)));
   });
 
   // Before /tickets/:ticket, which would otherwise take "image" as a ticket.

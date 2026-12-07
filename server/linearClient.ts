@@ -5,13 +5,15 @@
  * only to api.linear.app and uploads.linear.app, and never to the browser.
  */
 import type { ImageType } from '../shared/attachments';
-import { IDENTIFIER_RE, LINEAR_UPLOAD_PREFIX, type LinearConnection, type TicketDetail, type TicketList, type TicketScope, type TicketSummary } from '../shared/tickets';
+import { IDENTIFIER_RE, LINEAR_UPLOAD_PREFIX, type LinearConnection, type TicketDetail, type TicketList, type TicketScope, type TicketSummary, type TicketTeam } from '../shared/tickets';
 import { sniffImage } from './attachments';
 import { conflict, forbidden, HttpError, notFound } from './errors';
 import type { SecretStore } from './secrets';
 
 const API = 'https://api.linear.app/graphql';
 const PAGE = 50;
+/** The most Linear returns at once. */
+const MAX_TEAMS = 250;
 const CONNECTION_TTL = 5 * 60_000;
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 /** Personal API keys are lin_api_ followed by letters and digits. */
@@ -24,6 +26,7 @@ const DETAIL = `${SUMMARY} description branchName createdAt creator { name } est
 /** Every request Vactory makes to Linear. Exported so a test can check them against Linear's schema. */
 export const DOCUMENTS = {
   viewer: 'query VactoryViewer { viewer { id name email } organization { name urlKey } }',
+  teams: 'query VactoryTeams($first: Int) { teams(first: $first) { nodes { key name } } }',
   issues: `query VactoryTickets($filter: IssueFilter, $first: Int) { issues(filter: $filter, first: $first, orderBy: updatedAt) { nodes { ${SUMMARY} } pageInfo { hasNextPage } } }`,
   issue: `query VactoryTicket($id: String!) { issue(id: $id) { ${DETAIL} } }`,
   update: `mutation VactoryUpdateTicket($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${DETAIL} } } }`,
@@ -40,7 +43,7 @@ interface RawIssue {
   updatedAt: string;
   state: TicketSummary['state'];
   assignee: { id: string; name: string } | null;
-  team: { key: string; name: string };
+  team: TicketTeam;
   project: { name: string } | null;
   labels?: { nodes: { name: string; color: string }[] };
   description?: string | null;
@@ -193,8 +196,14 @@ export class LinearClient {
 
   // ---------------------------------------------------------------- tickets
 
-  /** Open tickets (not completed or canceled), most recently updated first. An identifier finds that ticket wherever it is. */
-  async list(scope: TicketScope, query = ''): Promise<TicketList> {
+  /** Every team the key can see, by name. */
+  async teams(): Promise<TicketTeam[]> {
+    const d = await this.gql<{ teams: { nodes: TicketTeam[] } }>(DOCUMENTS.teams, { first: MAX_TEAMS });
+    return d.teams.nodes.map(({ key, name }) => ({ key, name })).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** Open tickets (not completed or canceled), most recently updated first; `team` is a team's key. An identifier finds that ticket wherever it is. */
+  async list(scope: TicketScope, query = '', team = ''): Promise<TicketList> {
     const q = query.trim();
     if (IDENTIFIER_RE.test(q)) {
       try {
@@ -208,6 +217,7 @@ export class LinearClient {
     const filter: Record<string, unknown> = {
       state: { type: { nin: ['completed', 'canceled'] } },
       assignee: scope === 'mine' ? { isMe: { eq: true } } : { null: true },
+      ...(team ? { team: { key: { eq: team } } } : {}),
       ...(q ? { searchableContent: { contains: q } } : {}),
     };
     const d = await this.gql<{ issues: { nodes: RawIssue[]; pageInfo: { hasNextPage: boolean } } }>(DOCUMENTS.issues, { filter, first: PAGE });

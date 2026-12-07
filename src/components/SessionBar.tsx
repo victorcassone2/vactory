@@ -21,6 +21,9 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
   const ticket = useStore((s) => s.tickets.links.find((l) => l.sessionId === sessionId));
   const item = useStore((s) => s.work.items.find((i) => i.sessions.some((x) => x.sessionId === sessionId)));
   const [menu, setMenu] = useState(false);
+  // Until Start Review the work is only here, in its sessions: the chip leads to its ticket, if it has one.
+  const ticketKey = item?.phase === 'work' ? item.ticket?.identifier : undefined;
+  const opens = item?.phase === 'work' ? (ticketKey ? 'Open the ticket' : '') : `Open it in ${item?.phase === 'pr' ? 'Monitor' : 'Review'}`;
 
   if (!state || !project) return <div className="session-bar" />;
   const p = presentStatus(deriveStatus(state), attentionOf(state));
@@ -31,7 +34,7 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
   return (
     <div className="session-bar">
       {item ? (
-        <button className="ticket-chip" title={`This session is ${ROLE[item.sessions.find((x) => x.sessionId === sessionId)?.role ?? 'work']} of “${item.title || 'this work'}”. Open it in ${item.phase === 'pr' ? 'Monitor' : 'Review'}`} onClick={() => openWork(item)}>
+        <button className="ticket-chip" disabled={!opens} title={`This session is ${ROLE[item.sessions.find((x) => x.sessionId === sessionId)?.role ?? 'work']} of “${item.title || 'this work'}”. ${opens}`} onClick={() => (ticketKey ? openTicket(ticketKey) : openWork(item))}>
           {item.ticket?.identifier ?? 'Work'} · {PHASE_LABEL[item.phase]}
         </button>
       ) : ticket ? (

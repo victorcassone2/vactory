@@ -7,9 +7,10 @@ import { MonitorWorkspace } from './components/monitor/MonitorWorkspace';
 import { ReviewWorkspace } from './components/review/ReviewWorkspace';
 import { TicketsWorkspace } from './components/tickets/TicketsWorkspace';
 import { Inspector } from './components/Inspector';
+import { OverviewWorkspace } from './components/overview/OverviewWorkspace';
 import { ObservationDialog } from './components/Observation';
 import { SessionView } from './components/SessionView';
-import { WorkSidebar } from './components/Sidebar';
+import { Navigation, SessionsPane } from './components/Sidebar';
 import { boot, newSession, setState, toast, useStore } from './lib/store';
 
 export function App() {
@@ -23,6 +24,7 @@ export function App() {
   const toastMsg = useStore((s) => s.toast);
   const workspace = useStore((s) => s.workspace);
   const workList = useStore((s) => s.workList);
+  const navHidden = useStore((s) => s.navHidden);
   const [bootError, setBootError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -51,47 +53,50 @@ export function App() {
   return (
     <div className="app">
       <Header />
-      {workspace === 'system' && projectId ? (
-        <SystemWorkspace />
-      ) : workspace === 'improve' && projectId ? (
-        <ImproveWorkspace />
-      ) : workList === 'tickets' && projectId ? (
-        <TicketsWorkspace />
-      ) : workList === 'review' && projectId ? (
-        <ReviewWorkspace />
-      ) : workList === 'monitor' && projectId ? (
-        <MonitorWorkspace />
-      ) : (
-      <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
-        <WorkSidebar />
-        <main className="main">
-          {sessionId ? (
-            <SessionView key={sessionId} sessionId={sessionId} />
-          ) : (
+      <div className={`shell ${navHidden ? 'nav-hidden' : ''}`}>
+        <Navigation />
+        {!projectId ? (
+          <main className="main">
             <div className="empty">
-              {projectId ? (
-                <>
+              <h2>Add a project to begin</h2>
+              <p>Vactory works with the Claude Code projects already on your Mac.</p>
+              <button className="primary" onClick={() => setState({ addingProject: true })}>
+                Add Project…
+              </button>
+            </div>
+          </main>
+        ) : workspace === 'overview' ? (
+          <OverviewWorkspace />
+        ) : workspace === 'system' ? (
+          <SystemWorkspace />
+        ) : workspace === 'improve' ? (
+          <ImproveWorkspace />
+        ) : workList === 'tickets' ? (
+          <TicketsWorkspace />
+        ) : workList === 'review' ? (
+          <ReviewWorkspace />
+        ) : workList === 'monitor' ? (
+          <MonitorWorkspace />
+        ) : (
+          <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
+            <SessionsPane />
+            <main className="main">
+              {sessionId ? (
+                <SessionView key={sessionId} sessionId={sessionId} />
+              ) : (
+                <div className="empty">
                   <h2>Start a Claude Code session</h2>
                   <p>Choose a session on the left, or start a new one.</p>
                   <button className="primary" onClick={() => void newSession().catch((e) => toast(e.message, 'error'))}>
                     New session
                   </button>
-                </>
-              ) : (
-                <>
-                  <h2>Add a project to begin</h2>
-                  <p>Vactory works with the Claude Code projects already on your Mac.</p>
-                  <button className="primary" onClick={() => setState({ addingProject: true })}>
-                    Add Project…
-                  </button>
-                </>
+                </div>
               )}
-            </div>
-          )}
-        </main>
-        {showInspector ? <Inspector sessionId={sessionId} /> : null}
+            </main>
+            {showInspector ? <Inspector sessionId={sessionId} /> : null}
+          </div>
+        )}
       </div>
-      )}
 
       {stale ? (
         <div className="banner red">

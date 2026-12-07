@@ -1,4 +1,4 @@
-import { ChevronDown, PanelRight, Settings } from 'lucide-react';
+import { ChevronDown, PanelLeft, PanelRight, Settings } from 'lucide-react';
 import { useState } from 'react';
 import {
   disconnectLinear,
@@ -10,8 +10,9 @@ import {
   setInspector,
   setLinearPref,
   setState,
-  showSidebarList,
+  showList,
   toast,
+  toggleNav,
   unreadCount,
   useStore,
   type AppState,
@@ -33,11 +34,15 @@ export function Header() {
     const tones = s.projects.filter((p) => p.id !== s.projectId).map((p) => projectSignal(s, p.id));
     return tones.includes('amber') ? 'amber' : tones.includes('blue') ? 'blue' : null;
   });
+  const navHidden = useStore((s) => s.navHidden);
   const [menu, setMenu] = useState(false);
   const project = projects.find((p) => p.id === projectId);
 
   return (
     <header className="app-header">
+      <button className="icon-button sidebar-toggle" aria-pressed={!navHidden} title={navHidden ? 'Show sidebar' : 'Hide sidebar'} aria-label={navHidden ? 'Show sidebar' : 'Hide sidebar'} onClick={toggleNav}>
+        <PanelLeft size={16} strokeWidth={1.7} />
+      </button>
       <div className="brand">
         <span className="logo" aria-hidden>
           <i />
@@ -274,7 +279,7 @@ function LinearConnectionSetting({ close }: { close: () => void }) {
             Disconnect
           </button>
         ) : (
-          <button className="secondary bordered" onClick={() => (close(), showSidebarList('tickets'))}>
+          <button className="secondary bordered" onClick={() => (close(), showList('tickets'))}>
             Connect…
           </button>
         )}

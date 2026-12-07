@@ -14,10 +14,11 @@ import { relativeTime } from '../../lib/format';
 import { addressComments, goToObservation, goToSession, hiddenAuthors, learnFromComments, loadMonitor, loadWork, markMonitorSeen, newComments, openReview, openTicket, selectWorkItem, setAuthorHidden, toast, useStore } from '../../lib/store';
 import { htmlToText, Markdown } from '../Markdown';
 import { SessionLine } from '../SessionLine';
-import { Sidebar } from '../Sidebar';
+import { ListPane } from '../Sidebar';
 import { EvidenceLabel } from '../viz/Evidence';
 
-const DECISION: Record<string, { label: string; tone: string }> = {
+/** A pull request's review decision, as GitHub reports it. */
+export const DECISION: Record<string, { label: string; tone: string }> = {
   APPROVED: { label: 'Approved', tone: 'green' },
   CHANGES_REQUESTED: { label: 'Changes requested', tone: 'red' },
   REVIEW_REQUIRED: { label: 'Review required', tone: '' },
@@ -43,9 +44,9 @@ export function MonitorWorkspace() {
 
   return (
     <div className={`layout ${item ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '340px' } as CSSProperties}>
-      <Sidebar>
+      <ListPane>
         <MonitorList />
-      </Sidebar>
+      </ListPane>
       {item ? (
         <MonitorScreen key={item.id} item={item} />
       ) : (

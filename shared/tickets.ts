@@ -11,6 +11,12 @@ export interface TicketState {
   color: string;
 }
 
+export interface TicketTeam {
+  /** "ENG": what the team's identifiers start with. */
+  key: string;
+  name: string;
+}
+
 export interface TicketSummary {
   /** Linear's id; identifiers can change when an issue moves to another team. */
   id: string;
@@ -21,7 +27,7 @@ export interface TicketSummary {
   priority: number;
   priorityLabel: string;
   assignee: { id: string; name: string } | null;
-  team: { key: string; name: string };
+  team: TicketTeam;
   project: { name: string } | null;
   labels: { name: string; color: string }[];
   updatedAt: string;

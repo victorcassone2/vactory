@@ -5,13 +5,13 @@
  */
 import { GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw, TriangleAlert } from 'lucide-react';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { PHASE_LABEL, workSessionOf, type WorkChanges, type WorkItemListed } from '../../../shared/work';
+import { PHASE_LABEL, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
-import { loadWork, openMonitor, openTicket, selectWorkItem, showSidebarList, startReview, toast, useStore } from '../../lib/store';
+import { loadWork, openMonitor, openTicket, selectWorkItem, showList, toast, useStore } from '../../lib/store';
 import { LETTER, LoadedDiff } from '../DiffView';
-import { Sidebar } from '../Sidebar';
+import { ListPane } from '../Sidebar';
 import { EvidenceLabel } from '../viz/Evidence';
 import { ReviewPanel } from './ReviewPanel';
 
@@ -40,7 +40,8 @@ export function ReviewWorkspace() {
   const items = useStore((s) => s.work.items);
   const loaded = useStore((s) => s.work.loaded);
   const selected = useStore((s) => s.work.selected);
-  const item = items.find((i) => i.id === selected);
+  // Work is in Review only once the person moved it there, whatever link or earlier selection names it.
+  const item = items.find((i) => i.id === selected && i.phase !== 'work');
   const [changes, reload] = useWorkChanges(item);
 
   useEffect(() => {
@@ -49,9 +50,9 @@ export function ReviewWorkspace() {
 
   return (
     <div className={`layout ${item ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '372px' } as CSSProperties}>
-      <Sidebar>
+      <ListPane>
         <ReviewList />
-      </Sidebar>
+      </ListPane>
       <main className="main">
         {!loaded ? (
           <div className="empty">
@@ -72,17 +73,16 @@ function ReviewIntro() {
   return (
     <div className="empty">
       <h2>Review</h2>
-      <p>Work that is done gets its final checks here, before a pull request. Open a session and choose Start Review in its top bar, or pick work on the left.</p>
+      <p>Work that is done gets its final checks here, before a pull request. Open a session and choose Start Review by its message box, or pick work on the left.</p>
     </div>
   );
 }
 
 // ------------------------------------------------------------------ the list
 
-/** Work with an open pull request is in Monitor; Review links there. */
+/** Work still in Work is in Sessions until Start Review. Work with an open pull request is in Monitor; Review links there. */
 const GROUPS: { phase: WorkItemListed['phase']; label: string }[] = [
   { phase: 'review', label: 'In review' },
-  { phase: 'work', label: 'In work' },
   { phase: 'done', label: 'Done' },
 ];
 
@@ -90,20 +90,18 @@ function ReviewList() {
   const items = useStore((s) => s.work.items);
   const selected = useStore((s) => s.work.selected);
   const error = useStore((s) => s.work.error);
-  // A worktree is created by the session's first message; work that never started is not listed.
-  const shown = items.filter((i) => i.checkoutExists || i.phase !== 'work');
-  const prs = shown.filter((i) => i.phase === 'pr').length;
+  const prs = items.filter((i) => i.phase === 'pr').length;
   return (
     <>
       {error ? <p className="sidebar-note form-error">{error}</p> : null}
       {prs ? (
-        <button className="sidebar-note link review-to-monitor" onClick={() => showSidebarList('monitor')}>
+        <button className="sidebar-note link review-to-monitor" onClick={() => showList('monitor')}>
           {prs} pull request{prs === 1 ? '' : 's'} open: in Monitor →
         </button>
       ) : null}
-      {shown.length === 0 ? <p className="sidebar-note">No work yet. Starting work on a ticket, or a new session, begins one; Start Review in a session brings it here.</p> : null}
+      {items.some((i) => i.phase === 'review') ? null : <p className="sidebar-note">Nothing in review. Start Review in a session brings its work here.</p>}
       {GROUPS.map((g) => {
-        const list = shown.filter((i) => i.phase === g.phase).slice(0, g.phase === 'done' ? 10 : undefined);
+        const list = items.filter((i) => i.phase === g.phase).slice(0, g.phase === 'done' ? 10 : undefined);
         if (!list.length) return null;
         return (
           <section key={g.phase}>
@@ -119,35 +117,17 @@ function ReviewList() {
 }
 
 function WorkRow({ item, active }: { item: WorkItemListed; active: boolean }) {
-  const [busy, setBusy] = useState(false);
-  const last = workSessionOf(item);
+  const title = `${item.ticket ? `${item.ticket.identifier} · ` : ''}${item.title || 'Untitled work'}`;
   const where = item.checkout.kind === 'worktree' ? item.checkout.name : (item.checkout.branch ?? 'project folder');
   return (
-    <div className={`item work-row ${active ? 'active' : ''}`}>
-      <button className="work-row-main" onClick={() => selectWorkItem(item.id)} title={item.title}>
-        <span className="item-title">
-          {item.ticket ? `${item.ticket.identifier} · ` : ''}
-          {item.title || 'Untitled work'}
-        </span>
+    <button className={`item ${active ? 'active' : ''}`} onClick={() => selectWorkItem(item.id)} title={`${title}\n${where}`}>
+      <span>
+        <span className="item-title">{title}</span>
         <small className="small">
           {relativeTime(Date.parse(item.updatedAt))} · <GitBranch size={10} /> {where}
         </small>
-      </button>
-      {item.phase === 'work' && last ? (
-        <button
-          className="link tiny-link"
-          disabled={busy}
-          title="Move this work into Review"
-          onClick={async () => {
-            setBusy(true);
-            await startReview(last.sessionId).catch((e: Error) => toast(e.message, 'error'));
-            setBusy(false);
-          }}
-        >
-          Start Review
-        </button>
-      ) : null}
-    </div>
+      </span>
+    </button>
   );
 }
 

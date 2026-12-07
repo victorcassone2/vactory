@@ -6,17 +6,18 @@ Claude Code is the execution engine. Vactory is a visual management layer on top
 
 Normal operation is quiet. When something needs you, a permission prompt, a question from Claude, or a real abnormality, it is unmistakable.
 
-Vactory has three workspaces per project, chosen in the sidebar's navigation:
+Vactory opens on the **Overview** of a project, then has three workspaces, chosen in the navigation:
 
 | Workspace | Question it answers |
 | --- | --- |
+| **Overview** | Where does everything stand: what needs me, what is running, what is new, and where is each piece of work? See [Overview](#overview). |
 | **Work** | What goes into the work, what is Claude Code doing now, what needs me, is it ready for a pull request, and what do its reviewers say? (tickets, sessions, permissions, questions, activity, changes, review, monitor) |
 | **System** | What shapes how Claude Code works here? (CLAUDE.md, rules, skills, hooks, permissions, MCP servers, specs, verification) |
 | **Improve** | What went wrong or felt wasteful, why, and did a change to the system actually help? |
 
-The navigation lists **Work**, with its **Tickets**, **Sessions**, **Review** and **Monitor** under it (the order of the work: Tickets → Work → Review → Monitor → Done), then **System**, with **Skills** under it, and **Improve**. Choosing one of those replaces the navigation with that list (your tickets, the session list, the System categories, the observations), under a **Back** button that returns the sidebar to the navigation without changing what the main area shows. This browser remembers which the sidebar showed.
+The navigation is always on the left: **Overview**, then **Work** with **Tickets**, **Sessions**, **Review** and **Monitor** (the order of the work: Tickets → Work → Review → Monitor → Done), then **System** with **Production system**, **Skills** and **Improve**. Choosing an entry shows its list in a column beside the navigation (your tickets, the session list, the System categories, the observations) and what you choose there to the right, as in Mail. Each entry carries its count or signal, so the navigation itself says where things stand. The sidebar button at the left of the header hides or shows the navigation, for more room; this browser remembers it, and which of Work's lists you last used.
 
-Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you (any kind of session) and a blue count of work runs that finished since you last looked; while the sidebar shows another list, **Back** carries the same dot. For other projects, the dot is on the project picker.
+Switching workspaces never interrupts a session. Running sessions keep running. **Sessions** shows an amber dot when a session of this project needs you (any kind of session) and a blue count of work runs that finished since you last looked. For other projects, the dot is on the project picker.
 
 ---
 
@@ -33,7 +34,7 @@ npm start          # builds the UI once, then serves it (recommended for daily u
 
 Open <http://127.0.0.1:4317>, add a project folder, and start or resume a session.
 
-**Background work.** When Claude leaves commands or agents running in the background (a test suite, reviewers) and ends its turn, the conversation shows "In the background: …" with a spinner. With several, it reads "N tasks running in the background" and opens to list them. The sidebar shows *In the background*. This follows the list Claude Code itself reports. When the work finishes, Claude Code starts a new turn by itself to report back. Only then does the session count as unread.
+**Background work.** When Claude leaves commands or agents running in the background (a test suite, reviewers) and ends its turn, the conversation shows "In the background: …" with a spinner. With several, it reads "N tasks running in the background" and opens to list them. The session list shows *In the background*. This follows the list Claude Code itself reports. When the work finishes, Claude Code starts a new turn by itself to report back. Only then does the session count as unread.
 
 **Diagrams.** ```` ```mermaid ```` blocks in replies, such as the charts the statechart skill produces, are drawn in place, and so are `.mmd` files Claude writes. Click one to open it full-size, with *Actual size*, *Copy Mermaid* and Esc to close. A diagram is drawn once Claude has finished writing it. Drawing is local, using the `mermaid` package in strict mode, which strips HTML and scripts from diagram text; the library loads only when a diagram appears.
 
@@ -41,9 +42,9 @@ Open <http://127.0.0.1:4317>, add a project folder, and start or resume a sessio
 
 **Kinds of sessions.** Each session has one kind, from what Vactory recorded when it started it, never guessed from what the session says: **Work** (*Start work*, *New session* in a worktree, a follow-up sent back from Review, a Monitor session addressing review comments), **Refine** (a ticket's skill button), **Check** (a check in Review), **Improve** (*Investigate with Claude*, *Improve the system*, *Reflect on this work*, *Learn from these* in Monitor), or **Other**, when Vactory has no record: *New session* in the project's folder, sessions you start in a terminal, and sessions started before Vactory recorded kinds. **Work › Sessions** shows Work and Other sessions; the tabs above the list show **Checks**, **Refine**, **Improve** or **All** instead, and this browser remembers the choice. The others stay where they belong too: refine sessions under their ticket, checks in Review's Checks card, investigations and reflections in Improve. Whatever tab is chosen, the list includes a session that needs you and the session you have open. Each row says its kind and what it is about, e.g. *Refine · ENG-42*, *Check · /run-specs* or *Monitor · #2921*; a work row shows its ticket.
 
-**Unread runs.** When a run finishes in a Work or Other session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the sidebar turns blue. The tab counts all projects; **Sessions** in the navigation counts this project's. Checks, refine and improvement sessions are not counted: you see their results where they belong (Review, the ticket, Improve). Opening the session marks it read; this browser remembers what you've seen across reloads.
+**Unread runs.** When a run finishes in a Work or Other session you aren't looking at, the browser tab shows the count, e.g. "(2) Vactory", and the session's dot in the session list turns blue. The tab counts all projects; **Sessions** in the navigation counts this project's. Checks, refine and improvement sessions are not counted: you see their results where they belong (Review, the ticket, Improve). Opening the session marks it read; this browser remembers what you've seen across reloads.
 
-Times such as "4 min ago" stay current, and the list refreshes every minute while Vactory is visible, so sessions you run in a terminal appear too. The sidebar lists the 10 most recent sessions of the chosen kinds; **Show more** adds 10 at a time. A session of those kinds that Vactory has open, running or waiting for you is always listed, however old.
+Times such as "4 min ago" stay current, and the list refreshes every minute while Vactory is visible, so sessions you run in a terminal appear too. The session list shows the 10 most recent sessions of the chosen kinds; **Show more** adds 10 at a time. A session of those kinds that Vactory has open, running or waiting for you is always listed, however old.
 
 Stopping Vactory (Ctrl+C) stops its Claude Code processes gracefully. Conversations are kept by Claude Code, so you can continue in the terminal with `claude --resume <session-id>`. The session menu (`…`) copies that command.
 
@@ -115,7 +116,8 @@ server/      claude/      adapter interface, stream-json adapter, transcript rea
              github.ts (push and gh: the only writes outside Vactory's data), worktrees.ts (names)
              jsonlSource.ts, git.ts, files.ts, skills.ts, store.ts
              security.ts, paths.ts, api.ts, ws.ts, app.ts, index.ts
-src/         React UI: Work (sidebar, conversation, composer, inspector, visual primitives),
+src/         React UI: Work (navigation and list pane, conversation, composer, inspector, visual primitives),
+             components/overview/ (the Overview), lib/overview.ts (what it shows, from what the page holds),
              components/tickets/ (list, ticket, description editor, refine, start work),
              components/review/ (the change, checks, findings, reflection, pull request),
              components/monitor/ (open pull requests, their review comments, Address, Learn, Push),
@@ -279,21 +281,43 @@ In the conversation, each run of tool calls is one quiet line. While Claude work
 
 ---
 
+## Overview
+
+The project's home: where everything stands, without clicking around. It opens when the address names no screen (`#overview/<project>` names it), and every row opens the place to act on it.
+
+- **The numbers at the top:** how many sessions need you, are running, or are new, and how much work is in work, in review and in pull requests. A number is tinted only when it asks for something.
+- **Now:**
+  - **Needs you** lists every session of the project waiting on a permission, a question or an abnormality, whatever its kind and whatever the Sessions tabs show. It uses the same test as the amber dot on Sessions.
+  - **Running** lists sessions with a turn or background work under way.
+  - **New since you looked** lists work runs that finished unseen (the blue count on Sessions) and pull requests with review comments you have not seen (the blue dot on Monitor).
+  - A session appears in only one of these, in that order. When all are empty: "All quiet."
+- **Where the work stands:** each work item by phase, in work, in review, then pull requests, and then **Up next**: open Linear tickets assigned to you that have no work item yet. Each lane shows six cards, then a link to its list.
+  - In work: the work session's live status.
+  - In review: check verdicts (passed, issues, no verdict yet) and open findings.
+  - Pull requests: GitHub's review decision, new comments, commits not pushed, draft.
+  - Up next is not shown as empty when Linear is not connected or not read yet: it says so.
+- **Activity:** what happened lately, newest first, by day: work moving between phases, checks and your verdicts, findings, pull request reviews (one by one) and comments (per author), observations, and sessions (when each last did something). Each entry starts its second line with what it is about (Session, Work, Check, Finding, Pull request, Observation). A session's line gives its kind and its worktree or branch, and says how it ended (an error, interrupted) only when Vactory saw it; for a session it does not hold, the transcript says when, not how. It is built from what Vactory already holds (its records, GitHub's last read, the session list), so nothing new is stored.
+- **At the bottom:** Claude Code, Linear, open observations and skills.
+
+The Overview reads everything again when it opens and with **Updated … ⟳**; sessions, work and observations also every minute while it is visible and when a run ends. Linear is asked for tickets only on opening and ⟳. Pull requests keep their own 5-minute poll.
+
 ## Tickets
 
 **Work › Tickets** is the first phase of the work: a ticket is what goes into the factory. You hone it until it is ready, by hand or with a skill, then start work on it in a session that stays tied to it. Work then goes on in Sessions, and on to [Review](#review).
 
-**Connecting.** Tickets come from Linear. Until it is connected, Tickets shows how: create a personal API key in Linear (*Settings › Security & access*) with read and write access, and paste it. Vactory checks the key with Linear before keeping it, in your macOS login keychain as "Vactory Linear API key". It is never written to Vactory's files and never sent to the browser. The sidebar shows whether Linear is connected and as which workspace; if Linear later refuses the key (revoked) or cannot be reached, it says so and offers the same path. **Disconnect** is in Vactory settings.
+**Connecting.** Tickets come from Linear. Until it is connected, Tickets shows how: create a personal API key in Linear (*Settings › Security & access*) with read and write access, and paste it. Vactory checks the key with Linear before keeping it, in your macOS login keychain as "Vactory Linear API key". It is never written to Vactory's files and never sent to the browser. The ticket list shows whether Linear is connected and as which workspace; if Linear later refuses the key (revoked) or cannot be reached, it says so and offers the same path. **Disconnect** is in Vactory settings.
 
-**The list.** Open tickets (not completed or canceled), most recently updated first: **Mine** (assigned to you, the default) or **Unassigned**. Search matches the ticket's content; an identifier such as `ENG-123` finds that ticket wherever it is. At most 50 are listed; search to find others. A ticket whose sessions in this project include work says *work started*; one with only refining sessions says *refining*.
+**The list.** Open tickets (not completed or canceled), most recently updated first: **Mine** (assigned to you, the default) or **Unassigned**, from all teams or the one you choose (the menu appears when your key can see more than one). The number beside Tickets in the navigation always counts yours in all teams. Search matches the ticket's content; an identifier such as `ENG-123` finds that ticket wherever it is. At most 50 are listed; search to find others. A ticket whose sessions in this project include work says *work started*; one with only refining sessions says *refining*.
 
 **A ticket** shows its status, priority, assignee, labels, project, parent and sub-issues, the description and the comments. **Assign to me** takes an unassigned ticket; if someone took it meanwhile, Vactory says so and leaves it with them. Images uploaded to Linear are shown in place: Vactory fetches them with your key, only from `uploads.linear.app`.
 
 **Editing the description.** *Edit* opens the Markdown with a preview. Paste, drop or add images: each is uploaded to Linear and inserted where the cursor is. The edit is kept in this browser until you save or discard it. **Save to Linear** writes it only if Linear's description is still the one you started from. If it changed meanwhile, for example a teammate or a refining session updated it, nothing is overwritten: you see Linear's version and choose **Replace it with mine** or **Discard mine**.
 
-**Refine with a skill.** Each button starts a separate session, in Plan mode, whose first message is `/<skill> ENG-123` with the ticket, asking Claude to review it (gaps, contradictions, questions only product can answer), check it against the code, and propose an improved description in full. Claude is told not to change files or the Linear issue unless you ask. The buttons are skills you can start in this project. Until you **Choose skills**, those whose name or description mentions tickets, specs or Linear are suggested. The choice is saved as `ticketSkills` in `preferences.json`.
+**Refine with a skill.** Each button starts a separate session, in Plan mode, whose first message is `/<skill> ENG-123` with a link to the ticket, asking Claude to read it in Linear, review it (gaps, contradictions, questions only product can answer), check it against the code, and propose an improved description in full. Claude is told not to change files or the Linear issue unless you ask. The buttons are skills you can start in this project. Until you **Choose skills**, those whose name or description mentions tickets, specs or Linear are suggested. The choice is saved as `ticketSkills` in `preferences.json`.
 
-**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The session works in a worktree of its own, named after the ticket (`cha-1367-scoreboard-name-search`), unless you tick *Work in the main checkout instead*; starting work on the same ticket again continues in its worktree. In the main checkout, the first message asks Claude to put the work on its own branch before changing any code: Linear's name for the ticket's branch, created from the base branch, or the branch the ticket's work already has. Claude switches branches, never Vactory. When a run ends on a branch other than the base, Vactory records it on the work, so Review and the pull request use that branch even after the folder moves on to other work. The new session's first message is the ticket as Linear has it at that moment, plus your notes, with the files attached. Images in the description are attached too, unless you remove them, so Claude sees them even without the Linear integration. The skill and mode you chose last are remembered in this browser.
+**Start work.** Add notes, images, PDFs or text files (drop or paste them), choose a skill to start with (or none) and a permission mode, and **Start work**. The session works in a worktree of its own, named after the ticket (`cha-1367-scoreboard-name-search`), unless you tick *Work in the main checkout instead*; starting work on the same ticket again continues in its worktree. In the main checkout, the first message asks Claude to put the work on its own branch before changing any code: Linear's name for the ticket's branch, created from the base branch, or the branch the ticket's work already has. Claude switches branches, never Vactory. When a run ends on a branch other than the base, Vactory records it on the work, so Review and the pull request use that branch even after the folder moves on to other work. The new session's first message is a link to the ticket, plus your notes, with the files attached. Images in the description are attached too, unless you remove them. The skill and mode you chose last are remembered in this browser.
+
+**Claude reads the ticket itself.** Both kinds of session link to the ticket instead of copying it, and ask Claude to read it and its comments in Linear first. That uses Claude Code's own Linear integration (for example `claude mcp add --scope user --transport http linear https://mcp.linear.app/mcp`), not the API key you gave Vactory, which sessions never get. Claude is told to stop and say so if it cannot reach Linear. Depending on the permission mode, Claude Code may ask before its first read.
 
 **Tied back.** A session started from a ticket shows the ticket's key in the top bar (*ENG-123 · Refine* or *· Work*); click it to return to the ticket. The ticket lists its sessions with their live status. When one of them finishes a turn, the ticket is read from Linear again, in case Claude updated it.
 
@@ -313,9 +337,9 @@ A **work item** is one piece of work: one checkout (a worktree, or the project's
 
 ### Review
 
-**Start Review** is by the message box, next to **Stop**; the session's work item (`CHA-1365 · Work`) stays in the top bar. It is there for Work and Other sessions with something to review: a worktree session, a terminal `claude -w` session, or a session in the project's folder on a branch other than the base. A session in the project's folder is reviewed by its work's branch once that is recorded (work started from a ticket records it when Claude switches to it; one branch never belongs to two open pieces of work), else by the branch the session last worked on, as its transcript records it (Claude Code records the checked-out branch on every entry), never by whatever the folder has checked out now; that branch's uncommitted files are then unknown and not shown. If that branch no longer exists, Start Review says so rather than review another one. Refine and improvement sessions have no code of their own to review, so they have no Start Review; a check, and work already in Review or further, show **Open Review** instead. Start Review does not stop Claude or send it anything. Disabled, it says why: nothing to review yet (no commits ahead of the base and nothing uncommitted), or the session is on the base branch itself. While Claude is still working, it asks first.
+**Start Review** is by the message box, next to **Stop**; the session's work item (`CHA-1365 · Work`) stays in the top bar. It is there for Work and Other sessions with something to review: a worktree session, a terminal `claude -w` session, or a session in the project's folder on a branch other than the base. A session in the project's folder is reviewed by its work's branch once that is recorded (work started from a ticket records it when Claude switches to it; one branch never belongs to two open pieces of work), else by the branch the session last worked on, as its transcript records it (Claude Code records the checked-out branch on every entry), never by whatever the folder has checked out now; that branch's uncommitted files are then unknown and not shown. If that branch no longer exists, Start Review says so rather than review another one. Refine and improvement sessions have no code of their own to review, so they have no Start Review; work already in Review or further shows **Open Review** instead (a check of work that went back to Work shows neither). Start Review does not stop Claude or send it anything. Disabled, it says why: nothing to review yet (no commits ahead of the base and nothing uncommitted), or the session is on the base branch itself. While Claude is still working, it asks first.
 
-**Work › Review** lists work by phase. For each piece of work:
+**Work › Review** lists the work you moved there with Start Review, and recently finished work. Work still in Work, or sent back to it, is not in Review: the Overview lists it, and it opens its session. For each piece of work:
 - **The change**: the files changed against the merge-base with the base branch (the repository's `origin/HEAD`, e.g. `staging`), with diffs; the commits; and, flagged at the top, uncommitted files, which are not in a pull request until committed. *Update base* fetches the base branch from origin, only when you click it. All of it is read from git (*Observed*).
 - **Checks**: your verification and review skills, one button each. A check is its own Claude Code session in the work's worktree, in your default permission mode (checks run tests), told to report findings with severity and evidence and not to modify tracked files, commit or push. Claude's reply is *Reported by Claude*; **Passed** or **Found issues** is *Your decision*. A verdict shows as stale once the code changes (a commit, or any uncommitted change, since the check started). Offered: your own skills, your enabled plugins' skills by the name Claude Code gives them (for example `/wiremap:wiremap`), and commands Claude Code itself reported in this project's sessions (such as `/code-review`). Until you **Choose skills**, those whose name or description mentions verifying, reviewing, specs, tests, linting, pull requests and similar are suggested. The choice is saved as `reviewSkills` in `preferences.json`.
 - **Findings**: from a check (*Found issues* opens one pre-filled with Claude's report) or your own review note, optionally about a file. You set each one's status: open, addressed, not fixing. **Fix in Work** sends it back; **Improve the system** turns it into an Improve observation (detected during *Review*, linked to the check session and the work) and starts *Investigate with Claude*, whose prompt includes the ticket, what the work session was asked and reported, the diff stat and the skills it used, and asks where the defect originated and what change to the production system would have prevented it.
@@ -355,7 +379,7 @@ Then it renames the branch if you asked (only a branch that was never pushed), r
 
 ## System workspace
 
-A read-only view of the production system: everything that shapes what Claude Code does in this project. **Skills** in the navigation opens it on Procedures, where your skills, commands and agents are listed with who can start each one. To run a skill, type `/` in the message box.
+A read-only view of the production system: everything that shapes what Claude Code does in this project. **Production system** in the navigation opens its map, and **Skills** opens it on Procedures, where your skills, commands and agents are listed with who can start each one. To run a skill, type `/` in the message box.
 
 **The map** is conceptual: intent and specs flow through Claude Code into verification and outcomes, shaped by instructions, procedures, constraints, capabilities and interventions, and Improve feeds changes back into the system. Numbers count discovered artifacts. Arrows show the role each kind plays, never dependencies found in your files. Select a node to list its artifacts.
 
@@ -475,7 +499,7 @@ The fake CLI (`test/fake-claude.mjs`) speaks the same protocol observed from Cla
 
 `test/tickets.test.ts` uses a stand-in for Linear (`test/fake-linear.ts`) and checks that:
 - a key Linear refuses is never kept, and the key never reaches the page or any host but Linear's
-- Mine and Unassigned ask Linear for the right tickets, and an identifier finds a ticket anywhere
+- Mine and Unassigned, in all teams or one, ask Linear for the right tickets, and an identifier finds a ticket anywhere
 - a description that changed in Linear after editing began is never overwritten
 - a ticket someone else holds is never taken
 - refining starts a Plan-mode session with the skill and the ticket; starting work carries the notes, files and mode; both are linked to the ticket

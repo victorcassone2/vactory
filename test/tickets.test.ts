@@ -66,6 +66,21 @@ describe('Linear client', () => {
     expect(mine.variables.filter).toEqual({ state: { type: { nin: ['completed', 'canceled'] } }, assignee: { isMe: { eq: true } } });
   });
 
+  it('lists one team’s tickets within Mine or Unassigned, and still finds an identifier in any team', async () => {
+    const me = { id: 'user-me', name: 'Me Myself' };
+    const ops = { key: 'OPS', name: 'Operations' };
+    linear.state.teams = [ops, { key: 'ENG', name: 'Engineering' }];
+    linear.state.issues.push(issue(1, { assignee: me }), issue(2, { assignee: me, team: ops, identifier: 'OPS-2', title: 'Rotate keys' }), issue(3, { team: ops, identifier: 'OPS-3' }), issue(4));
+    const ids = async (...args: Parameters<LinearClient['list']>) => (await client.list(...args)).tickets.map((t) => t.identifier);
+    expect((await client.teams()).map((t) => t.key)).toEqual(['ENG', 'OPS']);
+    expect(await ids('mine')).toEqual(['OPS-2', 'ENG-1']);
+    expect(await ids('mine', '', 'OPS')).toEqual(['OPS-2']);
+    expect(await ids('unassigned', '', 'OPS')).toEqual(['OPS-3']);
+    expect(await ids('mine', 'rotate', 'ENG')).toEqual([]);
+    expect(await ids('mine', 'ENG-4', 'OPS')).toEqual(['ENG-4']);
+    expect(linear.state.operations.filter((o) => o.name === 'VactoryTickets')[1].variables.filter).toMatchObject({ assignee: { isMe: { eq: true } }, team: { key: { eq: 'OPS' } } });
+  });
+
   it('never overwrites a description that changed in Linear after editing began', async () => {
     linear.state.issues.push(issue(7, { description: 'Original' }));
     const saved = await client.updateDescription('ENG-7', 'Mine', 'Original');
@@ -216,6 +231,9 @@ describe('Tickets API', () => {
     expect((await call('/linear/connection', { method: 'PUT', body: { apiKey: GOOD_KEY } })).body).toMatchObject({ status: 'connected', organization: { name: 'Acme' } });
     expect((await call('/tickets')).body.tickets.map((t: any) => t.identifier)).toEqual(['ENG-42']);
     expect((await call('/tickets?scope=unassigned')).body.tickets.map((t: any) => t.identifier)).toEqual(['ENG-43']);
+    expect((await call('/linear/teams')).body).toEqual([{ key: 'ENG', name: 'Engineering' }]);
+    expect((await call('/tickets?scope=mine&team=ENG')).body.tickets).toHaveLength(1);
+    expect((await call('/tickets?scope=mine&team=OPS')).body.tickets).toEqual([]);
     const t = (await call('/tickets/ENG-42')).body;
     expect(t).toMatchObject({ identifier: 'ENG-42', description: expect.stringContaining('off by a cent'), creator: 'Pat Product' });
     expect((await call('/tickets/ENG-404')).status).toBe(404);
@@ -252,8 +270,9 @@ describe('Tickets API', () => {
     expect(launches(process.env.FAKE_CLAUDE_LOG!).find((l) => l.args.includes(link.sessionId))!.args.join(' ')).toContain('--permission-mode plan');
     const text = firstMessage(link.sessionId).text;
     expect(text.startsWith('/review-ticket ENG-42\n')).toBe(true);
-    expect(text).toContain('Totals are off by a cent.');
-    expect(text).toContain('the Linear integration can show them');
+    expect(text).toContain('Ticket ENG-42: Rounding in checkout\nhttps://linear.app/acme/issue/ENG-42\n');
+    expect(text).toContain("Read the ticket and its comments in Linear before you start. If you can't reach Linear, stop and tell me.");
+    expect(text).not.toContain('Totals are off by a cent.'); // Claude reads the description in Linear
     expect((await call(`/projects/${projectId}/tickets/ENG-42/refine`, { method: 'POST', body: { skill: 'background' } })).status).toBe(400);
     expect((await call(`/projects/${projectId}/tickets/ENG-42/refine`, { method: 'POST', body: { skill: 'clear' } })).status).toBe(400);
   });
@@ -270,11 +289,12 @@ describe('Tickets API', () => {
     const m = firstMessage(r.body.sessionId);
     expect(m.text.startsWith('/review-ticket ENG-42\n')).toBe(true);
     expect(m.text).toContain('Notes from me before you start:\nStart with the tax module.');
-    expect(m.text).toContain('they are attached to this message');
+    expect(m.text).toContain("An image from the ticket's description is attached to this message.");
+    expect(m.text).not.toContain('Totals are off by a cent.');
     expect(m.attachments).toEqual([{ kind: 'image', name: 'screenshot' }, { kind: 'text', name: 'log.txt' }]);
-    // Without a skill the message is just the ticket and the notes.
+    // Without a skill, notes or files the message is just the link to the ticket.
     const plain = (await call(`/projects/${projectId}/tickets/ENG-43/work`, { method: 'POST', body: {} })).body;
-    expect(firstMessage(plain.sessionId).text.startsWith("Let's start work on Linear ticket ENG-43.")).toBe(true);
+    expect(firstMessage(plain.sessionId).text).toMatch(/^Let's start work on Linear ticket ENG-43: Ticket 43\nhttps:\/\/linear\.app\/acme\/issue\/ENG-43\n\nRead the ticket and its comments in Linear before you start\. If you can't reach Linear, stop and tell me\./);
     expect((await call(`/projects/${projectId}/tickets/ENG-42/work`, { method: 'POST', body: { mode: 'bypassPermissions' } })).status).toBe(400);
     expect((await call(`/projects/${projectId}/tickets/ENG-42/work`, { method: 'POST', body: { attachments: [{ kind: 'image', name: 'x', mediaType: 'image/png', data: Buffer.from('nope').toString('base64') }] } })).status).toBe(400);
     const links = (await call(`/projects/${projectId}/tickets/sessions`)).body;

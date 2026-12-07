@@ -30,15 +30,15 @@ export function ReviewPanel({ item, changes }: { item: WorkItemListed; changes: 
   return (
     <aside className="inspector" aria-label="Review the work">
       <div className="inspector-head">
-        <h2>{item.phase === 'work' ? 'In work' : 'Review the work'}</h2>
-        <p className="small">{item.phase === 'work' ? 'Claude is still on it. Start Review when the work is done.' : 'Final checks before a pull request. You decide what passes.'}</p>
+        <h2>Review the work</h2>
+        <p className="small">Final checks before a pull request. You decide what passes.</p>
       </div>
       <div className="panel">
-        {item.phase !== 'work' ? <ChecksCard item={item} changes={changes} onIssues={setDraft} /> : null}
-        {item.phase !== 'work' ? <FindingsCard item={item} changes={changes} draft={draft} setDraft={setDraft} onFix={(id) => setSendBackWith([id])} /> : null}
+        <ChecksCard item={item} changes={changes} onIssues={setDraft} />
+        <FindingsCard item={item} changes={changes} draft={draft} setDraft={setDraft} onFix={(id) => setSendBackWith([id])} />
         {item.phase === 'review' || item.phase === 'pr' ? <SendBackCard key={sendBackWith?.join() ?? ''} item={item} preset={sendBackWith} onClose={() => setSendBackWith(null)} /> : null}
         <PullRequestCard item={item} />
-        {item.phase !== 'work' ? <ReflectCard item={item} /> : null}
+        <ReflectCard item={item} />
         <WorkSessions item={item} />
       </div>
     </aside>

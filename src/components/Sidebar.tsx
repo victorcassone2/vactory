@@ -1,9 +1,10 @@
-import { ChevronDown, ChevronLeft, ChevronRight, Flag, FolderOpen, GitBranch, Layers, Plus, SquareTerminal } from 'lucide-react';
+import { ChevronDown, ClipboardCheck, Flag, FolderOpen, GitBranch, GitPullRequest, LayoutDashboard, Layers, Plus, Sparkles, SquareTerminal, Ticket } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { SessionListItem } from '../../shared/api';
 import { api } from '../lib/api';
 import { useClock } from '../lib/clock';
 import { relativeTime, sessionTitle } from '../lib/format';
+import { kindLabel } from '../lib/overview';
 import {
   addProject,
   isUnread,
@@ -16,44 +17,30 @@ import {
   setSessionFilter,
   setState,
   setWorkspace,
+  showList,
   showMoreSessions,
-  showSidebarList,
-  showSidebarNav,
   toast,
   unreadCount,
   useStore,
   type AppState,
 } from '../lib/store';
 
-/**
- * One sidebar for every workspace: the navigation, or (after choosing an entry there)
- * the current workspace's own list under a Back button. Each workspace passes its list.
- */
-export function Sidebar({ children }: { children: ReactNode }) {
-  const nav = useStore((s) => s.sidebarNav);
-  const workList = useStore((s) => s.workspace === 'work' && s.workList);
+/** The list column beside the navigation: each section passes its own list. */
+export function ListPane({ children }: { children: ReactNode }) {
+  return <aside className="list-pane">{children}</aside>;
+}
+
+/** The navigation: always there (unless hidden with the header's sidebar button), with what each section holds. */
+export function Navigation() {
   const version = useStore((s) => s.claudeVersion);
   const auth = useStore((s) => s.claudeAuth);
   const adding = useStore((s) => s.addingProject);
   const hasProjects = useStore((s) => s.projects.length > 0);
-
   const cli = version ? version.replace(/\s*\(Claude Code\)/, '') : null;
 
   return (
     <aside className="sidebar">
-      {nav ? (
-        <Navigation />
-      ) : (
-        <>
-          {/* The session list shows its own signals; elsewhere the Back button carries them. */}
-          <button className="sidebar-back" onClick={showSidebarNav} aria-label="Back to navigation">
-            <ChevronLeft size={15} strokeWidth={2} /> Back
-            {workList === 'sessions' ? null : <SessionSignal dotOnly />}
-          </button>
-          {children}
-        </>
-      )}
-
+      <NavList />
       <div className="sidebar-bottom">
         <div className="flex">
           <span className={`dot ${cli ? (auth?.loggedIn === false ? 'amber' : 'green') : 'red'}`} />
@@ -66,9 +53,26 @@ export function Sidebar({ children }: { children: ReactNode }) {
   );
 }
 
-function Navigation() {
+/** Which navigation entry the screen belongs to. Skills is System's Procedures. */
+function current(s: AppState): string {
+  if (s.workspace === 'work') return s.workList;
+  if (s.workspace === 'system') return s.system.selection === 'procedures' ? 'skills' : 'system';
+  return s.workspace;
+}
+
+function NavItem({ id, icon, label, title, trail, onClick }: { id: string; icon: ReactNode; label: string; title?: string; trail?: ReactNode; onClick: () => void }) {
   const projectId = useStore((s) => s.projectId);
-  const workspace = useStore((s) => s.workspace);
+  const active = useStore((s) => current(s) === id);
+  return (
+    <button className={`item ${active ? 'active' : ''}`} aria-current={active ? 'page' : undefined} disabled={!projectId} title={title} onClick={onClick}>
+      {icon}
+      <span className="item-title">{label}</span>
+      {projectId && trail ? <span className="item-trail">{trail}</span> : null}
+    </button>
+  );
+}
+
+function NavList() {
   // Your own skills and commands, as System lists them; unknown (no count) until System has looked.
   const skills = useStore((s) => s.system.inventory?.artifacts.filter((a) => (a.kind === 'skill' || a.kind === 'command') && !a.provider).length);
   const linear = useStore((s) => s.tickets.connection?.status);
@@ -78,78 +82,52 @@ function Navigation() {
   const openPrs = useStore((s) => s.work.items.filter((i) => i.phase === 'pr').length);
   // Any open pull request with comments newer than the person's last look (from authors they have not hidden).
   const newOnPrs = useStore((s) => s.work.items.some((i) => i.phase === 'pr' && newComments(s, i).length > 0));
-  const chevron = <ChevronRight size={14} className="nav-chevron" />;
+  const size = 15;
   return (
-    <nav className="sidebar-nav" aria-label="Workspace">
-      <button className={`item ${workspace === 'work' ? 'active' : ''}`} disabled={!projectId} title="Work within the production system: sessions with Claude Code" onClick={() => setWorkspace('work')}>
-        <SquareTerminal size={14} />
-        <span className="item-title">Work</span>
-      </button>
-      <button className="item nav-child" disabled={!projectId} title="Phase 1: tickets from Linear, honed before work starts" onClick={() => showSidebarList('tickets')}>
-        <span className="item-title">Tickets</span>
-        <span className="item-trail">
-          {!projectId || !linear ? null : linear !== 'connected' ? <span className="item-count">{linear === 'disconnected' ? 'Connect' : 'Check'}</span> : mine !== null ? <span className="item-count">{mine}</span> : null}
-          {chevron}
-        </span>
-      </button>
-      <button className="item nav-child" disabled={!projectId} onClick={() => showSidebarList('sessions')}>
-        <span className="item-title">Sessions</span>
-        <span className="item-trail">
-          <SessionSignal />
-          {chevron}
-        </span>
-      </button>
-      <button className="item nav-child" disabled={!projectId} title="Phase 3: final checks on finished work, then the pull request" onClick={() => showSidebarList('review')}>
-        <span className="item-title">Review</span>
-        <span className="item-trail">
-          {projectId && inReview ? <span className="item-count">{inReview}</span> : null}
-          {chevron}
-        </span>
-      </button>
-      <button className="item nav-child" disabled={!projectId} title="Phase 4: review comments on open pull requests, from people and bots" onClick={() => showSidebarList('monitor')}>
-        <span className="item-title">Monitor</span>
-        <span className="item-trail">
-          {projectId && newOnPrs ? <i className="status-dot blue" role="img" aria-label="New review comments since you last looked" title="New review comments since you last looked" /> : null}
-          {projectId && openPrs ? <span className="item-count">{openPrs}</span> : null}
-          {chevron}
-        </span>
-      </button>
-      <button
-        className={`item ${workspace === 'system' ? 'active' : ''}`}
-        disabled={!projectId}
-        title="Understand the production system: instructions, skills, rules, hooks, permissions, tools"
-        onClick={() => showSidebarList('system')}
-      >
-        <Layers size={14} />
-        <span className="item-title">System</span>
-        <span className="item-trail">{chevron}</span>
-      </button>
-      <button className="item nav-child" disabled={!projectId} title="Skills, commands and agents: how work is done here" onClick={() => showSidebarList('skills')}>
-        <span className="item-title">Skills</span>
-        <span className="item-trail">
-          {projectId && skills !== undefined ? <span className="item-count">{skills}</span> : null}
-          {chevron}
-        </span>
-      </button>
-      <button className={`item ${workspace === 'improve' ? 'active' : ''}`} disabled={!projectId} title="Investigate observations and experiment with improvements" onClick={() => showSidebarList('improve')}>
-        <Flag size={14} />
-        <span className="item-title">Improve</span>
-        <span className="item-trail">
-          {openObservations ? <span className="item-count">{openObservations}</span> : null}
-          {chevron}
-        </span>
-      </button>
+    <nav className="sidebar-nav" aria-label="Navigation">
+      <NavItem id="overview" icon={<LayoutDashboard size={size} />} label="Overview" title="Where everything stands: what needs you, what is running, what is new" onClick={() => setWorkspace('overview')} />
+
+      <p className="nav-heading">Work</p>
+      <NavItem
+        id="tickets"
+        icon={<Ticket size={size} />}
+        label="Tickets"
+        title="Phase 1: tickets from Linear, honed before work starts"
+        trail={!linear ? null : linear !== 'connected' ? <span className="item-count">{linear === 'disconnected' ? 'Connect' : 'Check'}</span> : mine !== null ? <span className="item-count">{mine}</span> : null}
+        onClick={() => showList('tickets')}
+      />
+      <NavItem id="sessions" icon={<SquareTerminal size={size} />} label="Sessions" title="Phase 2: sessions with Claude Code" trail={<SessionSignal />} onClick={() => showList('sessions')} />
+      <NavItem id="review" icon={<ClipboardCheck size={size} />} label="Review" title="Phase 3: final checks on finished work, then the pull request" trail={inReview ? <span className="item-count">{inReview}</span> : null} onClick={() => showList('review')} />
+      <NavItem
+        id="monitor"
+        icon={<GitPullRequest size={size} />}
+        label="Monitor"
+        title="Phase 4: review comments on open pull requests, from people and bots"
+        trail={
+          newOnPrs || openPrs ? (
+            <>
+              {newOnPrs ? <i className="status-dot blue" role="img" aria-label="New review comments since you last looked" title="New review comments since you last looked" /> : null}
+              {openPrs ? <span className="item-count">{openPrs}</span> : null}
+            </>
+          ) : null
+        }
+        onClick={() => showList('monitor')}
+      />
+
+      <p className="nav-heading">System</p>
+      <NavItem id="system" icon={<Layers size={size} />} label="Production system" title="Understand the production system: instructions, skills, rules, hooks, permissions, tools" onClick={() => showList('system')} />
+      <NavItem id="skills" icon={<Sparkles size={size} />} label="Skills" title="Skills, commands and agents: how work is done here" trail={skills !== undefined ? <span className="item-count">{skills}</span> : null} onClick={() => showList('skills')} />
+      <NavItem id="improve" icon={<Flag size={size} />} label="Improve" title="Investigate observations and experiment with improvements" trail={openObservations ? <span className="item-count">{openObservations}</span> : null} onClick={() => showList('improve')} />
     </nav>
   );
 }
 
 /** What this project's sessions hold for the person: amber when one needs them, a blue count of runs finished unseen. */
-function SessionSignal({ dotOnly = false }: { dotOnly?: boolean }) {
+function SessionSignal() {
   const unread = useStore((s) => unreadCount(s, s.projectId));
   const attention = useStore((s) => needsYou(s, s.projectId));
   if (!attention && !unread) return null;
   const label = [attention ? 'A session needs you' : '', unread ? `${unread} session${unread > 1 ? 's' : ''} finished since you last looked` : ''].filter(Boolean).join('; ');
-  if (dotOnly) return <i className={`status-dot ${attention ? 'amber' : 'blue'}`} role="img" aria-label={label} title={label} />;
   return (
     <span className="session-signal" role="img" aria-label={label} title={label}>
       {attention ? <i className="status-dot amber" /> : null}
@@ -159,11 +137,11 @@ function SessionSignal({ dotOnly = false }: { dotOnly?: boolean }) {
 }
 
 /** Work's session list. Tickets have their own workspace layout. */
-export function WorkSidebar() {
+export function SessionsPane() {
   return (
-    <Sidebar>
+    <ListPane>
       <SessionList />
-    </Sidebar>
+    </ListPane>
   );
 }
 
@@ -268,23 +246,6 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
       </span>
     </button>
   );
-}
-
-/** What Vactory recorded about why the session was started, for its row: "Refine · ENG-42", "Check · /run-specs", "Monitor · #2921", "Improve"; a work session's ticket. */
-function kindLabel(s: SessionListItem): string | null {
-  const ticket = s.about?.identifier;
-  switch (s.kind) {
-    case 'work':
-      return s.about?.pr ? `Monitor · #${s.about.pr}` : (ticket ?? null);
-    case 'refine':
-      return ticket ? `Refine · ${ticket}` : 'Refine';
-    case 'check':
-      return s.about?.skill ? `Check · /${s.about.skill}` : 'Check';
-    case 'improve':
-      return 'Improve';
-    default:
-      return null;
-  }
 }
 
 function AddProject({ canCancel }: { canCancel: boolean }) {

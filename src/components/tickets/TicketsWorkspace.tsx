@@ -11,6 +11,7 @@ import { relativeTime } from '../../lib/format';
 import {
   loadLinearConnection,
   loadTickets,
+  loadTicketTeams,
   loadTicketSkills,
   refineTicket,
   selectTicket,
@@ -21,7 +22,7 @@ import {
   useStore,
 } from '../../lib/store';
 import { Markdown } from '../Markdown';
-import { Sidebar } from '../Sidebar';
+import { ListPane } from '../Sidebar';
 import { ConnectLinear } from './ConnectLinear';
 import { DescriptionEditor, hasDraft } from './DescriptionEditor';
 import { SessionLine } from '../SessionLine';
@@ -66,6 +67,7 @@ export function TicketsWorkspace() {
   const conn = useStore((s) => s.tickets.connection);
   const selected = useStore((s) => s.tickets.selected);
   const loaded = useStore((s) => s.tickets.loaded);
+  const teams = useStore((s) => s.tickets.teams);
   const projectId = useStore((s) => s.projectId);
   const connected = conn?.status === 'connected';
   const { ticket, error, reload, replace } = useTicket(connected ? selected : null);
@@ -75,6 +77,7 @@ export function TicketsWorkspace() {
   }, []);
   useEffect(() => {
     if (connected && !loaded) void loadTickets();
+    if (connected && !teams) void loadTicketTeams();
   }, [connected]);
   useEffect(() => {
     void loadTicketSkills();
@@ -92,9 +95,9 @@ export function TicketsWorkspace() {
   const showPanel = connected && !!ticket;
   return (
     <div className={`layout ${showPanel ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '372px' } as CSSProperties}>
-      <Sidebar>
+      <ListPane>
         <TicketList />
-      </Sidebar>
+      </ListPane>
       <main className="main">
         {!conn ? (
           <div className="empty">
@@ -157,6 +160,12 @@ function TicketList() {
     const timer = setTimeout(() => setTicketFilter({ query: q }), 350);
     return () => clearTimeout(timer);
   }, [q]);
+  const refresh = () => {
+    void loadTickets();
+    void loadTicketTeams();
+  };
+  const teamName = t.teams?.find((x) => x.key === t.team)?.name;
+  const inTeam = teamName ? ` in ${teamName}` : '';
   const connected = t.connection?.status === 'connected';
   const source = connected ? `Linear · ${t.connection!.organization?.name ?? ''}` : t.connection?.status === 'rejected' ? 'Linear · key no longer accepted' : t.connection?.status === 'unreachable' ? 'Linear · not reachable' : 'Linear · not connected';
 
@@ -166,7 +175,7 @@ function TicketList() {
         <i className={`dot ${connected ? 'green' : t.connection?.status === 'disconnected' ? '' : 'amber'}`} />
         <span>{source}</span>
         {connected ? (
-          <button className="icon-button" title="Refresh the list" aria-label="Refresh the list" disabled={t.loading} onClick={() => void loadTickets()}>
+          <button className="icon-button" title="Refresh the list" aria-label="Refresh the list" disabled={t.loading} onClick={refresh}>
             <RefreshCw size={12} className={t.loading ? 'spin' : ''} />
           </button>
         ) : null}
@@ -177,6 +186,16 @@ function TicketList() {
             <Search size={13} />
             <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or ENG-123" aria-label="Search tickets" spellCheck={false} />
           </label>
+          {t.teams && t.teams.length > 1 ? (
+            <select className="mini-select ticket-team" aria-label="Team" value={t.team} onChange={(e) => setTicketFilter({ team: e.target.value })}>
+              <option value="">All teams</option>
+              {t.teams.map((x) => (
+                <option key={x.key} value={x.key}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
           <div className="flex between" style={{ margin: '12px 4px 7px 10px' }}>
             <p className="section-label" style={{ margin: 0 }}>
               Tickets
@@ -191,7 +210,7 @@ function TicketList() {
           </div>
           {t.error ? <p className="sidebar-note form-error">{t.error}</p> : null}
           {t.loaded && !t.error && t.list.length === 0 ? (
-            <p className="sidebar-note">{t.query.trim() ? `No open ${t.scope === 'mine' ? 'tickets of yours' : 'unassigned tickets'} match “${t.query.trim()}”.` : t.scope === 'mine' ? 'No open tickets are assigned to you.' : 'No open tickets are unassigned.'}</p>
+            <p className="sidebar-note">{t.query.trim() ? `No open ${t.scope === 'mine' ? 'tickets of yours' : 'unassigned tickets'}${inTeam} match “${t.query.trim()}”.` : t.scope === 'mine' ? `No open tickets${inTeam} are assigned to you.` : `No open tickets${inTeam} are unassigned.`}</p>
           ) : null}
           {t.list.map((x) => (
             <TicketRow key={x.id} t={x} active={x.identifier === t.selected} phase={phaseOf(t.links, x.id)} />

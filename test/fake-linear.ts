@@ -46,6 +46,7 @@ export function fakeLinear() {
     keys: new Set([GOOD_KEY]),
     viewer,
     issues: [] as Issue[],
+    teams: [{ key: 'ENG', name: 'Engineering' }] as { key: string; name: string }[],
     /** GraphQL operations received: name, variables and the Authorization header. */
     operations: [] as { name: string; variables: any; auth: string | null }[],
     /** Every request, with its Authorization header. */
@@ -64,11 +65,14 @@ export function fakeLinear() {
     switch (name) {
       case 'VactoryViewer':
         return { viewer, organization: { name: 'Acme', urlKey: 'acme' } };
+      case 'VactoryTeams':
+        return { teams: { nodes: state.teams.slice(0, v.first) } };
       case 'VactoryTickets': {
         const f = v.filter ?? {};
         let list = state.issues.filter((i) => !(f.state?.type?.nin ?? []).includes(i.state.type));
         if (f.assignee?.isMe?.eq) list = list.filter((i) => i.assignee?.id === viewer.id);
         if (f.assignee?.null) list = list.filter((i) => !i.assignee);
+        if (f.team?.key?.eq) list = list.filter((i) => i.team.key === f.team.key.eq);
         const q = f.searchableContent?.contains;
         if (q) list = list.filter((i) => `${i.title} ${i.description}`.toLowerCase().includes(String(q).toLowerCase()));
         list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

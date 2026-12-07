@@ -499,7 +499,7 @@ describe('Findings and the improvement loop (Step 5)', () => {
     expect(prompt).toContain('The work it was found in, during Review');
     expect(prompt).toContain('Ticket (the intent): ENG-43 Second ticket');
     expect(prompt).toContain(`Work session ${workSession}`);
-    expect(prompt).toContain("What Claude was asked: Let's start work on Linear ticket ENG-43.");
+    expect(prompt).toContain("What Claude was asked: Let's start work on Linear ticket ENG-43: Second ticket");
     expect(prompt).toContain('Changes against origin/staging:');
     expect(prompt).toContain('Skills that session used (observed): none observed');
     expect(prompt).toContain(`Checks run in Review:\n- /run-specs: no verdict, session ${checkSession}`);
