@@ -7,16 +7,19 @@
  */
 import { Ellipsis, Flag, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
 import { useEffect, useState, type CSSProperties } from 'react';
-import { isNewComment, PHASE_LABEL, type CommentUse, type PrActivity, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { canCommit, isNewComment, PHASE_LABEL, type CommentUse, type PrActivity, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
-import { addressComments, goToObservation, goToSession, hiddenAuthors, learnFromComments, loadMonitor, loadWork, markMonitorSeen, newComments, openReview, openTicket, selectWorkItem, setAuthorHidden, toast, useStore } from '../../lib/store';
+import { addressComments, goToObservation, goToSession, hiddenAuthors, learnFromComments, loadMonitor, loadWork, markMonitorSeen, newComments, openReview, selectWorkItem, setAuthorHidden, toast, useStore } from '../../lib/store';
+import { DoneGroup } from '../DoneGroup';
 import { CreatedTickets } from '../NewTicket';
 import { htmlToText, Markdown } from '../Markdown';
 import { SessionLine } from '../SessionLine';
 import { ListPane } from '../Sidebar';
+import { UncommittedFiles } from '../review/UncommittedFiles';
+import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
 import { MergeCard, MergedCard } from './MergeCard';
@@ -89,14 +92,11 @@ function MonitorList() {
           <PrRow key={i.id} item={i} active={i.id === selected} />
         ))}
       </section>
-      {done.length ? (
-        <section>
-          <p className="section-label">Done</p>
-          {done.map((i) => (
-            <PrRow key={i.id} item={i} active={i.id === selected} />
-          ))}
-        </section>
-      ) : null}
+      <DoneGroup count={done.length}>
+        {done.map((i) => (
+          <PrRow key={i.id} item={i} active={i.id === selected} />
+        ))}
+      </DoneGroup>
     </>
   );
 }
@@ -132,20 +132,21 @@ function PrRow({ item, active }: { item: WorkItemListed; active: boolean }) {
 
 // ------------------------------------------------------------------ one pull request
 
-/** The checkout's state now (uncommitted files), read again when a session's turn ends or the pull request is read. */
-function useWorkGit(item: WorkItemListed): WorkGitSummary | null {
+/** The checkout's state now (uncommitted files, with what Commit needs), read again when a session's turn ends, the pull request is read, or on request. */
+function useWorkGit(item: WorkItemListed) {
   const projectId = useStore((s) => s.projectId);
   const turns = useStore((s) => item.sessions.map((x) => s.statuses[x.sessionId]?.turnEndedAt ?? '').join('|'));
   const readAt = useStore((s) => s.monitor.activity[item.id]?.readAt);
   const [git, setGit] = useState<WorkGitSummary | null>(null);
+  const [n, setN] = useState(0);
   useEffect(() => {
     let alive = true;
-    void api<{ git: WorkGitSummary }>(`/projects/${projectId}/work/${item.id}`).then((r) => alive && setGit(r.git), () => {});
+    void api<{ git: WorkGitSummary }>(`/projects/${projectId}/work/${item.id}?tree=1`).then((r) => alive && setGit(r.git), () => {});
     return () => {
       alive = false;
     };
-  }, [projectId, item.id, turns, readAt]);
-  return git;
+  }, [projectId, item.id, turns, readAt, n]);
+  return [git, () => setN((x) => x + 1)] as const;
 }
 
 function MonitorScreen({ item }: { item: WorkItemListed }) {
@@ -216,11 +217,7 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
         </div>
         <h1 className="ticket-title">{item.title || 'Untitled work'}</h1>
         <div className="review-meta">
-          {item.ticket ? (
-            <button className="ticket-chip" onClick={() => openTicket(item.ticket!.identifier)} title="Open the ticket">
-              {item.ticket.identifier}
-            </button>
-          ) : null}
+          {item.ticket ? <TicketButton ticket={item.ticket} /> : null}
           <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
           <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : activity?.pr.isDraft ? 'Draft' : 'Open'}</span>
           {decision ? <span className={`tag ${decision.tone}`}>{decision.label}</span> : null}
@@ -427,7 +424,7 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
   const [newSession, setNewSession] = useState(false);
   const [busy, setBusy] = useState<'address' | 'learn' | null>(null);
   const open = item.phase === 'pr';
-  const git = useWorkGit(item);
+  const [git, reloadGit] = useWorkGit(item);
   const continues = open && !newSession && item.sessions.some((s) => s.role === 'monitor');
   const where = item.checkout.kind === 'worktree' ? 'the work’s worktree' : `the project’s folder, asked first to switch to ${item.pr!.branch}`;
 
@@ -482,12 +479,12 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
           </div>
           {open ? (
             <p className="card-note">
-              Address {continues ? 'continues this pull request’s Monitor session' : 'starts a Monitor session'} in {where}, with your notes first, then the comments quoted as review feedback. Claude commits; it does not push or reply on GitHub.
+              Address {continues ? 'continues this pull request’s Monitor session' : 'starts a Monitor session'} in {where}, with your notes first, then the comments quoted as review feedback. Claude commits what it changes; you push it here, below. Nothing is replied on GitHub.
             </p>
           ) : null}
           <p className="card-note">Learn from these records an observation in Improve and asks Claude, in Plan mode, where earlier in the line each comment should have been caught.</p>
         </section>
-        {open ? <PushCard item={item} activity={activity} git={git} /> : null}
+        {open ? <PushCard item={item} activity={activity} git={git} reloadGit={reloadGit} /> : null}
         {open && activity ? <MergeCard item={item} activity={activity} git={git} /> : null}
         <MonitorSessions item={item} />
       </div>
@@ -495,16 +492,18 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
   );
 }
 
-/** Push (M2): git push origin <branch>, on a click, never with force. Shown when there is something to push or commit. */
-function PushCard({ item, activity, git }: { item: WorkItemListed; activity?: PrActivity; git: WorkGitSummary | null }) {
+/** Push (M2): git push origin <branch>, on a click, never with force. There while the pull request is open, also when there is nothing to push, so that it can be found and says so. With uncommitted files, the same click commits the ones the person ticks. */
+function PushCard({ item, activity, git, reloadGit }: { item: WorkItemListed; activity?: PrActivity; git: WorkGitSummary | null; reloadGit: () => void }) {
   const projectId = useStore((s) => s.projectId);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
   const branch = item.pr!.branch;
-  const unpushed = activity?.unpushed ?? 0;
+  // Null: the pull request is read, but not whether origin has every commit. Push then finds out.
+  const unpushed = activity?.unpushed;
   // In the project's folder, uncommitted files belong to the work only while its branch is checked out.
-  const uncommitted = git && !git.checkedOutInstead ? git.uncommitted.length : 0;
-  if (!unpushed && !uncommitted && !refused) return null;
+  const uncommitted = git && !git.checkedOutInstead ? git.uncommitted : [];
+  const waiting = !!activity && unpushed !== 0;
+  if (!activity && !uncommitted.length && !refused) return null;
 
   async function push() {
     setBusy(true);
@@ -521,44 +520,36 @@ function PushCard({ item, activity, git }: { item: WorkItemListed; activity?: Pr
     }
   }
 
-  async function askCommit() {
-    try {
-      const r = await api<{ sessionId: string }>(`/projects/${projectId}/work/${item.id}/ask-commit`, { method: 'POST' });
-      await goToSession(r.sessionId);
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  }
-
   return (
     <section className="card">
       <h3>Push</h3>
-      {uncommitted ? (
-        <p className="small">
-          {uncommitted} uncommitted file{uncommitted === 1 ? '' : 's'}: not on GitHub until committed.{' '}
-          <button className="link" onClick={() => void askCommit()}>
-            Ask Claude to commit
-          </button>
-        </p>
-      ) : null}
       {unpushed ? (
         <p className="small">
           {unpushed} commit{unpushed === 1 ? '' : 's'} on <code>{branch}</code> that origin does not have.
         </p>
+      ) : unpushed === 0 && !uncommitted.length ? (
+        <p className="small">
+          Nothing to push: origin has every commit on <code>{branch}</code>.
+        </p>
+      ) : unpushed === null ? (
+        <p className="small">Vactory cannot tell whether every commit here is on GitHub.</p>
       ) : null}
       {refused ? (
         <div className="pr-blocked push-refused">
           <p>{refused}</p>
         </div>
       ) : null}
-      {unpushed ? (
-        <button className="primary wide" style={{ marginTop: 8 }} disabled={busy} onClick={() => void push()}>
-          {busy ? <LoaderCircle size={13} className="spin" /> : <Upload size={13} />} Push
-        </button>
-      ) : null}
-      <p className="card-note">
-        Runs <code>git push origin {branch}</code> with your git credentials, never with force. The pull request updates on GitHub.
-      </p>
+      {uncommitted.length ? <UncommittedFiles item={item} git={git!} reload={reloadGit} push={{ run: push, waiting, busy }} /> : null}
+      {uncommitted.some(canCommit) ? null : (
+        <>
+          <button className="primary wide" style={{ marginTop: 8 }} disabled={busy || !waiting} onClick={() => void push()}>
+            {busy ? <LoaderCircle size={13} className="spin" /> : <Upload size={13} />} Push
+          </button>
+          <p className="card-note">
+            Runs <code>git push origin {branch}</code> with your git credentials, never with force. The pull request updates on GitHub.
+          </p>
+        </>
+      )}
     </section>
   );
 }

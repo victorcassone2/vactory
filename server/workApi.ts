@@ -10,22 +10,22 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { BoardResult, BoardTarget } from '../shared/board';
 import { deriveStatus, isWorking } from '../shared/session';
-import { checkIsStale, closedByYou, inReview, mergeGate, workSessionOf, type CheckReport, type PrActivity, type ReviewSkill, type TicketMove, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
+import { canCommit, checkIsStale, closedByYou, inReview, mergeGate, workSessionOf, type CheckReport, type PrActivity, type ReviewSkill, type TicketMove, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
 import { requestCheckout } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
 import { SESSION_ID_RE } from './claude/transcripts';
 import { followWork, pickedStatus, type AfterMerge } from './board';
 import { badRequest, conflict, HttpError, parseBody as body } from './errors';
-import { baseBranchOf, changedFiles, checkoutListed, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, projectCheckouts, refExists, safeRef } from './git';
-import { isPublished, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
+import { baseBranchOf, changedFiles, checkoutListed, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, ownCommitMessages, projectCheckouts, refExists, safeRef } from './git';
+import { commitFiles, isPublished, LOGIN, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
 import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
 import { branchVsOrigin } from './monitor';
 import type { PullRequests } from './pullRequests';
 import { hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
-import { checkPrompt, clip, learnEvidence, monitorPrompt, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
+import { checkPrompt, clip, commitDraftPrompt, learnEvidence, monitorPrompt, parseCommitDraft, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
 import { CODE_REVIEW, type Investigator, type SystemService } from './systemApi';
@@ -72,6 +72,9 @@ const inCheckout = (item: WorkItem) => (item.checkout.kind === 'worktree' ? { wo
 
 /** Comment ids from the last read of a pull request (GitHub node ids). */
 const COMMENT_IDS = z.array(z.string().min(1).max(200)).max(100);
+
+/** The files a commit, or its message, is for. */
+const COMMIT_PATHS = z.array(z.string().min(1).max(4096)).min(1, 'Choose the files to commit').max(10_000);
 
 const BEHIND = 'The remote has commits this branch does not. Ask the Monitor session to pull them first.';
 
@@ -123,12 +126,12 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   const follow = async (item: WorkItem, target: BoardTarget, opts: { sendingBack?: boolean; back?: boolean } = {}): Promise<{ board?: BoardResult }> => (item.ticket ? { board: await followWork(linear, item.ticket, target, opts) } : {});
 
   /** What is in the item's checkout now. For work in the project's folder without a branch of its own, by the branch its session worked on (K5). */
-  async function gitOf(p: Project, item: WorkItem) {
+  async function gitOf(p: Project, item: WorkItem, opts: { tree?: boolean } = {}) {
     const s = hasNoBranch(item) ? workSessionOf(item) : undefined;
     const branch = s ? await manager.branchOf(p, s.sessionId) : undefined;
     // A name from a transcript that git would not be safely given is not measured, and neither is another branch in its place.
     if (branch && (await refExists(p.path, `refs/heads/${branch}`).catch(() => null)) === null) return { exists: true, branch, uncommitted: [] };
-    return (await itemCheckout(p, item, { branch })).git;
+    return (await itemCheckout(p, item, { ...opts, branch })).git;
   }
 
   /** The item's sessions that change code or check it and are running now. */
@@ -155,10 +158,11 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     res.json(out);
   });
 
+  /** `tree=1`: with the fingerprint of the uncommitted changes, which Commit needs. */
   api.get('/projects/:projectId/work/:item', async (req, res) => {
     const p = project(req);
     const item = await titled(p, await work.get(p.id, itemParam(req)));
-    res.json({ item, git: await gitOf(p, item) });
+    res.json({ item, git: await gitOf(p, item, { tree: req.query.tree === '1' }) });
   });
 
   /**
@@ -247,9 +251,9 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const item = await work.get(p.id, itemParam(req));
     if (hasNoBranch(item)) return res.json({ git: { exists: true, uncommitted: [] }, files: [], commits: [], error: NO_BRANCH } satisfies WorkChanges);
     const head = itemHead(item);
-    // The fingerprint only matters for checks' staleness; the range is read at the same time.
+    // With the fingerprint: checks' staleness and Commit are about the code as shown. The range is read at the same time.
     const [{ root, git }, range] = await Promise.all([
-      itemCheckout(p, item, { tree: item.checks.length > 0 }),
+      itemCheckout(p, item, { tree: true }),
       Promise.all([itemRoot(p, item), itemBase(p, item)]).then(async ([r, base]) => {
         const mb = r && base ? await mergeBase(r, base, head) : null;
         return mb ? Promise.all([changedFiles(r!, mb, head), commits(r!, mb, head)]) : null;
@@ -448,7 +452,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       const x = i.findings.find((y) => y.id === f.id);
       if (x) x.observationId = o.id;
     });
-    res.json({ observation: o, sessionId: await investigate(p, o), item: updated });
+    res.json({ observation: o, sessionId: await investigate(p, o, 'review'), item: updated });
   });
 
   /** Reflect on this work: an improvement skill, in plan mode, over the item's sessions and their transcripts. */
@@ -462,7 +466,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     );
     const sessionId = await manager.startWith(p, reflectPrompt(skill, item, sessions), 'plan');
     const updated = await work.update(p.id, id, (i) => i.sessions.push({ sessionId, role: 'improve', skill, createdAt: new Date().toISOString() }));
-    await improve.linkSession(p.id, { sessionId, purpose: 'reflect-work', artifactIds: [], workItemId: id });
+    await improve.linkSession(p.id, { sessionId, purpose: 'reflect-work', artifactIds: [], workItemId: id, startedIn: 'review' });
     res.json({ item: updated, sessionId });
   });
 
@@ -488,6 +492,13 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     });
   });
 
+  /** Who can be asked to review: asked of GitHub when the form opens. */
+  api.get('/projects/:projectId/work/:item/pr/people', async (req, res) => {
+    const p = project(req);
+    const root = await itemRoot(p, await work.get(p.id, itemParam(req)));
+    res.json({ people: root ? await github.people(root) : null });
+  });
+
   /** Draft with Claude: one turn in plan mode that keeps no transcript, in the work's checkout. */
   api.post('/projects/:projectId/work/:item/pr/draft', async (req, res) => {
     const p = project(req);
@@ -503,7 +514,8 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
    * Create PR, in order: preconditions (a clean tree, a commit to propose, gh signed in, no pull request
    * for the branch already (adopted if there is one, I7), the person's confirmation when checks are
    * stale, failed or missing (D7)); rename the branch if asked and it was never pushed (D2); push without
-   * --force (I6); create the pull request (title as one argument, body on stdin, I8); read it back.
+   * --force (I6); create the pull request (title as one argument, body on stdin, I8); read it back; ask
+   * the chosen people to review it. GitHub refusing that is reported; the pull request is made either way.
    */
   api.post('/projects/:projectId/work/:item/pr', async (req, res) => {
     const p = project(req);
@@ -517,6 +529,8 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
           branch: z.string().trim().max(200),
           draft: z.boolean().default(false),
           draftedByClaude: z.boolean().optional(),
+          /** GitHub logins; 15 is GitHub's own limit. */
+          reviewers: z.array(z.string().regex(LOGIN, 'Invalid GitHub login')).max(15, 'GitHub takes at most 15 reviewers').default([]),
           confirm: z.boolean().default(false),
         })
         .strict(),
@@ -543,6 +557,13 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const auth = await github.auth(root);
     if (!auth.ok) return refuse(res, 'gh-auth', auth.error);
 
+    const reviewers = [...new Set(input.reviewers)];
+    const askToReview = async (url: string, steps: string[]) => {
+      if (!reviewers.length) return { steps };
+      const r = await github.requestReview(root, url, reviewers);
+      return r.ok ? { steps: [...steps, `Asked ${reviewers.join(', ')} to review`] } : { steps, reviewError: `${reviewers.join(', ')} could not be asked to review: ${r.error}` };
+    };
+
     // A pull request may already exist (opened by hand, or by Claude): adopt it rather than open another.
     const existing = (await github.forBranch(root, target)) ?? (target !== current ? await github.forBranch(root, current) : null);
     if (existing && existing.state === 'open') {
@@ -550,7 +571,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
         i.pr = { title: input.title, body: input.body, base, branch: target, draft: existing.isDraft, url: existing.url, number: existing.number, state: existing.state, readAt: new Date().toISOString() };
         movePhase(i, 'pr', 'you', 'Adopted the pull request already open for this branch');
       });
-      return res.json({ item: adopted, ...(await follow(adopted, 'reviewing')), url: existing.url, adopted: true, steps: [`Found ${existing.url}, already open for this branch`] });
+      return res.json({ item: adopted, ...(await follow(adopted, 'reviewing')), url: existing.url, adopted: true, ...(await askToReview(existing.url, [`Found ${existing.url}, already open for this branch`])) });
     }
 
     const problems: string[] = [];
@@ -581,19 +602,72 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       i.pr = { title: input.title, body: input.body, ...(input.draftedByClaude ? { draftedByClaude: true } : {}), base, branch: target, draft: facts?.isDraft ?? input.draft, url: created.url, ...(facts ? { number: facts.number, state: facts.state } : {}), readAt: new Date().toISOString() };
       movePhase(i, 'pr', 'you');
     });
-    res.json({ item: updated, ...(await follow(updated, 'reviewing')), url: created.url, steps });
+    res.json({ item: updated, ...(await follow(updated, 'reviewing')), url: created.url, ...(await askToReview(created.url, steps)) });
   });
 
-  /** Ask Claude to commit: a message to the session doing the work (a Monitor session, once there is one), which commits in its own checkout (D3: Vactory never commits). */
-  api.post('/projects/:projectId/work/:item/ask-commit', async (req, res) => {
+  /** The files the person chose to commit, in Review or Monitor, on the work's own branch. Fewer than asked for when some have nothing to commit any more. */
+  async function toCommit(p: Project, item: WorkItem, paths: string[]) {
+    if (item.phase !== 'review' && item.phase !== 'pr') throw conflict('Commit here while the work is in Review or Monitor.');
+    const { root, git } = await requireCheckout(p, item, { tree: true });
+    if (git.checkedOutInstead) throw conflict(`The project’s folder has ${git.checkedOutInstead} checked out, not ${git.branch}.`);
+    if (!git.branch || git.branch === 'HEAD') throw conflict('This work’s checkout has no branch to commit to.');
+    if (git.baseRef && git.branch === baseBranchOf(git.baseRef)) throw conflict(`This work’s checkout is on ${git.branch} itself. Commit on a branch of its own.`);
+    // Push sends the pull request's branch: a commit on another one would not be in it.
+    if (item.phase === 'pr' && git.branch !== item.pr?.branch) throw conflict(`This work’s checkout is on ${git.branch}, not on the pull request’s branch, ${item.pr?.branch}.`);
+    const chosen = new Set(paths);
+    const status = await gitStatus(root);
+    const files = status.files.filter((f) => chosen.has(f.path));
+    const not = files.find((f) => !canCommit(f));
+    if (not) throw conflict(not.status === 'conflicted' ? `${not.path} has conflicts. Resolve them first.` : `${not.path} is another repository, not files of this one.`);
+    return { root, git, status, files, all: new Set(files.map((f) => f.path)).size === chosen.size };
+  }
+
+  /**
+   * Commit, in Review or Monitor, on the person's click (D3): the files they chose, as they were shown (`head` and
+   * `tree` are the page's), on the work's own branch. Refused when anything changed since, so nothing
+   * the person did not see is committed. Not pushed: Monitor's Commit and push then calls Push.
+   */
+  api.post('/projects/:projectId/work/:item/commit', async (req, res) => {
     const p = project(req);
+    const input = body(
+      z
+        .object({
+          message: z.string().trim().min(1, 'Write a commit message').max(20_000),
+          paths: COMMIT_PATHS,
+          head: z.string().regex(/^[0-9a-f]{40,64}$/, 'Invalid commit'),
+          tree: z.string().regex(/^[0-9a-f]{16}$/, 'Invalid fingerprint'),
+        })
+        .strict(),
+      req,
+    );
+    const { root, git, files, all } = await toCommit(p, await work.get(p.id, itemParam(req)), input.paths);
+    if (!all || git.head !== input.head || git.tree !== input.tree) return refuse(res, 'changed', 'The files changed since they were shown here. Look at them again, then commit.');
+    const r = await commitFiles(root, files, input.message);
+    if (!r.ok) return refuse(res, 'commit', 'git refused the commit. Nothing was committed.', { output: r.error });
+    res.json({ head: r.head, branch: git.branch });
+  });
+
+  /**
+   * Draft message: one turn in plan mode that keeps no transcript, from the chosen files' changes and the
+   * person's own last commit messages. No session of the work is asked, and its checkout is not opened:
+   * everything Claude needs is in the prompt. The person edits it and commits.
+   */
+  api.post('/projects/:projectId/work/:item/commit/draft', async (req, res) => {
+    const p = project(req);
+    const input = body(z.object({ paths: COMMIT_PATHS, message: z.string().max(20_000).default('') }).strict(), req);
     const item = await work.get(p.id, itemParam(req));
-    const target = workSessionOf(item);
-    if (!target) throw conflict('This work has no work session to ask.');
-    const [{ git }] = await Promise.all([itemCheckout(p, item), manager.load(p, target.sessionId)]);
-    const files = git.uncommitted.map((f) => `- ${f.path} (${f.status})`).join('\n');
-    await manager.send(target.sessionId, `${item.phase === 'pr' ? 'Before I push' : 'Before the pull request'}, please commit the outstanding changes in this checkout, with a clear message. Leave out anything that should not be in the pull request and tell me what you left out. Do not push.\n\nUncommitted now:\n${files || '(none listed)'}`);
-    res.json({ sessionId: target.sessionId });
+    const { root, status, files } = await toCommit(p, item, input.paths);
+    if (!files.length) throw conflict('These files have nothing to commit any more.');
+    let diff = '';
+    for (const f of files) {
+      if (diff.length > 60_000) break; // the list names the rest
+      diff += `${clip((await gitDiff(root, f.path, status).catch(() => null))?.diff ?? '', 12_000)}\n`;
+    }
+    const s = workSessionOf(item);
+    const [examples, summary] = await Promise.all([ownCommitMessages(root), s ? manager.lastReply(p, s.sessionId).then((r) => r.text ?? null) : null]);
+    const message = parseCommitDraft(await runOnce(adapter, { cwd: p.path, permissionMode: 'plan' }, commitDraftPrompt(item, { files, diff, examples, summary, started: input.message })));
+    if (!message) throw conflict('Claude did not answer with a message. Try again, or write it yourself.');
+    res.json({ message });
   });
 
   /** What GitHub says about the pull request now. */
@@ -681,7 +755,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       artifacts: [],
       investigation: {},
     });
-    const sessionId = await investigate(p, o);
+    const sessionId = await investigate(p, o, 'monitor');
     await work.addSession(p.id, id, { sessionId, role: 'improve' });
     res.json({ item: await recordUse(p.id, id, input.comments, { sessionId, purpose: 'learn', observationId: o.id }), observation: o, sessionId });
   });
@@ -840,7 +914,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
           ...(ticket ? { ticket } : {}),
           checkout: checkout.kind === 'worktree' ? { kind: 'worktree', name: checkout.name!, path: checkout.path, baseRef: baseRef! } : { kind: 'main', branch },
         },
-        { sessionId, role: 'work' },
+        { sessionId, role: 'work', joined: true },
       );
       if (item.phase !== 'work') return res.json(item);
     }

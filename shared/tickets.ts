@@ -3,6 +3,7 @@
  * now), is honed there, manually or with a skill, and then starts a Claude Code session.
  * Vactory keeps no copy of tickets; it keeps only which sessions were started from which ticket.
  */
+import type { WorkSessionRole } from './work';
 
 export interface TicketState {
   id: string;
@@ -128,11 +129,8 @@ export interface LinearConnection {
   error?: string;
 }
 
-/**
- * Why a session was started from a ticket. Each purpose is a phase of the work: refining the
- * ticket, then building it. Later phases add purposes here.
- */
-export type TicketSessionPurpose = 'refine' | 'work';
+/** Why a session is the ticket's: it refines it, or its part in the work started from it. */
+export type TicketSessionPurpose = 'refine' | WorkSessionRole;
 
 export interface TicketSessionLink {
   sessionId: string;

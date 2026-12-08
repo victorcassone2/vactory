@@ -6,8 +6,9 @@ import { Hourglass, LoaderCircle } from 'lucide-react';
 import { useState } from 'react';
 import type { WorkItemListed } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
-import { openTicket, toast, useStore, waitForConfirmation } from '../../lib/store';
+import { toast, useStore, waitForConfirmation } from '../../lib/store';
 import { Markdown } from '../Markdown';
+import { TicketButton } from '../tickets/TicketPopup';
 
 export function WaitingCard({ item }: { item: WorkItemListed }) {
   const waiting = item.waiting!;
@@ -62,10 +63,7 @@ export function WaitingCard({ item }: { item: WorkItemListed }) {
         <div className="waiting-comments">
           <p className="small">
             {since.length} comment{since.length === 1 ? '' : 's'} on{' '}
-            <button className="link" onClick={() => openTicket(ticket.identifier)}>
-              {ticket.identifier}
-            </button>{' '}
-            since then:
+            <TicketButton ticket={ticket} inline /> since then:
           </p>
           {since.map((c) => (
             <div key={c.id} className="ticket-comment">

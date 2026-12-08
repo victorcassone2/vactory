@@ -112,6 +112,11 @@ select {
   font: inherit;
   color: inherit;
 }
+/* What the person types never looks like a hint, also in a field within muted text. */
+input,
+textarea {
+  color: var(--ink);
+}
 button,
 select {
   cursor: pointer;
@@ -3518,6 +3523,27 @@ button.ov-pill:hover {
   border-color: var(--blue);
   color: var(--blue);
 }
+.ticket-chip.with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* the ticket of a piece of work, over Review or Monitor */
+.sheet.ticket-popup {
+  width: 760px;
+  max-height: 90vh;
+  overflow-y: auto;
+  display: block;
+  outline: none;
+}
+.ticket-popup .ticket-eyebrow {
+  margin-bottom: 8px;
+}
+.ticket-popup .ticket-title {
+  font-size: 21px;
+  letter-spacing: -0.5px;
+}
 
 /* a ticket's status in Linear: a chip that opens its team's statuses */
 .ticket-status {
@@ -3615,7 +3641,7 @@ button.ov-pill:hover {
 .row-worktree svg {
   vertical-align: -1px;
 }
-/* Work · Checks · Refine · Improve · All, across the sidebar's width. */
+/* All · Tickets · Review · Monitor · Improve, across the sidebar's width. */
 .mini-tabs.session-filter {
   margin: 0 0 10px;
 }
@@ -3670,6 +3696,52 @@ button.ov-pill:hover {
 .review-branches code,
 .review-view code {
   font-size: 12px;
+}
+.reviewers-chosen {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.reviewer {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 9px;
+  border-radius: 99px;
+  background: var(--fill);
+  font-size: 12px;
+}
+.reviewer button {
+  display: inline-flex;
+  border: 0;
+  background: none;
+  padding: 2px;
+  color: var(--muted);
+}
+.uncommitted-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.uncommitted-line input {
+  flex: none;
+  margin: 0;
+  translate: 0 2px;
+}
+.commit-form {
+  margin-top: 10px;
+}
+.commit-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.commit-form .commit-actions {
+  margin-top: 8px;
+}
+* + .review-uncommitted {
+  margin-top: 12px;
 }
 .review-uncommitted h3 {
   display: flex;

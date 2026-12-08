@@ -141,7 +141,7 @@ API (all under `/projects/:projectId/work/:item`; the item must have `pr.url`):
 - `POST /monitor/address`, body `{ comments: string[], notes: string, newSession: boolean }`: starts or continues the Monitor session (M3, M4, M-D6). Returns `{ item, sessionId }`.
 - `POST /monitor/learn`, body `{ comments: string[], notes: string }`: creates the observation and starts Investigate (M5). Returns `{ item, observation, sessionId }`.
 - `POST /monitor/push`: pushes the branch (M2). It refuses with 409 when nothing is unpushed, when the remote has commits the branch lacks (non-fast-forward: "Pull first in a session"), or when the work is not in Monitor.
-- `POST /ask-commit` (exists): also accepts the Monitor session as its target (via `workSessionOf`, which includes `monitor`).
+- `POST /ask-commit`: removed 2026-12-08. `POST /commit` and `/commit/draft` (D3 in review-phase.md) also work in Monitor, only on the pull request's branch.
 
 `comments` in a body are ids from the last read. The server reads the activity again (from cache) and refuses ids it does not know, so a prompt never quotes text the page made up (M4).
 
@@ -175,7 +175,7 @@ Files: `src/lib/store.ts` (`WorkList` gains `'monitor'`, the hash `#work/<projec
     - author and Bot label, time, a *new* mark, and file:line (outdated threads show `originalLine` and *outdated*);
     - the body (M-D11), a link to GitHub, and its *Sent to* / *Learned from* marks;
     - a checkbox, and the author's menu with *Hide comments from …* (M-D4).
-  - **Push** (step 3) and **Ask Claude to commit**, when the checkout has unpushed commits or uncommitted changes.
+  - **Push** (step 3), always there while the pull request is open (since 2026-12-08; before, only with something to push), and **Commit and push** in its place when the checkout has uncommitted changes (it replaced *Ask Claude to commit* on 2026-12-08, at the person's request).
   - **Sessions:** the Monitor and Learn sessions of this pull request, with live status (`SessionLine`).
 - Opening the screen calls `/monitor/seen`. The store polls `/monitor` for each open pull request every 5 minutes while the page is visible (M-D3).
 - The session's top bar chip reads `CHA-1368 · Monitor`. In the composer, the button that reads **Open Review** for work in Review reads **Open Monitor** when the work is in phase `pr`.

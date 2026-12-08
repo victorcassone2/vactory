@@ -49,7 +49,7 @@ export interface PrNews {
 
 const DAY = 86_400_000;
 
-/** "Refine · ENG-42", "Check · /run-specs", "Monitor · #2921", "Improve"; a work session's ticket; null for Other. Without the ticket where the title starts with it. */
+/** "Refine · ENG-42", "Check · /run-specs", "Monitor · #2921", "Improve · ENG-42"; a work session's ticket; null for Other. Without the ticket where the title starts with it. */
 export function kindLabel(s: SessionKindInfo & { title?: string }): string | null {
   const ticket = s.about?.identifier && !s.title?.startsWith(`${s.about.identifier} ·`) ? s.about.identifier : undefined;
   switch (s.kind) {
@@ -60,7 +60,7 @@ export function kindLabel(s: SessionKindInfo & { title?: string }): string | nul
     case 'check':
       return s.about?.skill ? `Check · /${s.about.skill}` : 'Check';
     case 'improve':
-      return 'Improve';
+      return ticket ? `Improve · ${ticket}` : 'Improve';
     default:
       return null;
   }

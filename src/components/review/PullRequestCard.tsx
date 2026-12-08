@@ -1,16 +1,18 @@
 /**
  * The pull request: its branch, base, title and description, created on the person's click only.
- * Vactory pushes and runs gh with fixed arguments; it never commits (that is asked of Claude).
+ * Vactory pushes and runs gh with fixed arguments. Uncommitted files are committed first, next to it.
  */
 import { ExternalLink, GitPullRequestArrow, LoaderCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { BoardResult } from '../../../shared/board';
-import type { WorkItem, WorkItemListed } from '../../../shared/work';
+import type { WorkChanges, WorkItem, WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
-import { goToSession, moveWork, reportBoard, toast, upsertWorkItem, useStore } from '../../lib/store';
+import { followToMonitor, moveWork, reportBoard, toast, upsertWorkItem, useStore } from '../../lib/store';
 import { Markdown } from '../Markdown';
 import { EvidenceLabel } from '../viz/Evidence';
+import { ReviewersField } from './ReviewersField';
+import { COMMIT_MESSAGE } from './UncommittedFiles';
 
 interface PrDefaults {
   exists: boolean;
@@ -25,6 +27,8 @@ interface Draft {
   title: string;
   body: string;
   draftedByClaude?: boolean;
+  /** GitHub logins to ask for a review. */
+  reviewers?: string[];
 }
 /** Problems Create PR stopped on, and what the person can do about each. */
 type Blocked = { code: string; error: string; files?: { path: string; status: string }[]; problems?: string[]; steps?: string[] };
@@ -41,17 +45,17 @@ function loadDraft(id: string): Draft {
 }
 
 /** The work's pull request; in Review, the form for a new one, also when the last one was closed without merging. */
-export function PullRequestCard({ item }: { item: WorkItemListed }) {
+export function PullRequestCard({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
   const wantsOne = item.phase === 'review' && !item.waiting && (!item.pr?.url || item.pr.state === 'closed');
   return (
     <>
       {item.pr?.url ? <OpenPullRequest item={item} /> : null}
-      {wantsOne ? <NewPullRequest item={item} /> : null}
+      {wantsOne ? <NewPullRequest item={item} changes={changes} reload={reload} /> : null}
     </>
   );
 }
 
-function NewPullRequest({ item }: { item: WorkItemListed }) {
+function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
   const projectId = useStore((s) => s.projectId);
   const [defaults, setDefaults] = useState<PrDefaults | null>(null);
   const [draft, setDraftState] = useState<Draft>(() => loadDraft(item.id));
@@ -63,10 +67,14 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
   const [creating, setCreating] = useState(false);
   const [blocked, setBlocked] = useState<Blocked | null>(null);
   const [raw, setRaw] = useState<string | null>(null);
-  const setDraft = (d: Draft) => {
-    setDraftState(d);
-    localStorage.setItem(DRAFT_KEY(item.id), JSON.stringify(d));
-  };
+  const setDraft = (change: Partial<Draft>) =>
+    setDraftState((d) => {
+      const next = { ...d, ...change };
+      localStorage.setItem(DRAFT_KEY(item.id), JSON.stringify(next));
+      return next;
+    });
+  /** Typed into Reviewers and not chosen yet. */
+  const [reviewer, setReviewer] = useState('');
 
   useEffect(() => {
     void api<PrDefaults>(`/projects/${projectId}/work/${item.id}/pr`).then((d) => {
@@ -95,35 +103,37 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
     setBlocked(null);
     try {
       localStorage.setItem(DRAFT_PR, asDraft ? '1' : '0');
-      const r = await api<{ item: WorkItem; url: string; steps: string[]; board?: BoardResult }>(`/projects/${projectId}/work/${item.id}/pr`, {
+      const reviewers = draft.reviewers ?? [];
+      const r = await api<{ item: WorkItem; url: string; steps: string[]; reviewError?: string; board?: BoardResult }>(`/projects/${projectId}/work/${item.id}/pr`, {
         method: 'POST',
-        body: { title: draft.title, body: draft.body, base, branch, draft: asDraft, draftedByClaude: !!draft.draftedByClaude, confirm },
+        body: { title: draft.title, body: draft.body, base, branch, draft: asDraft, draftedByClaude: !!draft.draftedByClaude, reviewers, confirm },
       });
       upsertWorkItem(r.item);
       localStorage.removeItem(DRAFT_KEY(item.id));
-      window.open(r.url, '_blank', 'noopener,noreferrer');
-      toast(r.steps.join(' · '));
+      followToMonitor(item.id);
+      const openPr = () => void window.open(r.url, '_blank', 'noopener,noreferrer');
+      if (!r.reviewError) {
+        openPr();
+        toast(r.steps.join(' · '));
+      }
       // Only when it did not go as the steps say: usually the ticket is already there.
       if (r.board && (r.board.result === 'failed' || r.board.result === 'moved')) reportBoard(r.item.ticket?.id, r.board);
+      // Last, and without the new tab, which would hide it.
+      if (r.reviewError) toast(`The pull request is open, but ${r.reviewError}`, 'error', { label: 'Open it', run: openPr });
     } catch (err) {
-      if (err instanceof ApiError && err.data?.code) setBlocked(err.data as unknown as Blocked);
-      else toast((err as Error).message, 'error');
+      if (err instanceof ApiError && err.data?.code) {
+        setBlocked(err.data as unknown as Blocked);
+        if (err.data.code === 'uncommitted') reload(); // the change lists them, to commit there
+      } else toast((err as Error).message, 'error');
     } finally {
       setCreating(false);
     }
   }
 
-  async function askCommit() {
-    try {
-      const r = await api<{ sessionId: string }>(`/projects/${projectId}/work/${item.id}/ask-commit`, { method: 'POST' });
-      await goToSession(r.sessionId);
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    }
-  }
-
   if (!defaults) return null;
   if (!defaults.exists) return null;
+  // What it stopped on is done once the change has no uncommitted files.
+  const committed = blocked?.code === 'uncommitted' && changes?.git.uncommitted.length === 0;
   const renaming = !!defaults.branch && branch.trim() !== defaults.branch;
   return (
     <section className="card">
@@ -157,7 +167,7 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
       <label className="field-label" htmlFor="pr-title">
         Title
       </label>
-      <input id="pr-title" className="field" value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} placeholder="What this pull request does" />
+      <input id="pr-title" className="field" value={draft.title} onChange={(e) => setDraft({ title: e.target.value })} placeholder="What this pull request does" />
       <div className="flex between" style={{ marginTop: 8 }}>
         <span className="field-label" style={{ margin: 0 }}>
           Description
@@ -169,7 +179,7 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
       {preview ? (
         <div className="pr-preview">{draft.body.trim() ? <Markdown text={draft.body} /> : <p className="small">Nothing yet.</p>}</div>
       ) : (
-        <textarea className="field mono" rows={9} value={draft.body} onChange={(e) => setDraft({ ...draft, body: e.target.value })} placeholder={defaults.template ? `Markdown. The repository’s template is ${defaults.template}.` : 'Markdown'} aria-label="Description" />
+        <textarea className="field mono" rows={9} value={draft.body} onChange={(e) => setDraft({ body: e.target.value })} placeholder={defaults.template ? `Markdown. The repository’s template is ${defaults.template}.` : 'Markdown'} aria-label="Description" />
       )}
       {draft.draftedByClaude ? (
         <p className="card-note">Drafted by Claude: edit before creating.</p>
@@ -180,21 +190,22 @@ function NewPullRequest({ item }: { item: WorkItemListed }) {
           <pre>{raw}</pre>
         </div>
       ) : null}
+      <ReviewersField itemId={item.id} chosen={draft.reviewers ?? []} onChange={(reviewers) => setDraft({ reviewers })} typed={reviewer} onType={setReviewer} />
       <label className="check-line">
         <input type="checkbox" checked={asDraft} onChange={(e) => setAsDraft(e.target.checked)} /> Create as a draft
       </label>
-      {blocked ? <BlockedNote blocked={blocked} onAskCommit={() => void askCommit()} onConfirm={() => void createPr(true)} /> : null}
-      <button className="primary wide" style={{ marginTop: 10 }} disabled={creating || !draft.title.trim() || !branch.trim() || !base} onClick={() => void createPr()}>
+      {blocked && !committed ? <BlockedNote blocked={blocked} onConfirm={() => void createPr(true)} /> : null}
+      <button className="primary wide" style={{ marginTop: 10 }} disabled={creating || !draft.title.trim() || !branch.trim() || !base || !!reviewer.trim()} onClick={() => void createPr()}>
         {creating ? <LoaderCircle size={14} className="spin" /> : <GitPullRequestArrow size={13} />} Create pull request
       </button>
       <p className="card-note">
-        {renaming ? 'Renames the branch, then ' : ''}pushes <code>{branch.trim() || '…'}</code> to origin (never with force) and creates the pull request with your GitHub CLI login.
+        {renaming ? 'Renames the branch, then ' : ''}pushes <code>{branch.trim() || '…'}</code> to origin (never with force) and creates the pull request with your GitHub CLI login{draft.reviewers?.length ? `, then asks ${draft.reviewers.join(', ')} to review it` : ''}.
       </p>
     </section>
   );
 }
 
-function BlockedNote({ blocked, onAskCommit, onConfirm }: { blocked: Blocked; onAskCommit: () => void; onConfirm: () => void }) {
+function BlockedNote({ blocked, onConfirm }: { blocked: Blocked; onConfirm: () => void }) {
   return (
     <div className="pr-blocked">
       <p>{blocked.error}</p>
@@ -216,8 +227,8 @@ function BlockedNote({ blocked, onAskCommit, onConfirm }: { blocked: Blocked; on
       ) : null}
       {blocked.steps?.length ? <p className="small">Done before it stopped: {blocked.steps.join(' · ')}</p> : null}
       {blocked.code === 'uncommitted' ? (
-        <button className="secondary bordered tiny" onClick={onAskCommit}>
-          Ask Claude to commit
+        <button className="secondary bordered tiny" onClick={() => document.getElementById(COMMIT_MESSAGE)?.focus()}>
+          Commit them
         </button>
       ) : null}
       {blocked.code === 'confirm' ? (

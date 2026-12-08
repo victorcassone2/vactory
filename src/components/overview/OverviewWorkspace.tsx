@@ -48,6 +48,7 @@ import {
   openTicket,
   pollMonitor,
   presentStatus,
+  setShowDone,
   showList,
   useStore,
   type WorkList,
@@ -130,7 +131,7 @@ export function OverviewWorkspace() {
                 <div className="ov-section-head">
                   <h2>Where the work stands</h2>
                   {work.doneThisWeek.length ? (
-                    <button className="link-button" onClick={() => showList('review')}>
+                    <button className="link-button" onClick={() => (showList('review'), setShowDone(true))}>
                       <GitMerge size={13} /> {work.doneThisWeek.length} done this week
                     </button>
                   ) : null}

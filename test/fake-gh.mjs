@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // A stand-in for the GitHub CLI (gh 2.15.0's flags): `auth status`, `pr view`, `pr create`, `pr ready`,
 // `pr merge`, and the read-only `api graphql` (a pull request's comments, reviews, threads, checks and
-// mergeability) and `api user`.
+// mergeability) and `api user`; `repo view --json assignableUsers` ($FAKE_GH_STATE's `people`; none: it fails)
+// and the search for who reviewed the person's pull requests (from `requested` and `activity.reviews`; `noSearch`: it fails),
+// and the request for reviewers, which like GitHub takes only those people, all or none (a pull request's `requested`).
 // Every call is appended to $FAKE_GH_LOG with its argv, stdin and cwd. Pull requests live in
 // $FAKE_GH_STATE (JSON: { auth: boolean, login?: string, prs: [...] }), so tests can see and seed them.
 // A pull request's `activity` is { comments, reviews, reviewThreads } (GraphQL nodes) and `more`
@@ -95,6 +97,24 @@ if (args[0] === 'pr' && args[1] === 'merge') {
   process.exit(0);
 }
 
+if (args[0] === 'repo' && args[1] === 'view') {
+  if (!state.people) fail('GraphQL: Could not resolve to a Repository');
+  process.stdout.write(`${JSON.stringify({ url: 'https://github.com/acme/shop', assignableUsers: state.people.map((p) => ({ id: p.login, login: p.login, name: p.name ?? '' })) })}\n`);
+  process.exit(0);
+}
+
+if (args[0] === 'api' && args.at(-3)?.endsWith('/requested_reviewers')) {
+  if (args.join(' ') !== `api --method POST --hostname github.com ${args.at(-3)} --input -`) fail('fake gh: unexpected arguments');
+  const pr = state.prs.find((p) => `repos/acme/shop/pulls/${p.number}/requested_reviewers` === args.at(-3));
+  const { reviewers } = JSON.parse(stdin);
+  if (!pr) fail('gh: Not Found (HTTP 404)');
+  if (!reviewers.every((l) => state.people?.some((p) => p.login === l))) fail('gh: Reviews may only be requested from collaborators. One or more of the users or teams you specified is not a collaborator of the acme/shop repository. (HTTP 422)');
+  pr.requested = [...(pr.requested ?? []), ...reviewers];
+  save(state);
+  process.stdout.write(`${JSON.stringify({ number: pr.number })}\n`);
+  process.exit(0);
+}
+
 if (args[0] === 'api' && args[1] === 'user') {
   if (!state.auth) fail('gh: To use GitHub CLI, please authenticate.');
   process.stdout.write(`${flag('--jq') === '.login' ? (state.login ?? 'octo-me') : JSON.stringify({ login: state.login ?? 'octo-me' })}\n`);
@@ -110,6 +130,13 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     const [k, ...v] = args[i + 1].split('=');
     vars[k] = a === '-F' && /^\d+$/.test(v.join('=')) ? Number(v.join('=')) : v.join('=');
   });
+  if (vars.query === '@-' && stdin.includes('REVIEW_REQUESTED_EVENT')) {
+    if (vars.q !== 'repo:acme/shop is:pr author:@me sort:created-desc') fail('fake gh: unexpected search');
+    if (state.noSearch) fail('gh: API rate limit exceeded');
+    const nodes = state.prs.slice(-50).map((p) => ({ reviews: { nodes: p.activity?.reviews ?? [] }, timelineItems: { nodes: (p.requested ?? []).map((login) => ({ requestedReviewer: { login } })) } }));
+    process.stdout.write(`${JSON.stringify({ data: { search: { nodes } } })}\n`);
+    process.exit(0);
+  }
   if (vars.query !== '@-' || !stdin.includes('reviewThreads')) fail('fake gh: expected the query on standard input');
   if (typeof vars.number !== 'number') fail('fake gh: number must be an integer (-F)');
   const pr = state.prs.find((p) => p.number === vars.number && p.url.includes(`/${vars.owner}/${vars.repo}/pull/`));

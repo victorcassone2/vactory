@@ -9,7 +9,7 @@
  * M7: Monitor sessions are Work and Learn sessions are Improve, from Vactory's records.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -388,6 +388,31 @@ describe('addressing comments (M3, M4) and pushing (M2)', () => {
     expect((await monitor(p.id)).body.activity.unpushed).toBe(0);
   });
 
+  it('M2: Commit and push commits only the chosen files, as they were shown, on the pull request’s branch, then pushes', async () => {
+    writeFileSync(join(p.cwd, 'pending.ts'), 'x\n');
+    writeFileSync(join(p.cwd, 'scratch.txt'), 'x\n');
+    const shown = (await call(`/projects/${projectId}/work/${p.id}?tree=1`)).body.git;
+    const commitHere = (b = {}) => call(`/projects/${projectId}/work/${p.id}/commit`, { method: 'POST', body: { message: 'Address the review', paths: ['pending.ts'], head: shown.head, tree: shown.tree, ...b } });
+    // On another branch the commit would not be in what Push sends.
+    git(p.cwd, 'checkout', '-q', '-b', 'aside');
+    expect((await commitHere()).body.error).toBe(`This work’s checkout is on aside, not on the pull request’s branch, ${p.branch}.`);
+    git(p.cwd, 'checkout', '-q', p.branch);
+    git(p.cwd, 'branch', '-q', '-D', 'aside');
+    // A session changed a file after the page showed it.
+    writeFileSync(join(p.cwd, 'pending.ts'), 'changed\n');
+    expect((await commitHere()).body.code).toBe('changed');
+    writeFileSync(join(p.cwd, 'pending.ts'), 'x\n');
+    expect(git(p.cwd, 'rev-parse', 'HEAD')).toBe(shown.head);
+
+    expect((await commitHere()).body).toEqual({ head: git(p.cwd, 'rev-parse', 'HEAD'), branch: p.branch });
+    expect(git(p.cwd, 'show', '--name-only', '--format=%s', 'HEAD').split('\n').filter(Boolean)).toEqual(['Address the review', 'pending.ts']);
+    expect((await monitor(p.id)).body.activity.unpushed).toBe(1);
+    expect((await push(p.id)).body).toEqual({ ok: true, unpushed: 0 });
+    expect(git(root, 'ls-remote', '--heads', origin, p.branch)).toContain(git(p.cwd, 'rev-parse', 'HEAD'));
+    expect(git(p.cwd, 'status', '--porcelain')).toBe('?? scratch.txt');
+    rmSync(join(p.cwd, 'scratch.txt'));
+  });
+
   it('M2: refuses to push when origin has a commit the branch lacks, unknown here or already fetched', async () => {
     const other = join(dir, 'other-clone');
     execFileSync('git', ['clone', '-q', '-b', p.branch, origin, other]);
@@ -407,14 +432,6 @@ describe('addressing comments (M3, M4) and pushing (M2)', () => {
     expect((await push(p.id)).body.code).toBe('behind');
     expect(gitLog().slice(before).some((a) => / push /.test(` ${a} `))).toBe(false);
     expect(git(root, 'ls-remote', '--heads', origin, p.branch)).toContain(git(other, 'rev-parse', 'HEAD'));
-  });
-
-  it('asks the Monitor session to commit, before a push', async () => {
-    writeFileSync(join(p.cwd, 'pending.ts'), 'x\n');
-    const ask = (await call(`/projects/${projectId}/work/${p.id}/ask-commit`, { method: 'POST' })).body;
-    const latest = (await factory.work.get(projectId, p.id)).sessions.filter((s) => s.role === 'monitor').at(-1)!.sessionId;
-    expect(ask.sessionId).toBe(latest);
-    expect(userMessages(latest).at(-1)).toMatch(/^Before I push, please commit the outstanding changes/);
   });
 
   it('M3: work in the project’s folder is asked to switch to its branch first, and runs in the folder', async () => {
@@ -486,12 +503,15 @@ describe('learning from comments (M5) and session kinds (M7)', () => {
     expect((await learn(p.id, { comments: ['nope'] })).status).toBe(400);
   });
 
-  it('M7: Monitor sessions are Work (with the pull request), Learn sessions Improve; Start Review refuses Learn', async () => {
+  it('M7, K7: Monitor sessions are Work (with the pull request), Learn sessions Improve, both started in Monitor; Start Review refuses Learn', async () => {
     const m = (await address(p.id, { comments: ['PRR_changes'] })).body.sessionId;
     await turn(m);
     const list = (await call(`/projects/${projectId}/sessions?limit=200`)).body.sessions;
-    expect(list.find((s: any) => s.sessionId === m)).toMatchObject({ kind: 'work', about: { workItemId: p.id, identifier: 'ENG-5', pr: p.number } });
-    expect(list.find((s: any) => s.sessionId === r.sessionId)).toMatchObject({ kind: 'improve', about: { workItemId: p.id } });
+    expect(list.find((s: any) => s.sessionId === m)).toMatchObject({ kind: 'work', startedIn: 'monitor', about: { workItemId: p.id, identifier: 'ENG-5', pr: p.number } });
+    expect(list.find((s: any) => s.sessionId === r.sessionId)).toMatchObject({ kind: 'improve', startedIn: 'monitor', about: { workItemId: p.id } });
+    // The ticket lists every session of its work.
+    const links = (await call(`/projects/${projectId}/tickets/sessions`)).body.filter((l: any) => l.identifier === 'ENG-5');
+    expect(links).toEqual(expect.arrayContaining([expect.objectContaining({ sessionId: m, purpose: 'monitor' }), expect.objectContaining({ sessionId: r.sessionId, purpose: 'improve' })]));
     expect((await call('/session-kinds')).body).toMatchObject({ [m]: 'work', [r.sessionId]: 'improve' });
     expect((await call(`/projects/${projectId}/git?session=${m}&review=1`)).body.review.kind).toBe('work');
     expect((await call(`/projects/${projectId}/git?session=${r.sessionId}&review=1`)).body.review.kind).toBe('improve');

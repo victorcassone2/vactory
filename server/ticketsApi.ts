@@ -166,14 +166,12 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
 
   // ---------------------------------------------------------------- sessions from tickets (per project)
 
-  /** Sessions per ticket: refining sessions, and the work sessions of work items started from a ticket. */
+  /** Sessions per ticket: refining sessions, and every session of work started from a ticket (the work, follow-ups, checks, Monitor, improving). */
   api.get('/projects/:projectId/tickets/sessions', async (req, res) => {
     const id = project(req).id;
     const fromWork: TicketSessionLink[] = (await work.list(id)).flatMap((i) =>
       i.ticket
-        ? i.sessions
-            .filter((s) => s.role === 'work' || s.role === 'follow-up')
-            .map((s) => ({ sessionId: s.sessionId, ticketId: i.ticket!.id, identifier: i.ticket!.identifier, ...(i.ticket!.title ? { title: i.ticket!.title } : {}), purpose: 'work' as const, ...(s.skill ? { skill: s.skill } : {}), createdAt: s.createdAt }))
+        ? i.sessions.map((s) => ({ sessionId: s.sessionId, ticketId: i.ticket!.id, identifier: i.ticket!.identifier, ...(i.ticket!.title ? { title: i.ticket!.title } : {}), purpose: s.role, ...(s.skill ? { skill: s.skill } : {}), createdAt: s.createdAt }))
         : [],
     );
     res.json([...(await tickets.sessions(id)), ...fromWork].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));

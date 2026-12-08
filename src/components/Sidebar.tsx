@@ -161,7 +161,7 @@ function SessionList() {
 
       <section>
         <p className="section-label">Sessions</p>
-        {/* Work and sessions with no record by default; checks, refining and improving are also listed where they belong. */}
+        {/* By the screen each was started on; a session started anywhere else (New session, a terminal) is only in All. */}
         <div className="mini-tabs session-filter" role="tablist" aria-label="Which sessions">
           {SESSION_FILTERS.map((f) => (
             <button key={f.id} role="tab" aria-selected={filter === f.id} className={filter === f.id ? 'active' : ''} disabled={!projectId} onClick={() => filter !== f.id && void setSessionFilter(f.id)}>
@@ -230,7 +230,7 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
   const subtitle = p.label === 'Idle' ? relativeTime(s.lastModified) : `${p.label} · ${relativeTime(s.lastModified).toLowerCase()}`;
   const kind = kindLabel(s);
   return (
-    <button className={`item ${active ? 'active' : ''}`} onClick={() => openSession(s.sessionId)} title={title}>
+    <button className={`item ${active ? 'active' : ''}`} onClick={() => void openSession(s.sessionId)} title={title}>
       <i className={`status-dot ${unread && p.tone === 'gray' ? 'blue' : p.tone}`} aria-label={unread ? 'Finished since you last looked' : undefined} />
       <span>
         <span className="item-title">{title}</span>

@@ -1,7 +1,7 @@
 /**
  * Git, with fixed argument lists only (no shell). Repository-configured helpers that could execute
  * commands (fsmonitor, external diff, textconv) are disabled, and git never prompts. Everything here
- * reads; the few writes (push, branch rename, worktree removal) are in github.ts, on this same runner.
+ * reads; the few writes (commit, push, branch rename, worktree removal) are in github.ts, on this same runner.
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -19,15 +19,18 @@ export interface GitRun {
   stderr: string;
 }
 
-/** The one way Vactory runs git. */
-export function git(root: string, args: string[], timeout = 15_000): Promise<GitRun> {
+/** The one way Vactory runs git; `input` goes on standard input. */
+export function git(root: string, args: string[], timeout = 15_000, input?: string): Promise<GitRun> {
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       'git',
       ['-C', root, ...SAFE, ...args],
       { maxBuffer: 20 * 1024 * 1024, timeout, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' } },
       (err, stdout, stderr) => resolve({ stdout: stdout ?? '', ok: !err, stderr: (stderr ?? '') || (err && !stderr ? err.message : '') }),
     );
+    if (input === undefined) return;
+    child.stdin?.on('error', () => {}); // git ended without reading it: its exit says why
+    child.stdin?.end(input);
   });
 }
 
@@ -195,8 +198,9 @@ export async function gitStatus(root: string): Promise<GitStatus> {
 
 const MAX_DIFF = 400_000;
 
-export async function gitDiff(root: string, relPath: string): Promise<{ diff: string; truncated: boolean }> {
-  const status = await gitStatus(root);
+/** `status`: the folder's status, when the caller already has it. */
+export async function gitDiff(root: string, relPath: string, status?: GitStatus): Promise<{ diff: string; truncated: boolean }> {
+  status ??= await gitStatus(root);
   const file = status.files.find((f) => f.path === relPath);
   if (!file) return { diff: '', truncated: false };
   let diff: string;
@@ -370,6 +374,14 @@ export async function commits(root: string, from: string, to: string): Promise<C
 export async function diffStat(root: string, from: string, to: string): Promise<string> {
   const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--stat=120', safeRef(from), safeRef(to)]);
   return r.stdout.trim();
+}
+
+/** The last commit messages the person wrote on this branch, newest first; anyone's, when none are theirs. */
+export async function ownCommitMessages(root: string, n = 8): Promise<string[]> {
+  const email = (await git(root, ['config', 'user.email'])).stdout.trim();
+  const log = async (...by: string[]) => (await git(root, ['log', `-${n}`, '--no-merges', '--format=%B%x00', ...by])).stdout.split('\0').map((m) => m.trim()).filter(Boolean);
+  const own = email ? await log('--fixed-strings', '--regexp-ignore-case', `--author=<${email}>`) : [];
+  return own.length ? own : log();
 }
 
 /**

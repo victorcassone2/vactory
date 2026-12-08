@@ -195,3 +195,16 @@ Observed on the person's Bach-Bracket-V.-2 (read-only, 2026-12-06): of 95 projec
 - `claimBranch` refuses a branch another open project-folder item has (I9). Start Review uses it too; before, Start Review could give an existing item a branch another open item already had.
 - Verified on the person's Bach transcripts (read-only): after Claude ran `git switch -c victor/cha-1368-…`, the next transcript entry recorded the new branch, so the transcript shows a branch switch within the same run.
 
+### Tabs by where a session was started, added 2026-12-07 at the person's request
+
+The tabs were Work · Checks · Refine · Improve · All, by kind, with Work the default. They are now **All · Tickets · Review · Monitor · Improve**, with All the default. This replaces the session list row of the table in §2 and the `kinds` parameter of `GET /projects/:id/sessions`, which is now `startedIn`. Kinds still decide Start Review (K4), the unread count (K-D3) and the row's label.
+
+| # | Invariant |
+|---|---|
+| K7 | A session is in the tab of the screen it was started on, from what Vactory recorded then, and stays there when its work moves on. A session started anywhere else is only in All. Nothing else puts a session in a tab: not being open, nor needing the person. |
+
+- Two records could not tell where a session was started, so they now say it: an investigation (`startedIn` on the Improve link: the same observation can be investigated from Improve, from a finding in Review or from comments in Monitor), and a session Start Review adds to existing work (`joined` on the work item's session: a terminal session in a ticket's worktree was not started from the ticket).
+- Older records: an investigation from a finding counts as started in Improve, and a session Start Review added to a ticket's work as started in Tickets.
+- This replaces K2's exception (a session that needs the person was listed whatever the filter) and `?open=`. The person saw work started from a ticket under Review and Monitor, because it was the open session. The list now returns `waiting`, the recent sessions not in memory that need the person, so the amber dot on Sessions is the same on every tab. Opening a session from another screen, or New session, switches the list to All if the chosen tab does not have the session; a reload keeps the tab.
+- *Investigate* and *Improve with Claude* in Production system have no tab of their own, so those sessions are only in All.
+- The ticket lists every session of its work, not only work and follow-ups. Checks, Monitor sessions and reflections start on other screens, so the page reads the list again each time Tickets opens.

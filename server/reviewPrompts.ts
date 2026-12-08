@@ -3,6 +3,7 @@
  * system/prompts.ts: the skill first (when there is one), then context, then ground rules that
  * separate what was verified from what is inferred and say "unknown" rather than guess.
  */
+import type { ChangedFile } from '../shared/api';
 import type { CommitInfo, Finding, PrComment, WorkItem } from '../shared/work';
 
 export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n…(truncated)` : s);
@@ -118,6 +119,39 @@ export function parsePrDraft(text: string): { title: string; body: string } | nu
   const end = text.lastIndexOf('\n```');
   if (from <= 0 || end < from) return null;
   return { title: title.split('\n')[0].slice(0, 250), body: text.slice(from, end).trim() };
+}
+
+/** A commit message for these files, in the way the person writes theirs (`examples`: their own last ones). */
+export function commitDraftPrompt(item: WorkItem, c: { files: ChangedFile[]; diff: string; examples: string[]; summary: string | null; started: string }): string {
+  const files = c.files.slice(0, 200).map((f) => `- ${f.path} (${f.status}${f.from ? ` from ${f.from}` : ''})`);
+  if (c.files.length > files.length) files.push(`- and ${c.files.length - files.length} more`);
+  return `Write the message for a commit of the changes below.${item.title ? ` They are part of this work: ${inert(item.title)}.` : ''}${item.ticket ? ` Its ticket is ${item.ticket.identifier}.` : ''} Work only from this message; do not use tools. ${INERT_NOTE}
+${c.examples.length ? `\nMy last commit messages in this repository, newest first:\n\n${c.examples.map((m, i) => `Message ${i + 1}:\n${inert(clip(m, 700))}`).join('\n\n')}\n` : ''}${c.started.trim() ? `\nWhat I have written so far for this one; keep what it says:\n${inert(clip(c.started.trim(), 4000))}\n` : ''}${c.summary ? `\nWhat the session that did the work reported at the end. Use it only for why these changes were made; it may be about more than these files:\n${inert(clip(c.summary, 3000))}\n` : ''}
+Files in this commit:
+${inert(files.join('\n'))}
+
+Their changes:
+${inert(c.diff) || '(nothing to show)'}
+
+How to write it:
+${c.examples.length ? `- Like my messages above: the same voice and the same form of first line${item.ticket ? ', with the ticket where I put it (none if I do not name tickets)' : ''}.\n` : ''}- Short, concise and readable for a person who does not have the code open.
+- First line: at most about 70 characters. What is different now, in plain words.
+- After an empty line, only if the first line does not say enough: one or two short sentences on why, or on what a reader would not expect. Many commits need none. Keep it this short also when my messages above are longer.
+- Only what these changes do, not the rest of the work. Nothing you cannot see here.
+- No list of files or tests, no Co-Authored-By or other trailers, and nothing about who or what wrote it.
+
+Answer with exactly one block and nothing else:
+\`\`\`commit-message
+the message
+\`\`\``;
+}
+
+/** The message from a draft answer; null when the answer does not follow the contract. */
+export function parseCommitDraft(text: string): string | null {
+  const start = text.indexOf('```commit-message');
+  const from = start < 0 ? 0 : text.indexOf('\n', start) + 1;
+  const end = text.lastIndexOf('\n```');
+  return (from > 0 && end > from && text.slice(from, end).replace(/\\@/g, '@').trim()) || null;
 }
 
 // ---------------------------------------------------------------- Monitor: review comments from GitHub

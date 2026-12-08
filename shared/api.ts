@@ -20,8 +20,16 @@ export type ClientMessage =
 export type SessionKind = 'work' | 'refine' | 'check' | 'improve' | 'other';
 export const SESSION_KINDS: readonly SessionKind[] = ['work', 'refine', 'check', 'improve', 'other'];
 
+/**
+ * The screen a session was started on, from what Vactory recorded then: the tabs of Work › Sessions.
+ * Sessions started anywhere else (New session, a terminal, Production system) have none.
+ */
+export type SessionOrigin = 'tickets' | 'review' | 'monitor' | 'improve';
+export const SESSION_ORIGINS: readonly SessionOrigin[] = ['tickets', 'review', 'monitor', 'improve'];
+
 export interface SessionKindInfo {
   kind: SessionKind;
+  startedIn?: SessionOrigin;
   /** What the kind is about, for the row: a ticket identifier, a skill, a work item. */
   about?: { identifier?: string; /** The ticket's title when the session started from it. */ ticketTitle?: string; skill?: string; workItemId?: string; /** A Monitor session's pull request number. */ pr?: number };
 }

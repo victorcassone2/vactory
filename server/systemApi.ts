@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
+import type { SessionOrigin } from '../shared/api';
 import type { Attachment } from '../shared/attachments';
 import type { Item } from '../shared/session';
 import { AttachmentsInput, checkAttachments } from './attachments';
@@ -52,7 +53,7 @@ export const CODE_REVIEW = 'Code review';
  * the work it was found in. One path for Improve's button, "Improve the system" on a finding in Review,
  * and Monitor's "Learn from these".
  */
-export type Investigator = (p: Project, o: Observation, attachments?: Attachment[]) => Promise<string>;
+export type Investigator = (p: Project, o: Observation, startedIn: SessionOrigin, attachments?: Attachment[]) => Promise<string>;
 
 export function makeInvestigator(deps: { manager: SessionManager; improve: ImproveStore; system: SystemService; workContext: (p: Project, o: Observation) => Promise<string | null> }): Investigator {
   const { manager, improve, system } = deps;
@@ -77,7 +78,7 @@ export function makeInvestigator(deps: { manager: SessionManager; improve: Impro
   }
 
 
-  return async (p, o, attachments = []) => {
+  return async (p, o, startedIn, attachments = []) => {
     const inv = await system.inventory(p);
     const artifacts = inv.artifacts.filter((a) => o.artifacts.includes(a.id));
     // Raised on a pull request (Monitor's Learn) or found in Review: the same work context, asked about differently.
@@ -85,7 +86,7 @@ export function makeInvestigator(deps: { manager: SessionManager; improve: Impro
     const prompt = investigateObservationPrompt(o, artifacts, await sessionContext(p, o), await deps.workContext(p, o).catch(() => null), stage, attachments.map((a) => a.name));
     // Files go into the first message only, as content blocks: Vactory keeps no copy.
     const sessionId = await manager.startWith(p, prompt, 'plan', attachments);
-    await improve.linkSession(p.id, { sessionId, purpose: 'investigate-observation', artifactIds: o.artifacts, observationId: o.id });
+    await improve.linkSession(p.id, { sessionId, purpose: 'investigate-observation', artifactIds: o.artifacts, observationId: o.id, startedIn });
     if (o.status === 'observed') await improve.updateObservation(p.id, o.id, { status: 'investigating' });
     return sessionId;
   };
@@ -185,7 +186,7 @@ export function createSystemApi(deps: { store: Store; manager: SessionManager; i
     const p = project(req);
     const { attachments } = body(z.object({ attachments: AttachmentsInput }).strict(), req);
     const o = await improve.observation(p.id, String(req.params.observationId));
-    res.json({ sessionId: await deps.investigate(p, o, checkAttachments(attachments)) });
+    res.json({ sessionId: await deps.investigate(p, o, 'improve', checkAttachments(attachments)) });
   });
 
   api.post('/projects/:projectId/improve/experiments', async (req, res) => {

@@ -3,8 +3,8 @@
  * what a session says or does. A session with no record (started with New session in the project's
  * folder, in a terminal, or before purposes were recorded) is Other.
  */
-import type { SessionKind, SessionKindInfo } from '../shared/api';
-import type { WorkSessionRole } from '../shared/work';
+import type { SessionKind, SessionKindInfo, SessionOrigin } from '../shared/api';
+import type { WorkItem, WorkSession, WorkSessionRole } from '../shared/work';
 import type { ImproveStore } from './improve';
 import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
@@ -21,7 +21,22 @@ const PRECEDENCE: SessionKind[] = ['check', 'improve', 'refine', 'work'];
 /** A Monitor session changes code on the pull request's branch: it is work (M7). */
 const ROLE_KIND: Record<WorkSessionRole, SessionKind> = { work: 'work', 'follow-up': 'work', monitor: 'work', check: 'check', improve: 'improve' };
 
-/** The kind of every session Vactory has a record of; a session missing from the map is Other. */
+/** The screen a work item's session was started on (K7). */
+function startedIn(item: WorkItem, s: WorkSession): SessionOrigin | undefined {
+  switch (s.role) {
+    case 'follow-up':
+    case 'check':
+      return 'review';
+    case 'monitor':
+      return 'monitor';
+    case 'improve':
+      return s.skill ? 'review' : 'monitor'; // Reflect on this work runs a skill, in Review; Learn from these runs none, in Monitor
+    default:
+      return item.ticket && !s.joined ? 'tickets' : undefined; // Start work; else New session, or a session Start Review added
+  }
+}
+
+/** The kind of every session Vactory has a record of, and where it was started; a session missing from the map is Other. */
 export async function sessionKinds(projectId: string, { tickets, work, improve }: KindSources): Promise<Map<string, SessionKindInfo>> {
   const [refines, items, improvements] = await Promise.all([tickets.sessions(projectId), work.list(projectId), improve.get(projectId)]);
   const out = new Map<string, SessionKindInfo>();
@@ -29,14 +44,19 @@ export async function sessionKinds(projectId: string, { tickets, work, improve }
     const had = out.get(sessionId);
     if (!had || PRECEDENCE.indexOf(info.kind) < PRECEDENCE.indexOf(had.kind)) out.set(sessionId, info);
   };
-  for (const l of refines) add(l.sessionId, { kind: 'refine', about: { identifier: l.identifier, ...(l.title ? { ticketTitle: l.title } : {}), ...(l.skill ? { skill: l.skill } : {}) } });
+  for (const l of refines) add(l.sessionId, { kind: 'refine', startedIn: 'tickets', about: { identifier: l.identifier, ...(l.title ? { ticketTitle: l.title } : {}), ...(l.skill ? { skill: l.skill } : {}) } });
   for (const i of items) {
     for (const s of i.sessions) {
       const pr = s.role === 'monitor' && i.pr?.number ? { pr: i.pr.number } : {};
-      add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier, ...(i.ticket.title ? { ticketTitle: i.ticket.title } : {}) } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
+      const from = startedIn(i, s);
+      add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', ...(from ? { startedIn: from } : {}), about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier, ...(i.ticket.title ? { ticketTitle: i.ticket.title } : {}) } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
     }
   }
-  for (const l of improvements.sessions) add(l.sessionId, { kind: 'improve', ...(l.workItemId ? { about: { workItemId: l.workItemId } } : {}) });
+  for (const l of improvements.sessions) {
+    // Sessions about an observation from before this was recorded count as started in Improve.
+    const from = l.startedIn ?? (l.purpose === 'investigate-observation' ? 'improve' : undefined);
+    add(l.sessionId, { kind: 'improve', ...(from ? { startedIn: from } : {}), ...(l.workItemId ? { about: { workItemId: l.workItemId } } : {}) });
+  }
   return out;
 }
 

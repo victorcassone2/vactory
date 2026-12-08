@@ -1,9 +1,11 @@
 /**
  * Step 6 of the Review phase: the pull request.
  * I4: merged or closed on GitHub, and only that, makes the work done (by GitHub).
- * I6: nothing Vactory runs discards work: no force push, no forced removal, no reset, no commit.
+ * I6: nothing Vactory runs discards work: no force push, no forced removal, no reset.
  * I7: Create PR never makes a second pull request for a branch; an existing one is adopted.
  * I8: the person's text reaches gh verbatim, as one argument (title) or on stdin (body).
+ * D3: Vactory commits only on the person's click in Review or Monitor, and exactly the files they chose, as they were shown, on the work's
+ *     own branch, with their hooks; a refused commit leaves everything as it was.
  */
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -14,8 +16,9 @@ import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { MemorySecret } from '../server/secrets';
 import { worktreePath } from '../server/sessions';
+import { matchPeople } from '../src/lib/people';
 import { fakeLinear, GOOD_KEY, issue } from './fake-linear';
-import { apiClient, commit, FAKE_CLAUDE, git, gitRepo, launches, tempDir, waitFor } from './helpers';
+import { apiClient, commit, draftPrompts, FAKE_CLAUDE, git, gitRepo, launches, tempDir, waitFor } from './helpers';
 
 
 // Real git, worktrees and Claude Code stand-ins: slower than unit tests, more so with the whole suite running.
@@ -75,7 +78,7 @@ beforeAll(async () => {
   git(root, 'commit', '-q', '-m', 'skills and template');
   git(root, 'push', '-q', 'origin', 'staging');
   const linear = fakeLinear();
-  for (let n = 1; n <= 12; n++) linear.state.issues.push(issue(n));
+  for (let n = 1; n <= 30; n++) linear.state.issues.push(issue(n));
   factory = await createFactory({
     port: PORT,
     home: join(dir, 'home'),
@@ -92,12 +95,13 @@ beforeAll(async () => {
 afterAll(async () => {
   await factory.close();
   delete process.env.CLAUDE_CONFIG_DIR;
-  // I6, over everything this file ran: no force, no reset, no forced removal, and Vactory never commits.
+  // I6, over everything this file ran: no force, no reset, no forced removal, no commit past a hook or over another.
   const all = gitLog();
   expect(all.length).toBeGreaterThan(20);
   for (const a of all) {
     expect(a).not.toMatch(/(^|\s)(--force\S*|-f)(\s|$)/);
     expect(a).not.toMatch(/(^|\s)reset(\s|$)/);
+    expect(a).not.toMatch(/(^|\s)(--no-verify|--amend)(\s|$)/);
   }
   for (const g of ghLog()) expect(g.args.join(' ')).not.toMatch(/--force|-f\b/);
 });
@@ -153,22 +157,17 @@ describe('Create PR', () => {
     expect(ghState().prs.filter((p: any) => p.headRefName === branch)).toHaveLength(1);
   });
 
-  it('I6: refuses uncommitted changes and asks Claude to commit them instead of committing', async () => {
-    const { id, wt, sessionId } = await inReview(4);
+  it('refuses uncommitted changes, and commits nothing itself', async () => {
+    const { id, wt } = await inReview(4);
     writeFileSync(join(wt, 'forgotten.ts'), 'x\n');
     const gitBefore = gitLog().length;
     const r = await create(id, { branch: 'me/eng-4-ticket-4' });
     expect(r.status).toBe(409);
     expect(r.body).toMatchObject({ code: 'uncommitted', files: [{ path: 'forgotten.ts', status: 'untracked' }] });
     expect(gitLog().slice(gitBefore).some((a) => /^(-c \S+ )*(push|commit|branch -m)/.test(a) || / (push|commit) /.test(` ${a} `))).toBe(false);
-    const ask = (await call(`/projects/${projectId}/work/${id}/ask-commit`, { method: 'POST' })).body;
-    expect(ask.sessionId).toBe(sessionId);
-    const sent = factory.manager.get(sessionId).state.items.filter((i) => i.kind === 'user').at(-1) as { text: string };
-    expect(sent.text).toContain('commit the outstanding changes');
-    expect(sent.text).toContain('- forgotten.ts (untracked)');
-    // The work session (Claude) commits; the check now covers older code, so Create PR asks first (D7, I5).
-    await waitFor(() => git(wt, 'status', '--porcelain') === '', TURN, 'Claude committed');
-    expect(git(wt, 'log', '-1', '--format=%s')).toBe('Commit the outstanding changes');
+    const g = (await call(`/projects/${projectId}/work/${id}/changes`)).body.git;
+    expect((await call(`/projects/${projectId}/work/${id}/commit`, { method: 'POST', body: { message: 'Add the forgotten file', paths: ['forgotten.ts'], head: g.head, tree: g.tree } })).status).toBe(200);
+    // The check now covers older code, so Create PR asks first (D7, I5).
     expect((await create(id, { branch: 'me/eng-4-ticket-4' })).body).toMatchObject({ code: 'confirm', problems: ['/run-specs checked older code.'] });
     expect((await create(id, { branch: 'me/eng-4-ticket-4', confirm: true })).status).toBe(200);
   });
@@ -201,6 +200,270 @@ describe('Create PR', () => {
     const p = (await call(`/projects/${projectId}/work/${id}/pr`)).body;
     expect(p).toMatchObject({ upstream: true, suggestedBranch: branch });
     expect((await create(id, { branch: 'me/eng-7-ticket-7' })).body.code).toBe('pushed');
+  });
+});
+
+describe('Reviewers', () => {
+  const people = [{ login: 'octo-me', name: 'Me' }, { login: 'ann-b', name: 'Ann Bell' }, { login: 'bob' }];
+  const asked = (since: number) => ghLog().slice(since).filter((g) => g.args.some((a) => a.endsWith('/requested_reviewers')));
+  const offered = async (id: string) => (await call(`/projects/${projectId}/work/${id}/pr/people`)).body;
+
+  it('offers the people GitHub names, without the person, and says when it cannot', async () => {
+    const { id } = await inReview(20, { check: false });
+    expect(await offered(id)).toEqual({ people: null });
+    setGh({ ...ghState(), people });
+    expect(await offered(id)).toEqual({ people: [{ login: 'ann-b', name: 'Ann Bell' }, { login: 'bob' }] });
+  });
+
+  it('asks the chosen people once the pull request is made, and nobody when none are chosen', async () => {
+    setGh({ ...ghState(), people });
+    const a = await inReview(21);
+    const before = ghLog().length;
+    const r = await create(a.id, { branch: a.branch, reviewers: ['ann-b', 'bob', 'ann-b'] });
+    expect(r.body.steps.at(-1)).toBe('Asked ann-b, bob to review');
+    expect(r.body.reviewError).toBeUndefined();
+    expect(asked(before).map((g) => JSON.parse(g.stdin))).toEqual([{ reviewers: ['ann-b', 'bob'] }]);
+    expect(ghState().prs.find((p: any) => p.headRefName === a.branch).requested).toEqual(['ann-b', 'bob']);
+    // Creating it names no reviewers: a refused one cannot make that fail.
+    expect(ghLog().slice(before).find((g) => g.args[1] === 'create')!.args).not.toContain('--reviewer');
+
+    const b = await inReview(22);
+    const then = ghLog().length;
+    expect((await create(b.id, { branch: b.branch })).status).toBe(200);
+    expect(asked(then)).toEqual([]);
+  });
+
+  it('keeps the pull request when GitHub refuses a reviewer, and says nobody was asked', async () => {
+    setGh({ ...ghState(), people });
+    const { id, branch } = await inReview(23);
+    const before = ghLog().length;
+    for (const bad of ['--admin', 'a b', 'acme/team', '']) expect((await create(id, { branch, reviewers: [bad] })).status).toBe(400);
+    expect(ghLog().length).toBe(before);
+    const r = await create(id, { branch, reviewers: ['bob', 'stranger'] });
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ item: { phase: 'pr', pr: { state: 'open' } }, reviewError: expect.stringMatching(/^bob, stranger could not be asked to review: Reviews may only be requested from collaborators\./) });
+    expect(r.body.steps.join()).not.toContain('Asked');
+    const made = ghState().prs.filter((p: any) => p.headRefName === branch);
+    expect(made).toHaveLength(1);
+    expect(made[0].requested).toBeUndefined();
+  });
+
+  it('also asks them for a pull request that was already open and is adopted', async () => {
+    setGh({ ...ghState(), people });
+    const { id, branch } = await inReview(24);
+    git(root, 'push', '-q', origin, branch);
+    const s = ghState();
+    s.prs.push({ number: s.prs.length + 1, url: `https://github.com/acme/shop/pull/${s.prs.length + 1}`, headRefName: branch, baseRefName: 'staging', title: 'By Claude', body: '', state: 'OPEN', isDraft: false });
+    setGh(s);
+    const r = await create(id, { branch, reviewers: ['bob'] });
+    expect(r.body).toMatchObject({ adopted: true, steps: [expect.stringContaining('already open'), 'Asked bob to review'] });
+    expect(ghState().prs.find((p: any) => p.headRefName === branch).requested).toEqual(['bob']);
+  });
+
+  it('counts the pull requests each was asked to review or reviewed, once each; without that count, the people are still offered', async () => {
+    const { id } = await inReview(25, { check: false });
+    const by = (login: string | null) => ({ author: login && { login } });
+    const prs = [
+      { requested: ['bob', 'bob'], activity: { reviews: [by('bob'), by('bob'), by('octo-me'), by('coderabbitai')] } },
+      { activity: { reviews: [by('bob'), by(null)] } }, // reviewed without being asked; an account that is gone
+      { requested: ['ann-b', 'left-the-team'] },
+      { requested: [null] }, // a team, not a person
+    ];
+    const before = ghState();
+    setGh({ ...before, people, prs });
+    expect(await offered(id)).toEqual({ people: [{ login: 'ann-b', name: 'Ann Bell', times: 1 }, { login: 'bob', times: 2 }] });
+    setGh({ ...before, people, prs, noSearch: true });
+    expect(await offered(id)).toEqual({ people: [{ login: 'ann-b', name: 'Ann Bell' }, { login: 'bob' }] });
+    setGh(before);
+  });
+
+  it('finds people by login or any of their names, those who review most often first', () => {
+    const all = [{ login: 'zed', name: 'Ann Zed' }, { login: 'ann-b', name: 'Bell' }, { login: 'bob', name: 'Bob Hannover' }];
+    const find = (q: string, chosen: string[] = [], times: Record<string, number> = {}) => matchPeople(all.map((p) => ({ ...p, times: times[p.login] })), q, chosen).map((p) => p.login);
+    expect(find('')).toEqual(['ann-b', 'bob', 'zed']);
+    expect(find('', [], { zed: 12, bob: 14 })).toEqual(['bob', 'zed', 'ann-b']);
+    expect(find('ann', [], { zed: 1, bob: 14 })).toEqual(['zed', 'ann-b', 'bob']); // a better match comes before a more frequent person
+    expect(find('ann')).toEqual(['ann-b', 'zed', 'bob']);
+    expect(find('@BOB')).toEqual(['bob']);
+    expect(find('ann', ['ann-b'])).toEqual(['zed', 'bob']);
+    expect(find('nobody')).toEqual([]);
+  });
+});
+
+describe('Commit in Review (D3)', () => {
+  const shown = async (id: string) => (await call(`/projects/${projectId}/work/${id}/changes`)).body.git as { head: string; tree: string; branch: string; uncommitted: { path: string; status: string }[] };
+  const commitIn = async (id: string, b: { paths?: string[]; message?: string; head?: string; tree?: string }) => {
+    const g = await shown(id);
+    return call(`/projects/${projectId}/work/${id}/commit`, { method: 'POST', body: { message: 'A message', paths: g.uncommitted.map((f) => f.path), head: g.head, tree: g.tree, ...b } });
+  };
+  const status = (wt: string) => execFileSync('git', ['status', '--porcelain'], { cwd: wt, encoding: 'utf8' }).split('\n').filter(Boolean);
+  const hook = join('.git', 'hooks', 'pre-commit');
+
+  it('commits the chosen files as they are on disk, whatever is staged, and nothing else; nothing is pushed', async () => {
+    const { id, wt, branch } = await inReview(13, { check: false });
+    for (const f of ['part.ts', 'other.ts', 'old-name.ts', 'gone.ts', 'star.ts', 'left.ts']) writeFileSync(join(wt, f), `${f}\nline 2\nline 3\n`);
+    git(wt, 'add', '.');
+    git(wt, 'commit', '-q', '-m', 'files');
+    const head = git(wt, 'rev-parse', 'HEAD');
+    writeFileSync(join(wt, 'part.ts'), 'staged\n');
+    git(wt, 'add', 'part.ts');
+    writeFileSync(join(wt, 'part.ts'), 'on disk\n'); // what the diff in Review shows
+    writeFileSync(join(wt, 'other.ts'), 'staged, not chosen\n');
+    git(wt, 'add', 'other.ts');
+    git(wt, 'mv', 'old-name.ts', 'new-name.ts');
+    execFileSync('rm', [join(wt, 'gone.ts')]);
+    writeFileSync(join(wt, 's*.ts'), 'a literal star\n'); // as a pattern it would also take star.ts
+    writeFileSync(join(wt, 'star.ts'), 'not chosen\n');
+    writeFileSync(join(wt, 'notes.txt'), 'not chosen\n');
+    const message = '# Fix "quotes" $(touch PWNED)\n\nWhy:\n# not a comment';
+    const r = await commitIn(id, { paths: ['part.ts', 'new-name.ts', 'gone.ts', 's*.ts'], message });
+    expect(r.body).toEqual({ head: git(wt, 'rev-parse', 'HEAD'), branch });
+    expect(git(wt, 'rev-parse', 'HEAD~1')).toBe(head);
+    expect(git(wt, 'log', '-1', '--format=%B')).toBe(message);
+    expect(git(wt, 'log', '-1', '--format=%an <%ae>')).toBe('Test <test@example.com>');
+    expect(git(wt, 'show', '--format=', '--name-status', '-M', 'HEAD').split('\n').sort()).toEqual(['A\ts*.ts', 'D\tgone.ts', 'M\tpart.ts', 'R100\told-name.ts\tnew-name.ts']);
+    expect(git(wt, 'show', 'HEAD:part.ts')).toBe('on disk');
+    expect(status(wt).sort()).toEqual([' M star.ts', '?? notes.txt', 'M  other.ts']);
+    expect(existsSync(join(wt, 'PWNED'))).toBe(false);
+    expect(git(root, 'ls-remote', '--heads', origin, branch)).toBe('');
+    // The rest, and the pull request is no longer held up by it.
+    expect((await create(id, { branch })).body.code).toBe('uncommitted');
+    expect((await commitIn(id, {})).status).toBe(200);
+    expect(status(wt)).toEqual([]);
+    expect((await create(id, { branch })).body.code).toBe('confirm'); // only: no checks were run
+  });
+
+  it('refuses when the files or the branch changed since they were shown', async () => {
+    const { id, wt } = await inReview(14, { check: false });
+    writeFileSync(join(wt, 'a.ts'), 'seen\n');
+    const seen = await shown(id);
+    writeFileSync(join(wt, 'a.ts'), 'changed by a session\n');
+    const edited = await commitIn(id, { head: seen.head, tree: seen.tree });
+    expect([edited.status, edited.body.code]).toEqual([409, 'changed']);
+    const again = await shown(id);
+    commit(wt, 'b.ts');
+    expect((await commitIn(id, { head: again.head, tree: again.tree })).body.code).toBe('changed');
+    expect((await commitIn(id, { paths: ['a.ts', 'never-there.ts'] })).body.code).toBe('changed');
+    expect(git(wt, 'log', '-1', '--format=%s')).toBe('add b.ts');
+    expect(status(wt)).toEqual(['?? a.ts']);
+    // Twice at once: one commit.
+    const now = await shown(id);
+    const both = await Promise.all([1, 2].map(() => commitIn(id, { paths: ['a.ts'], head: now.head, tree: now.tree })));
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(git(wt, 'rev-list', '--count', `${now.head}..HEAD`)).toBe('1');
+    expect(status(wt)).toEqual([]);
+  });
+
+  it('runs the person’s hooks; one that refuses is quoted, and leaves the files and what is staged as they were', async () => {
+    const { id, wt } = await inReview(15, { check: false });
+    writeFileSync(join(wt, 'new.ts'), 'x\n');
+    writeFileSync(join(wt, 'staged.ts'), 'y\n');
+    git(wt, 'add', 'staged.ts');
+    const [head, before] = [git(wt, 'rev-parse', 'HEAD'), status(wt)];
+    // The hook sees only the chosen files, and its own patterns work.
+    writeFileSync(join(root, hook), '#!/bin/sh\necho "lint: $(git diff --cached --name-only -- "*.ts")"\nexit 1\n');
+    chmodSync(join(root, hook), 0o755);
+    try {
+      const r = await commitIn(id, { paths: ['new.ts'] });
+      expect(r.status).toBe(409);
+      expect(r.body).toMatchObject({ code: 'commit', output: 'lint: new.ts' });
+      expect(git(wt, 'rev-parse', 'HEAD')).toBe(head);
+      expect(status(wt)).toEqual(before);
+    } finally {
+      execFileSync('rm', [join(root, hook)]);
+    }
+    expect((await commitIn(id, { paths: ['new.ts'] })).status).toBe(200);
+    expect(status(wt)).toEqual(['A  staged.ts']);
+  });
+
+  it('never commits conflict markers or another repository, nor to the base branch, nor outside Review and Monitor', async () => {
+    const { id, wt, branch } = await inReview(16, { check: false });
+    writeFileSync(join(wt, 'eng-16.ts'), 'mine\n');
+    git(wt, 'stash', '-q');
+    writeFileSync(join(wt, 'eng-16.ts'), 'theirs\n');
+    git(wt, 'commit', '-q', '-a', '-m', 'theirs');
+    expect(() => git(wt, 'stash', 'pop')).toThrow();
+    mkdirSync(join(wt, 'nested'));
+    git(join(wt, 'nested'), 'init', '-q');
+    writeFileSync(join(wt, 'nested', 'x'), 'x\n');
+    git(join(wt, 'nested'), 'add', '.');
+    git(join(wt, 'nested'), '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'x');
+    const head = git(wt, 'rev-parse', 'HEAD');
+    expect((await shown(id)).uncommitted).toEqual(expect.arrayContaining([{ path: 'eng-16.ts', status: 'conflicted' }, { path: 'nested/', status: 'untracked' }]));
+    expect((await commitIn(id, { paths: ['eng-16.ts'] })).body.error).toBe('eng-16.ts has conflicts. Resolve them first.');
+    expect((await commitIn(id, { paths: ['nested/'] })).body.error).toContain('another repository');
+    git(wt, 'checkout', '-q', '--ours', 'eng-16.ts');
+    git(wt, 'add', 'eng-16.ts');
+    execFileSync('rm', ['-r', join(wt, 'nested')]);
+    writeFileSync(join(wt, 'fine.ts'), 'x\n');
+    for (const b of [{ paths: [] }, { message: '  ' }, { head: '--amend' }, { tree: '' }]) expect((await commitIn(id, b)).status).toBe(400);
+    // The worktree on the base branch itself (the project's folder lets go of it first).
+    git(root, 'checkout', '-q', '-b', 'elsewhere');
+    git(wt, 'checkout', '-q', 'staging');
+    try {
+      expect((await commitIn(id, {})).body.error).toContain('is on staging itself');
+    } finally {
+      git(wt, 'checkout', '-q', branch);
+      git(root, 'checkout', '-q', 'staging');
+      git(root, 'branch', '-q', '-D', 'elsewhere');
+    }
+    await call(`/projects/${projectId}/work/${id}/phase`, { method: 'POST', body: { to: 'work' } });
+    expect((await commitIn(id, {})).body.error).toBe('Commit here while the work is in Review or Monitor.');
+    expect(git(wt, 'rev-parse', 'HEAD')).toBe(head);
+    expect(status(wt)).toEqual(['?? fine.ts']);
+  });
+
+  it('drafts the message like the person’s own last ones, from the chosen files, without a session', async () => {
+    const { id, wt, sessionId } = await inReview(17, { check: false });
+    git(wt, 'commit', '-q', '--allow-empty', '-m', 'Show ranks to @members (ENG-2)\n\nThey were hidden until the first pick.');
+    git(wt, '-c', 'user.name=Other', '-c', 'user.email=other@example.com', 'commit', '-q', '--allow-empty', '-m', 'chore(x): SOMEONE ELSE WROTE THIS');
+    writeFileSync(join(wt, 'eng-17.ts'), 'rounded per line\n');
+    writeFileSync(join(wt, 'new.ts'), '@Component\nexport const rounded = 1;\n');
+    writeFileSync(join(wt, 'secret-notes.txt'), 'NOT CHOSEN\n');
+    const [head, before, said, launched] = [git(wt, 'rev-parse', 'HEAD'), status(wt), factory.manager.get(sessionId).state.items.length, launches(process.env.FAKE_CLAUDE_LOG!).length];
+    const draft = (b: object) => call(`/projects/${projectId}/work/${id}/commit/draft`, { method: 'POST', body: { paths: ['eng-17.ts', 'new.ts'], ...b } });
+    const r = await draft({ message: 'it is about the totals' });
+    expect(r.body).toEqual({ message: 'Round totals per line (ENG-17)\n\nThe @rounded rows were off by a cent.' });
+    const prompt = draftPrompts(process.env.FAKE_CLAUDE_LOG!).at(-1)!;
+    expect(prompt).toContain('Message 1:\nShow ranks to \\@members (ENG-2)\n\nThey were hidden until the first pick.');
+    expect(prompt).not.toContain('SOMEONE ELSE WROTE THIS');
+    expect(prompt).toContain('+rounded per line');
+    expect(prompt).toContain('+export const rounded = 1;');
+    expect(prompt).not.toMatch(/secret-notes|NOT CHOSEN/);
+    expect(prompt).toContain('keep what it says:\nit is about the totals');
+    expect(prompt).not.toMatch(/(?<![\w\\])@\w/); // Claude Code would attach a file for each
+    // One turn that keeps no transcript and opens no checkout; the work's session is not asked, and nothing is committed or staged.
+    const l = launches(process.env.FAKE_CLAUDE_LOG!).slice(launched);
+    expect(l).toHaveLength(1);
+    expect(l[0].args).toEqual(expect.arrayContaining(['--no-session-persistence', '--permission-mode', 'plan', '--strict-mcp-config']));
+    expect(l[0].args).not.toContain('--worktree');
+    expect(factory.manager.get(sessionId).state.items.length).toBe(said);
+    expect([git(wt, 'rev-parse', 'HEAD'), status(wt)]).toEqual([head, before]);
+    // An answer that is not a message is not offered as one.
+    expect((await draft({ message: 'PROSE' })).body.error).toContain('did not answer with a message');
+    expect((await draft({ paths: ['gone-meanwhile.ts'] })).status).toBe(409);
+  });
+
+  it('in the project’s folder, commits only while the work’s branch is checked out there', async () => {
+    const s = (await call(`/projects/${projectId}/sessions`, { method: 'POST', body: { checkout: 'main' } })).body.sessionId;
+    git(root, 'checkout', '-q', '-b', 'in-folder');
+    try {
+      await call(`/sessions/${s}/messages`, { method: 'POST', body: { text: 'work' } });
+      await waitFor(() => factory.manager.get(s).state.lastTurn, TURN, 'turn');
+      commit(root, 'folder.ts');
+      const id = (await call(`/projects/${projectId}/sessions/${s}/review`, { method: 'POST' })).body.id;
+      writeFileSync(join(root, 'more.ts'), 'x\n');
+      const seen = await shown(id);
+      git(root, 'checkout', '-q', 'staging');
+      const r = await commitIn(id, { paths: ['more.ts'], head: seen.head, tree: seen.tree });
+      expect(r.body.error).toBe('The project’s folder has staging checked out, not in-folder.');
+      git(root, 'checkout', '-q', 'in-folder');
+      expect((await commitIn(id, {})).body.branch).toBe('in-folder');
+      expect(git(root, 'show', '--format=', '--name-only', 'HEAD')).toBe('more.ts');
+      expect(status(root)).toEqual(['?? .claude/worktrees/']); // the other work's checkouts, which are not this one's files
+    } finally {
+      git(root, 'checkout', '-q', 'staging');
+    }
   });
 });
 

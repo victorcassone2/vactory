@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
+import type { SessionOrigin } from '../shared/api';
 import { notFound } from './errors';
 
 const text = (max = 20_000) => z.string().max(max);
@@ -131,6 +132,8 @@ export interface SessionLink {
   artifactIds: string[];
   observationId?: string;
   workItemId?: string;
+  /** The screen it was started on: an observation is investigated from Improve, from a finding in Review, or from comments in Monitor. */
+  startedIn?: SessionOrigin;
   createdAt: string;
 }
 

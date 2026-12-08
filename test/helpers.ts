@@ -29,7 +29,7 @@ export function launches(logFile: string): Array<{ pid: number; args: string[]; 
   }
 }
 
-/** The messages that asked the stand-in for a ticket draft, oldest first. */
+/** The messages that asked the stand-in for a ticket or a commit message, oldest first. */
 export function draftPrompts(logFile: string): string[] {
   return readFileSync(`${logFile}.drafts`, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
 }

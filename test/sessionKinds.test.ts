@@ -1,11 +1,13 @@
 /**
  * Session kinds (docs/plans/session-kinds.md).
  * K1: a session's kind comes only from a record Vactory wrote when it started the session; with no record, Other.
- * K2: a session that needs the person is listed whatever the filter.
+ * K2: that a session needs the person is known whatever tab the list shows.
  * K3: the filter applies before paging.
  * K4: Start Review is offered and accepted only for Work and Other sessions; a check opens its work's Review.
  * K5: a project-folder session is reviewed by the branch its transcript last recorded.
  * K6: work started from a ticket in the project's folder keeps one branch from Start work to the pull request.
+ * K7: the list's tabs go by the screen a session was started on, as Vactory recorded it; a session started anywhere else is only in All,
+ *     and nothing puts a session in another tab: not being open, nor needing the person.
  * K-D3: the blue unread count counts Work and Other sessions only.
  */
 import { execFileSync } from 'node:child_process';
@@ -168,34 +170,30 @@ describe('kinds (K1)', () => {
     expect((await list()).sessions.find((x) => x.sessionId === s.both)).toMatchObject({ kind: 'check' });
   });
 
-  it('filters by kind, and refuses an unknown kind', async () => {
-    const workOther = ids(await list('&kinds=work,other'));
-    expect(workOther).toEqual(expect.arrayContaining([s.work, s.terminal, s.folder]));
-    expect(workOther).not.toEqual(expect.arrayContaining([s.refine]));
-    expect(workOther.filter((id) => [s.refine, s.check, s.improve, s.both].includes(id))).toEqual([]);
-    expect(ids(await list('&kinds=refine'))).toEqual([s.refine]);
-    expect(ids(await list('&kinds=check')).sort()).toEqual([s.check, s.both].sort());
-    expect(ids(await list('&kinds=improve'))).toEqual([s.improve]);
-    expect(ids(await list()).length).toBe(7);
-    // The session the page has open is listed whatever the filter.
-    expect(ids(await list(`&kinds=work,other&open=${s.refine}`))).toContain(s.refine);
-    expect((await call(`/projects/${projectId}/sessions?kinds=work,bogus`)).status).toBe(400);
-    expect((await call(`/projects/${projectId}/sessions?kinds=`)).status).toBe(400);
+  it('filters by the screen a session was started on, and refuses an unknown one (K7)', async () => {
+    // Start work and refining are both on the ticket.
+    expect(ids(await list('&startedIn=tickets')).sort()).toEqual([s.work, s.refine].sort());
+    expect(ids(await list('&startedIn=review')).sort()).toEqual([s.check, s.both].sort());
+    expect(ids(await list('&startedIn=monitor'))).toEqual([]);
+    expect(ids(await list('&startedIn=improve'))).toEqual([s.improve]);
+    // A terminal session and New session are only in All.
+    expect(ids(await list()).sort()).toEqual([s.work, s.refine, s.check, s.both, s.improve, s.terminal, s.folder].sort());
+    for (const q of ['bogus', '', 'all', 'review,tickets', 'review&startedIn=tickets']) expect((await call(`/projects/${projectId}/sessions?startedIn=${q}`)).status).toBe(400);
   });
 });
 
 describe('needs you (K2)', () => {
-  it('lists a session waiting for a permission whatever the filter, and only while it waits', async () => {
+  it('shows a session waiting for a permission in its own tab and All only', async () => {
     const w = (await call(`/projects/${projectId}/tickets/ENG-43/work`, { method: 'POST', body: { checkout: 'worktree', notes: 'PERMISSION' } })).body;
     s.waiting = w.sessionId;
     await waitFor(() => factory.manager.get(w.sessionId).state.items.some((i) => i.kind === 'permission' && i.status === 'pending'), TURN, 'permission');
-    const checks = (await list('&kinds=check')).sessions;
-    expect(checks.find((x) => x.sessionId === w.sessionId)).toMatchObject({ kind: 'work', attention: 'decision' });
+    for (const q of ['', '&startedIn=tickets']) expect((await list(q)).sessions.find((x) => x.sessionId === w.sessionId)).toMatchObject({ kind: 'work', attention: 'decision' });
+    for (const q of ['review', 'monitor', 'improve']) expect(ids(await list(`&startedIn=${q}`))).not.toContain(w.sessionId);
     const perm = factory.manager.get(w.sessionId).state.items.find((i) => i.kind === 'permission')!;
     await call(`/sessions/${w.sessionId}/decisions/request:${perm.id}`, { method: 'POST', body: { selected: ['allow'] } });
     await turn(w.sessionId);
-    expect(ids(await list('&kinds=check'))).not.toContain(w.sessionId);
-    expect(ids(await list('&kinds=work,other'))).toContain(w.sessionId);
+    expect(ids(await list('&startedIn=review'))).not.toContain(w.sessionId);
+    expect(ids(await list('&startedIn=tickets'))).toContain(w.sessionId);
   });
 });
 
@@ -365,28 +363,24 @@ describe('a ticket’s work in the project’s folder (K6)', () => {
 });
 
 describe('paging (K3)', () => {
-  it('fills a page with matching sessions when newer ones are of hidden kinds', async () => {
-    // Three refine sessions newer than everything else, hidden under Work.
-    for (let i = 0; i < 3; i++) {
-      const r = (await call(`/projects/${projectId}/tickets/ENG-42/refine`, { method: 'POST', body: { skill: 'review-ticket' } })).body;
-      await turn(r.sessionId);
-    }
+  it('fills a page with matching sessions when newer ones were started elsewhere', async () => {
+    for (let i = 0; i < 3; i++) terminalSession(root, `newer ${i}`);
     // A fresh Vactory holds no session in memory, so only paging decides what is listed.
     await factory.close();
     await start();
     const all = (await list()).sessions;
-    expect(all.slice(0, 3).map((x) => x.kind)).toEqual(['refine', 'refine', 'refine']);
-    const matching = all.filter((x) => x.kind === 'work' || x.kind === 'other').map((x) => x.sessionId);
+    expect(all.slice(0, 3).map((x) => x.startedIn)).toEqual([undefined, undefined, undefined]);
+    const matching = all.filter((x) => x.startedIn === 'tickets').map((x) => x.sessionId);
     expect(matching.length).toBeGreaterThan(2);
-    const page = (await call(`/projects/${projectId}/sessions?limit=2&kinds=work,other`)).body;
+    const page = (await call(`/projects/${projectId}/sessions?limit=2&startedIn=tickets`)).body;
     expect(ids(page)).toEqual(matching.slice(0, 2));
     expect(page.hasMore).toBe(true);
-    const whole = (await call(`/projects/${projectId}/sessions?limit=${matching.length}&kinds=work,other`)).body;
+    const whole = (await call(`/projects/${projectId}/sessions?limit=${matching.length}&startedIn=tickets`)).body;
     expect(ids(whole)).toEqual(matching);
     expect(whole.hasMore).toBe(false);
   });
 
-  it('counts a session not in memory that needs the person (its recorded events) as matching', async () => {
+  it('reports a session not in memory that needs the person (its recorded events) on every tab, and lists it only in its own (K2, K7)', async () => {
     // A hook asked a question in a refine session; Vactory has not opened that session since.
     appendFileSync(
       join(home, 'events', `${s.refine}.jsonl`),
@@ -394,7 +388,93 @@ describe('paging (K3)', () => {
     );
     await factory.close();
     await start();
-    const page = (await call(`/projects/${projectId}/sessions?limit=500&kinds=work,other`)).body;
-    expect(page.sessions.find((x: any) => x.sessionId === s.refine)).toMatchObject({ kind: 'refine', attention: 'decision' });
+    const { needsYou, getState } = await clientStore();
+    for (const tab of ['', 'tickets', 'review', 'monitor', 'improve']) {
+      const page = (await call(`/projects/${projectId}/sessions?limit=500${tab ? `&startedIn=${tab}` : ''}`)).body;
+      expect(page.waiting).toEqual([s.refine]);
+      const row = page.sessions.find((x: any) => x.sessionId === s.refine);
+      if (tab === '' || tab === 'tickets') expect(row).toMatchObject({ kind: 'refine', attention: 'decision' });
+      else expect(row).toBeUndefined();
+      // The amber dot on Sessions, until Vactory holds the session: its status then says it.
+      const state = { ...getState(), projectId, sessions: page.sessions, sessionsWaiting: page.waiting, statuses: {} };
+      expect(needsYou(state, projectId)).toBe(true);
+      expect(needsYou({ ...state, statuses: { [s.refine]: { projectId, status: 'idle', attention: null, live: false } } }, projectId)).toBe(false);
+    }
+  });
+});
+
+describe('where a session was started (K7)', () => {
+  const startedIn = async (id: string) => (await list()).sessions.find((x) => x.sessionId === id)?.startedIn;
+  const post = async (path: string, body: object = {}) => {
+    const r = await call(`/projects/${projectId}${path}`, { method: 'POST', body });
+    expect(r.status).toBe(200);
+    return r.body;
+  };
+  const inReview = async () => (await factory.work.get(projectId, workItemId)).phase === 'review' || (await post(`/work/${workItemId}/phase`, { to: 'review' }));
+
+  it('Review: a follow-up, a reflection, and a finding investigated from there; Improve: the same observation investigated again', async () => {
+    await inReview();
+    const reflect = (await post(`/work/${workItemId}/reflect`, { skill: 'run-specs' })).sessionId;
+    await turn(reflect);
+    await post(`/work/${workItemId}/findings`, { text: 'Empty cart is not handled', source: 'human-review' });
+    const finding = (await factory.work.get(projectId, workItemId)).findings.at(-1)!;
+    const f = await post(`/work/${workItemId}/findings/${finding.id}/improve`);
+    await turn(f.sessionId);
+    const again = (await post(`/improve/observations/${f.observation.id}/investigate`)).sessionId;
+    await turn(again);
+    const followUp = (await post(`/work/${workItemId}/send-back`, { note: 'Handle the empty cart', newSession: true })).sessionId;
+    await turn(followUp);
+    expect([await startedIn(reflect), await startedIn(f.sessionId), await startedIn(followUp), await startedIn(again)]).toEqual(['review', 'review', 'review', 'improve']);
+    // A reflection's title is not the ticket's, so its second line names it.
+    expect(kindLabel((await list()).sessions.find((x) => x.sessionId === reflect))).toBe('Improve · ENG-42');
+    // The note sent to the session that did the work leaves it where it was started.
+    await inReview();
+    const sent = (await post(`/work/${workItemId}/send-back`, { note: 'One more thing' })).sessionId;
+    expect(sent).toBe(followUp);
+    expect(await startedIn(s.work)).toBe('tickets');
+  });
+
+  it('only All: New session, also after Start Review, and a terminal session that joins a ticket’s work', async () => {
+    const plain = (await post('/sessions', { checkout: 'worktree' })).sessionId;
+    await run(plain, 'no ticket');
+    expect(await startedIn(plain)).toBeUndefined();
+    commit(((await factory.work.bySession(projectId, plain))!.checkout as { path: string }).path, 'plain.ts');
+    await post(`/sessions/${plain}/review`);
+    expect(await startedIn(plain)).toBeUndefined();
+
+    const item = await factory.work.get(projectId, workItemId);
+    const joined = terminalSession((item.checkout as { path: string }).path, 'in the ticket’s worktree');
+    expect((await post(`/sessions/${joined}/review`)).id).toBe(workItemId);
+    const row = (await list()).sessions.find((x) => x.sessionId === joined);
+    expect(row).toMatchObject({ kind: 'work', about: { identifier: 'ENG-42' } });
+    expect(row.startedIn).toBeUndefined();
+  });
+
+  it('only All: a session about a part of the production system', async () => {
+    const { inventory } = (await call(`/projects/${projectId}/system`)).body;
+    const skill = inventory.artifacts.find((a: any) => a.name === 'run-specs' || a.title === 'run-specs' || /run-specs/.test(a.path ?? ''));
+    const id = (await post(`/system/artifacts/${encodeURIComponent(skill.id)}/session`, { intent: 'improve' })).sessionId;
+    await turn(id);
+    const row = (await list()).sessions.find((x) => x.sessionId === id);
+    expect(row.kind).toBe('improve');
+    expect(row.startedIn).toBeUndefined();
+  });
+
+  it('the page opens on All, and offers the others', async () => {
+    const { SESSION_FILTERS, getState } = await clientStore();
+    expect(getState().sessionFilter).toBe('all');
+    expect(SESSION_FILTERS.map((f) => f.label)).toEqual(['All', 'Tickets', 'Review', 'Monitor', 'Improve']);
+  });
+});
+
+describe('a ticket’s own list of sessions', () => {
+  it('has those that refine it and every session of its work, and no others', async () => {
+    // A ticket created from a session does not make the session the ticket's.
+    expect((await call(`/projects/${projectId}/tickets`, { method: 'POST', body: { id: randomUUID(), team: 'ENG', title: 'Found on the way', assignToMe: true, source: { kind: 'session', sessionId: s.folder } } })).status).toBe(200);
+    const links = (await call(`/projects/${projectId}/tickets/sessions`)).body as any[];
+    const purpose = (id: string) => links.filter((l) => l.sessionId === id && l.identifier === 'ENG-42').map((l) => l.purpose);
+    expect([s.refine, s.work, s.check].map(purpose)).toEqual([['refine'], ['work'], ['check']]);
+    expect(links.filter((l) => l.identifier === 'ENG-42').map((l) => l.purpose)).toEqual(expect.arrayContaining(['improve', 'follow-up']));
+    for (const id of [s.improve, s.terminal, s.folder]) expect(links.some((l) => l.sessionId === id)).toBe(false);
   });
 });

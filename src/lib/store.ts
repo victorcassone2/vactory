@@ -4,14 +4,14 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { LinearLinks } from './linear';
-import type { CheckoutStatus, ServerMessage, SessionKind, SessionListItem } from '../../shared/api';
+import type { CheckoutStatus, ServerMessage, SessionKind, SessionListItem, SessionOrigin } from '../../shared/api';
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
 import type { BoardResult } from '../../shared/board';
 import type { NewTicketDraft } from '../../shared/newTicketDraft';
 import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
-import { inReview, isNewComment, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { inReview, isNewComment, isNowIn, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -28,14 +28,14 @@ export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
 /** Work's lists, in the order of the work: tickets, then sessions, then review before a pull request, then the pull request's review comments. */
 export type WorkList = 'tickets' | 'sessions' | 'review' | 'monitor';
 
-/** Which sessions Work › Sessions lists: work (with sessions Vactory has no record of), checks, refining, improving, or all. */
-export type SessionFilter = 'work' | 'checks' | 'refine' | 'improve' | 'all';
-export const SESSION_FILTERS: { id: SessionFilter; label: string; kinds: SessionKind[] | null; empty: string }[] = [
-  { id: 'work', label: 'Work', kinds: ['work', 'other'], empty: 'No work sessions in this project yet.' },
-  { id: 'checks', label: 'Checks', kinds: ['check'], empty: 'No check sessions in this project yet.' },
-  { id: 'refine', label: 'Refine', kinds: ['refine'], empty: 'No sessions refining tickets in this project yet.' },
-  { id: 'improve', label: 'Improve', kinds: ['improve'], empty: 'No improvement sessions in this project yet.' },
-  { id: 'all', label: 'All', kinds: null, empty: 'No Claude Code sessions in this project yet.' },
+/** Which sessions Work › Sessions lists: all, or those started on one screen. A session started anywhere else is only in All. */
+export type SessionFilter = 'all' | SessionOrigin;
+export const SESSION_FILTERS: { id: SessionFilter; label: string; empty: string }[] = [
+  { id: 'all', label: 'All', empty: 'No Claude Code sessions in this project yet.' },
+  { id: 'tickets', label: 'Tickets', empty: 'No sessions started from a ticket in this project yet.' },
+  { id: 'review', label: 'Review', empty: 'No sessions started in Review in this project yet.' },
+  { id: 'monitor', label: 'Monitor', empty: 'No sessions started in Monitor in this project yet.' },
+  { id: 'improve', label: 'Improve', empty: 'No sessions started in Improve in this project yet.' },
 ];
 
 /** Where this browser remembers which finished runs the person has seen. */
@@ -61,7 +61,9 @@ export interface AppState {
   sessionsLimit: number;
   /** Whether older sessions exist beyond the limit. */
   sessionsMore: boolean;
-  /** Which kinds of sessions the list shows (remembered in this browser). */
+  /** Recent sessions Vactory does not hold that need the person by their recorded events, on any tab. */
+  sessionsWaiting: string[];
+  /** Which sessions the list shows, by where they were started (remembered in this browser). */
   sessionFilter: SessionFilter;
   /** Each known session's kind, from Vactory's records (listed sessions, and every session Vactory holds). */
   kinds: Record<string, SessionKind>;
@@ -189,6 +191,8 @@ export interface AppState {
     error: string | null;
     /** The item Review (or Monitor) shows. */
     selected: string | null;
+    /** Whether Review's and Monitor's lists show finished work; hidden again each time a list is opened. */
+    showDone: boolean;
   };
   /** Monitor: each pull request's comments as GitHub returned them at the last read (by work item; never stored). */
   monitor: {
@@ -215,6 +219,7 @@ let state: AppState = {
   sessionsLoading: false,
   sessionsLimit: SESSIONS_PAGE,
   sessionsMore: false,
+  sessionsWaiting: [],
   kinds: {},
   activeSessionId: null,
   sessionStates: {},
@@ -244,7 +249,7 @@ let state: AppState = {
   newTicket: { open: null, drafts: {}, generating: {}, options: null, error: null },
   ticketSkills: null,
   worktrees: null,
-  work: { items: [], loaded: false, error: null, selected: null },
+  work: { items: [], loaded: false, error: null, selected: null, showDone: false },
   monitor: { activity: {}, errors: {}, hidden: {} },
   reviewSkills: null,
   improveSkills: null,
@@ -267,10 +272,10 @@ function loadSidebar(): Pick<AppState, 'navHidden' | 'workList' | 'sessionFilter
     return {
       navHidden: v.navHidden === true,
       workList: v.work === 'tickets' || v.work === 'review' || v.work === 'monitor' ? v.work : 'sessions',
-      sessionFilter: SESSION_FILTERS.some((f) => f.id === v.filter) ? v.filter : 'work',
+      sessionFilter: SESSION_FILTERS.some((f) => f.id === v.filter) ? v.filter : 'all',
     };
   } catch {
-    return { navHidden: false, workList: 'sessions', sessionFilter: 'work' };
+    return { navHidden: false, workList: 'sessions', sessionFilter: 'all' };
   }
 }
 
@@ -298,8 +303,8 @@ export function unreadCount(s: AppState, projectId: string | null): number {
 /** Whether a session of the project needs the person now: a permission, a question or an abnormality. */
 export function needsYou(s: AppState, projectId: string | null): boolean {
   if (Object.values(s.statuses).some((x) => x.projectId === projectId && x.attention)) return true;
-  // Sessions Vactory does not hold carry what their recorded events say, as their sidebar rows show.
-  return projectId === s.projectId && s.sessions.some((x) => !s.statuses[x.sessionId] && x.attention);
+  // Sessions Vactory does not hold: what their recorded events say, whatever tab the list shows.
+  return projectId === s.projectId && s.sessionsWaiting.some((id) => !s.statuses[id]);
 }
 
 /** Marks the open session's latest run as seen, and shows the unread count in the browser tab: "(2) Vactory". */
@@ -532,7 +537,7 @@ function applyHash() {
     setWork({ selected: h.b });
   } else if (h.workspace === 'work') {
     // The named session first, so the one open until now is never on screen (and seen) in between.
-    if (h.a !== state.activeSessionId) openSession(h.a);
+    if (h.a !== state.activeSessionId) void openSession(h.a);
     if (state.workList !== 'sessions') setSidebar({ workList: 'sessions' });
   }
   if (h.workspace === 'system') setState((s) => ({ system: { ...s.system, selection: h.a as SystemSelection | null, artifactId: h.a ? h.b : null } }));
@@ -564,25 +569,24 @@ export function showMoreSessions() {
   return refreshSessions();
 }
 
-/** Lists the sessions the filter asks for, plus the open one and any that needs the person (the server adds those). */
+/** Lists the sessions of the chosen tab, and learns which sessions need the person, whatever the tab. */
 export async function refreshSessions() {
-  const { projectId, sessionFilter, activeSessionId } = state;
-  if (!projectId) return setState({ sessions: [] });
+  const { projectId, sessionFilter } = state;
+  if (!projectId) return setState({ sessions: [], sessionsWaiting: [] });
   setState({ sessionsLoading: true });
   try {
-    const kinds = SESSION_FILTERS.find((f) => f.id === sessionFilter)?.kinds;
-    const query = `limit=${state.sessionsLimit}${kinds ? `&kinds=${kinds.join(',')}` : ''}${activeSessionId ? `&open=${activeSessionId}` : ''}`;
-    const r = await api<{ sessions: SessionListItem[]; hasMore: boolean }>(`/projects/${projectId}/sessions?${query}`);
+    const query = `limit=${state.sessionsLimit}${sessionFilter === 'all' ? '' : `&startedIn=${sessionFilter}`}`;
+    const r = await api<{ sessions: SessionListItem[]; hasMore: boolean; waiting: string[] }>(`/projects/${projectId}/sessions?${query}`);
     // An answer for another project or another filter is no longer what the list shows.
     if (state.projectId !== projectId || state.sessionFilter !== sessionFilter) return;
-    setState((s) => ({ sessions: r.sessions, sessionsMore: r.hasMore, sessionsLoading: false, kinds: { ...s.kinds, ...Object.fromEntries(r.sessions.map((x) => [x.sessionId, x.kind])) } }));
+    setState((s) => ({ sessions: r.sessions, sessionsMore: r.hasMore, sessionsWaiting: r.waiting, sessionsLoading: false, kinds: { ...s.kinds, ...Object.fromEntries(r.sessions.map((x) => [x.sessionId, x.kind])) } }));
   } catch (err) {
     setState({ sessionsLoading: false });
     toast((err as Error).message, 'error');
   }
 }
 
-/** Shows another kind of sessions, from the first page. */
+/** Shows the sessions of another tab, from the first page. */
 export function setSessionFilter(sessionFilter: SessionFilter) {
   setSidebar({ sessionFilter });
   setState({ sessionsLimit: SESSIONS_PAGE, sessions: [] });
@@ -616,6 +620,7 @@ export function selectProject(projectId: string) {
     projectId,
     activeSessionId: null,
     sessions: [],
+    sessionsWaiting: [],
     sessionsLimit: SESSIONS_PAGE,
     sessionsMore: false,
     projectSkills: [],
@@ -625,7 +630,7 @@ export function selectProject(projectId: string) {
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
     tickets: { ...s.tickets, links: [], skills: [], created: [] },
-    work: { items: [], loaded: false, error: null, selected: null },
+    work: { items: [], loaded: false, error: null, selected: null, showDone: false },
     monitor: { ...s.monitor, activity: {}, errors: {} },
     overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
   }));
@@ -644,7 +649,7 @@ export function selectProject(projectId: string) {
  * Opening a session shows the inspector only if something there needs the
  * person (it opens itself later if that changes); otherwise it stays out of the way.
  */
-export function openSession(sessionId: string | null) {
+export async function openSession(sessionId: string | null) {
   const prev = state.activeSessionId;
   if (prev && prev !== sessionId) unsubscribe(prev);
   const known = sessionId ? state.sessionStates[sessionId] : undefined;
@@ -652,8 +657,17 @@ export function openSession(sessionId: string | null) {
   setState({ activeSessionId: sessionId, inspectorOpen: !!attention, ...(attention ? { inspectorTab: 'context' } : {}) });
   if (sessionId && state.projectId) subscribe(state.projectId, sessionId);
   writeHash();
-  // The open session is listed whatever the filter; one the list does not show yet is fetched with it.
-  if (sessionId && !state.sessions.some((x) => x.sessionId === sessionId)) void refreshSessions();
+  // One the list does not show yet may be of this tab: just started, or older than its page.
+  if (sessionId && !state.sessions.some((x) => x.sessionId === sessionId)) await refreshSessions();
+}
+
+/** Opens a session from outside the list, which then has it: the list goes to All when its tab is for sessions started elsewhere. */
+async function openListed(sessionId: string) {
+  const { sessionFilter } = state;
+  await openSession(sessionId);
+  // Unless the person has chosen another tab or session meanwhile.
+  if (sessionFilter === 'all' || state.sessionFilter !== sessionFilter || state.activeSessionId !== sessionId) return;
+  if (!state.sessions.some((x) => x.sessionId === sessionId)) await setSessionFilter('all');
 }
 
 /**
@@ -665,7 +679,7 @@ export async function newSession(checkout: 'worktree' | 'main' = state.worktrees
   const { sessionId } = await api<{ sessionId: string }>(`/projects/${state.projectId}/sessions`, { method: 'POST', body: { checkout } });
   if (checkout === 'worktree') void loadWork();
   await refreshSessions();
-  openSession(sessionId);
+  await openListed(sessionId);
 }
 
 export async function addProject(path: string) {
@@ -681,7 +695,7 @@ export async function removeProject(id: string) {
   const next = state.projects[0]?.id ?? null;
   if (state.projectId === id) {
     if (next) selectProject(next);
-    else setState({ projectId: null, activeSessionId: null, sessions: [] });
+    else setState({ projectId: null, activeSessionId: null, sessions: [], sessionsWaiting: [] });
   }
 }
 
@@ -764,7 +778,10 @@ export function toggleNav() {
   setSidebar({ navHidden: !state.navHidden });
 }
 
-/** Opens a list, in the workspace it belongs to. Skills are part of System: its Procedures. */
+/**
+ * Opens a list, in the workspace it belongs to. Skills are part of System: its Procedures. Review and
+ * Monitor share what is selected: work that is not there any more, because it moved on or is done, is let go.
+ */
 export function showList(list: WorkList | 'system' | 'skills' | 'improve') {
   if (list === 'skills') {
     selectSystem('procedures');
@@ -774,6 +791,9 @@ export function showList(list: WorkList | 'system' | 'skills' | 'improve') {
     if (list === 'system' && state.system.selection === 'procedures') selectSystem(null);
     setWorkspace(list);
   } else {
+    const selected = state.work.items.find((i) => i.id === state.work.selected);
+    if (selected && (list === 'review' || list === 'monitor') && !isNowIn(list, selected)) setWork({ selected: null });
+    setWork({ showDone: false });
     setSidebar({ workList: list });
     setWorkspace('work');
   }
@@ -863,9 +883,8 @@ export async function patchExperiment(id: string, patch: Record<string, unknown>
 /** Opens a session in the Work workspace (it keeps running regardless of where you look). */
 export async function goToSession(sessionId: string) {
   // Open it before showing Sessions: shown first, the session open until then would be on screen for
-  // a moment and its finished run would count as seen (syncUnread). The open session is listed
-  // whatever the filter, and opening one the list does not show yet fetches the list again.
-  openSession(sessionId);
+  // a moment and its finished run would count as seen (syncUnread).
+  void openListed(sessionId);
   setSidebar({ workList: 'sessions' });
   setWorkspace('work');
 }
@@ -1167,16 +1186,24 @@ export function selectWorkItem(id: string | null) {
   writeHash();
 }
 
-/** Opens Review on an item. */
+/** Shows or hides finished work at the end of Review's or Monitor's list, until a list is opened again. */
+export const setShowDone = (showDone: boolean) => setWork({ showDone });
+
+/** Opens Review on an item, also one whose pull request is open (Monitor's link to its change and checks). */
 export function openReview(id: string) {
-  setWork({ selected: id });
   showList('review');
+  selectWorkItem(id);
 }
 
 /** Opens an item's pull request in Monitor. */
 export function openMonitor(id: string) {
-  setWork({ selected: id });
   showList('monitor');
+  selectWorkItem(id);
+}
+
+/** The pull request is created: the work is in Monitor now, which opens on it if the person is still looking at it in Review. */
+export function followToMonitor(id: string) {
+  if (state.workspace === 'work' && state.workList === 'review' && state.work.selected === id) openMonitor(id);
 }
 
 /**
@@ -1247,6 +1274,12 @@ export async function sendBack(id: string, input: { note: string; findings: stri
   await goToSession(r.sessionId);
   reportBoard(r.item.ticket?.id, r.board);
 }
+
+/** Commit, in Review or Monitor: the files the person ticked, as the page shows them (`head` and `tree`). */
+export const commitWork = (id: string, input: { message: string; paths: string[]; head: string; tree: string }) => workAction<{ head: string; branch: string }>(id, 'commit', input);
+
+/** A message for these files, in the way the person writes theirs; no session is opened. `message`: what they have so far. */
+export const draftCommit = (id: string, input: { paths: string[]; message: string }) => workAction<{ message: string }>(id, 'commit/draft', input);
 
 export async function loadReviewSkills() {
   const projectId = state.projectId;

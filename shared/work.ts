@@ -14,6 +14,7 @@ export const PHASE_LABEL: Record<Phase, string> = { work: 'Work', review: 'Revie
 
 /** Why a session belongs to the item. monitor: addresses review comments on the pull request's branch. */
 export type WorkSessionRole = 'work' | 'follow-up' | 'check' | 'improve' | 'monitor';
+export const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', monitor: 'Monitor', check: 'Check', improve: 'Improve' };
 
 export type WorkCheckout =
   /** A worktree; baseRef is the branch it started from, e.g. "origin/staging", recorded when the item was created. */
@@ -36,6 +37,8 @@ export interface WorkSession {
   role: WorkSessionRole;
   skill?: string;
   checkId?: string;
+  /** Start Review added it to the work: it was started elsewhere (New session, a terminal), not from the work's ticket. */
+  joined?: true;
   createdAt: string;
 }
 
@@ -63,6 +66,14 @@ export interface Finding {
   status: FindingStatus;
   /** The Improve observation created from it. */
   observationId?: string;
+}
+
+/** Someone on GitHub who can be asked to review. */
+export interface Person {
+  login: string;
+  name?: string;
+  /** On how many of the person's last 50 pull requests in the repository they were asked to review, or did. Absent: none, or GitHub did not say. */
+  times?: number;
 }
 
 export interface PullRequestInfo {
@@ -240,6 +251,9 @@ export function isNewComment(c: PrComment, seenAt: string | undefined): boolean 
   return others.length > 0 && (!seenAt || others.some((x) => Date.parse(x.createdAt) > Date.parse(seenAt)));
 }
 
+/** Whether Commit can take the file: not with conflicts (git would commit their markers), nor another repository inside this one. */
+export const canCommit = (f: Pick<ChangedFile, 'path' | 'status'>) => f.status !== 'conflicted' && !f.path.endsWith('/');
+
 /** What git says about an item's checkout now (GET /projects/:id/work/:item). All observed. */
 export interface WorkGitSummary {
   /** false: the checkout is gone (a removed worktree) or is not a git repository. */
@@ -272,6 +286,12 @@ export function inReview(item: Pick<WorkItem, 'phase' | 'history'>): boolean {
   if (item.phase === 'work') return false;
   return !(closedByYou(item) && item.history.at(-2)?.phase === 'work');
 }
+
+/**
+ * Whether the work is in Review or in Monitor now. Its details can be opened there otherwise too: done work
+ * from the end of either list, and work with an open pull request in Review, from Monitor.
+ */
+export const isNowIn = (list: 'review' | 'monitor', item: Pick<WorkItem, 'phase'>) => item.phase === (list === 'review' ? 'review' : 'pr');
 
 const WORKING: WorkSessionRole[] = ['work', 'follow-up', 'monitor'];
 

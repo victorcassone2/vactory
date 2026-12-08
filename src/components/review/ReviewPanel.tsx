@@ -4,7 +4,7 @@
  */
 import { Archive, CornerUpLeft, Flag, LoaderCircle, Plus, SquarePen } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { checkIsStale, workSessionOf, type Check, type CheckReport, type Finding, type WorkChanges, type WorkItemListed, type WorkSessionRole } from '../../../shared/work';
+import { checkIsStale, ROLE_LABEL, workSessionOf, type Check, type CheckReport, type Finding, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
@@ -26,9 +26,8 @@ const suggestImprove = (s: ChoosableSkill) => /^(reflect|correct|retro|maintain-
 /** A finding being written: from a check's Found issues (pre-filled with Claude's report), or the person's own note. */
 type Draft = { text: string; checkId?: string };
 
-const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', monitor: 'Monitor', check: 'Check', improve: 'Improve' };
 
-export function ReviewPanel({ item, changes }: { item: WorkItemListed; changes: WorkChanges | null }) {
+export function ReviewPanel({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [sendBackWith, setSendBackWith] = useState<string[] | null>(null);
   const hasChange = !!changes && (changes.files.length > 0 || changes.git.uncommitted.length > 0);
@@ -51,7 +50,7 @@ export function ReviewPanel({ item, changes }: { item: WorkItemListed; changes: 
           </>
         ) : null}
         {item.waiting ? null : <EndCards item={item} sendBackWith={sendBackWith} setSendBackWith={setSendBackWith} />}
-        <PullRequestCard item={item} />
+        <PullRequestCard item={item} changes={changes} reload={reload} />
         <ReflectCard item={item} />
         <WorkSessions item={item} />
       </div>

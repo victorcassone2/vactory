@@ -6,7 +6,7 @@
 import { Ellipsis } from 'lucide-react';
 import { useState } from 'react';
 import { attentionOf, deriveStatus, isLive } from '../../shared/session';
-import { inReview, PHASE_LABEL, type WorkSessionRole } from '../../shared/work';
+import { inReview, PHASE_LABEL, ROLE_LABEL, type WorkSessionRole } from '../../shared/work';
 import { api } from '../lib/api';
 import { sessionTitle } from '../lib/format';
 import { newTicket } from '../lib/newTicket';
@@ -45,7 +45,7 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
         </button>
       ) : ticket ? (
         <button className="ticket-chip" title={`Started from ${ticket.identifier}${ticket.skill ? ` with /${ticket.skill}` : ''}. Open the ticket`} onClick={() => openTicket(ticket.identifier)}>
-          {ticket.identifier} · {ticket.purpose === 'refine' ? 'Refine' : 'Work'}
+          {ticket.identifier} · {ticket.purpose === 'refine' ? 'Refine' : ROLE_LABEL[ticket.purpose]}
         </button>
       ) : null}
       <WorkTicketStatus ticket={item?.ticket ?? (ticket ? { id: ticket.ticketId } : undefined)} refresh={state.lastTurn?.ts} />

@@ -183,6 +183,11 @@ async function turn(text) {
     } else await streamText(mid, `\`\`\`ticket-title\nBE - Export writes its file twice\n\`\`\`\n${team}${body}`);
     return finish();
   }
+  if (text.includes('```commit-message')) {
+    if (process.env.FAKE_CLAUDE_LOG) appendFileSync(`${process.env.FAKE_CLAUDE_LOG}.drafts`, `${JSON.stringify(text)}\n`);
+    await streamText(mid, text.includes('PROSE') ? 'I would say: it rounds.' : 'Here it is.\n```commit-message\nRound totals per line (ENG-17)\n\nThe \\@rounded rows were off by a cent.\n```');
+    return finish();
+  }
   if (text.includes('```pr-title')) {
     // A pull request draft, following the answer contract; the body has its own code block.
     await streamText(mid, 'Here is the draft.\n```pr-title\nAdd name search to the scoreboard\n```\n```pr-body\n## Summary\nSearch players by name.\n\n```ts\nsearchPlayers("ann")\n```\n\n## Verification\nunknown\n```');

@@ -6,6 +6,7 @@ import { ChevronDown, ChevronRight, Ellipsis, LoaderCircle, Pencil, Plus, Refres
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { isBlank } from '../../../shared/newTicketDraft';
 import { CREATE_SKILL, groupTickets, type TicketDetail, type TicketGroup, type TicketSessionLink, type TicketSource, type TicketSummary } from '../../../shared/tickets';
+import { ROLE_LABEL } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
@@ -14,6 +15,7 @@ import {
   goToObservation,
   goToSession,
   loadLinearConnection,
+  loadTicketLinks,
   loadTickets,
   loadTicketTeams,
   loadTicketSkills,
@@ -42,7 +44,8 @@ import { TicketTitle } from './TicketTitle';
 const SUGGEST = /\b(tickets?|specs?|linear|issue)\b/i;
 const suggestRefine = (s: ChoosableSkill) => s.name !== CREATE_SKILL && SUGGEST.test(`${s.name} ${s.description}`);
 
-function useTicket(identifier: string | null) {
+/** A ticket read from Linear, by its identifier or its id. */
+export function useTicket(identifier: string | null) {
   const [ticket, setTicket] = useState<TicketDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const request = useRef(0);
@@ -91,6 +94,8 @@ export function TicketsWorkspace() {
   }, [connected]);
   useEffect(() => {
     void loadTicketSkills();
+    // Checks, follow-ups, Monitor sessions and reflections start on other screens: read them when Tickets opens.
+    void loadTicketLinks();
   }, [projectId]);
 
   // A session started from this ticket finishing a turn may have changed it in Linear: read it again.
@@ -424,42 +429,51 @@ function TicketView({ ticket, reload, replace }: { ticket: TicketDetail; reload:
           )}
         </section>
 
-        {ticket.children.length ? (
-          <section className="detail-section">
-            <h2>Sub-issues</h2>
-            {ticket.children.map((c) => (
-              <button key={c.identifier} className="statusline" onClick={() => selectTicket(c.identifier)}>
-                <span className="label">
-                  <span>{c.title}</span>
-                  <span className="detail">{c.identifier}</span>
-                </span>
-                <span className="value">
-                  <i className="status-dot" style={{ background: c.state.color }} /> {c.state.name}
-                </span>
-              </button>
-            ))}
-          </section>
-        ) : null}
-
-        {ticket.comments.length ? (
-          <section className="detail-section">
-            <details className="ticket-comments">
-              <summary>
-                <h2>Comments ({ticket.comments.length})</h2>
-              </summary>
-              {ticket.comments.map((c) => (
-                <div key={c.id} className="ticket-comment">
-                  <p className="small">
-                    <b>{c.author ?? 'Someone'}</b> · {relativeTime(Date.parse(c.createdAt)).toLowerCase()}
-                  </p>
-                  <Markdown text={c.body} linearImages />
-                </div>
-              ))}
-            </details>
-          </section>
-        ) : null}
+        <SubIssues ticket={ticket} open={selectTicket} />
+        <TicketComments ticket={ticket} />
       </article>
     </div>
+  );
+}
+
+export function SubIssues({ ticket, open }: { ticket: TicketDetail; open: (identifier: string) => void }) {
+  if (!ticket.children.length) return null;
+  return (
+    <section className="detail-section">
+      <h2>Sub-issues</h2>
+      {ticket.children.map((c) => (
+        <button key={c.identifier} className="statusline" onClick={() => open(c.identifier)}>
+          <span className="label">
+            <span>{c.title}</span>
+            <span className="detail">{c.identifier}</span>
+          </span>
+          <span className="value">
+            <i className="status-dot" style={{ background: c.state.color }} /> {c.state.name}
+          </span>
+        </button>
+      ))}
+    </section>
+  );
+}
+
+export function TicketComments({ ticket }: { ticket: TicketDetail }) {
+  if (!ticket.comments.length) return null;
+  return (
+    <section className="detail-section">
+      <details className="ticket-comments">
+        <summary>
+          <h2>Comments ({ticket.comments.length})</h2>
+        </summary>
+        {ticket.comments.map((c) => (
+          <div key={c.id} className="ticket-comment">
+            <p className="small">
+              <b>{c.author ?? 'Someone'}</b> · {relativeTime(Date.parse(c.createdAt)).toLowerCase()}
+            </p>
+            <Markdown text={c.body} linearImages />
+          </div>
+        ))}
+      </details>
+    </section>
   );
 }
 
@@ -532,7 +546,7 @@ function TicketSessions({ ticket }: { ticket: TicketDetail }) {
       {source ? <CameFrom source={source} /> : null}
       {links.length === 0 ? <p className="small">None yet in this project. Refining and starting work each create one, linked here.</p> : null}
       {links.map((l) => (
-        <SessionLine key={l.sessionId} sessionId={l.sessionId} label={`${l.purpose === 'refine' ? 'Refine' : 'Work'}${l.skill ? ` · /${l.skill}` : ''}`} createdAt={l.createdAt} />
+        <SessionLine key={l.sessionId} sessionId={l.sessionId} label={`${l.purpose === 'refine' ? 'Refine' : ROLE_LABEL[l.purpose]}${l.skill ? ` · /${l.skill}` : ''}`} createdAt={l.createdAt} />
       ))}
     </section>
   );

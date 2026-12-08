@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { SESSION_KINDS, type CheckoutInfo, type CheckoutStatus, type SessionKind, type SessionListItem } from '../shared/api';
+import { SESSION_ORIGINS, type CheckoutInfo, type CheckoutStatus, type SessionKind, type SessionListItem, type SessionOrigin } from '../shared/api';
 import { listTranscripts, SESSION_ID_RE, summarize } from './claude/transcripts';
 import { badRequest, HttpError, notFound, parseBody as body } from './errors';
 import { AttachmentsInput, checkAttachments } from './attachments';
@@ -31,12 +31,11 @@ export interface ApiDeps {
   claudeAuth: { loggedIn: boolean; method?: string } | null;
 }
 
-/** ?kinds=work,other: the kinds a session list asks for; absent, every kind. */
-function kindsParam(q: unknown): Set<SessionKind> | null {
+/** ?startedIn=review: the screen whose sessions a list asks for; absent, every session. */
+function originParam(q: unknown): SessionOrigin | null {
   if (q === undefined) return null;
-  const list = String(q).split(',');
-  if (!list.every((k) => (SESSION_KINDS as readonly string[]).includes(k))) throw badRequest(`kinds must be a comma-separated list of ${SESSION_KINDS.join(', ')}`);
-  return new Set(list as SessionKind[]);
+  if (!(SESSION_ORIGINS as readonly unknown[]).includes(q)) throw badRequest(`startedIn must be one of ${SESSION_ORIGINS.join(', ')}`);
+  return q as SessionOrigin;
 }
 
 function sessionParam(req: Request): string {
@@ -107,11 +106,14 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
   });
 
   /**
-   * The most recent `limit` sessions of the kinds asked for (?kinds=work,other; all when absent),
+   * The most recent `limit` sessions started on the screen asked for (?startedIn=review; all when absent),
    * plus every such session Vactory holds in memory (open, running or waiting for the person), so
-   * paging never hides one that matters. A session that needs the person is listed whatever its
-   * kind (K2), and so is the one the page has open (?open=…). The filter applies before paging, so a
-   * page holds up to `limit` matching sessions (K3).
+   * paging never hides one that matters. Nothing else is listed (K7). The filter applies before
+   * paging, so a page holds up to `limit` matching sessions (K3).
+   *
+   * `waiting`: which of the most recent `limit` sessions, wherever they were started, need the person
+   * by their recorded events and are not in memory (those have a status). The page's amber dot is
+   * then the same on every tab (K2).
    *
    * A session Vactory has just started can be listed as Other for a moment: the route that starts it
    * writes its record (ticket link, work item, Improve link) right after.
@@ -119,20 +121,20 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
   api.get('/projects/:projectId/sessions', async (req, res) => {
     const project = store.getProject(req.params.projectId);
     const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 60));
-    const wanted = kindsParam(req.query.kinds);
-    const open = req.query.open === undefined ? null : String(req.query.open);
+    const wanted = originParam(req.query.startedIn);
     const live = manager.statuses(project.id);
     const kinds = await sessionKinds(project.id, { tickets, work, improve });
-    // The same sources the list shows as each session's attention: in memory, else its recorded events.
-    const needsPerson = (sessionId: string) => (live.has(sessionId) ? live.get(sessionId)!.attention : manager.externalAttention(sessionId)) !== null;
-    const listed = (sessionId: string) => !wanted || wanted.has(kindOf(kinds, sessionId).kind) || needsPerson(sessionId) || sessionId === open;
+    const listed = (sessionId: string) => !wanted || kindOf(kinds, sessionId).startedIn === wanted;
     // Claude Code keeps each checkout's transcripts apart: the project's folder and each worktree.
     const checkouts = await projectCheckouts(project.path);
     const checkoutRef = (cwd: string | undefined, gitBranch?: string): SessionListItem['checkout'] =>
       cwd && cwd !== project.path ? { name: checkoutName(cwd), branch: checkouts.find((c) => c.path === cwd)?.branch ?? gitBranch } : undefined;
     // A removed worktree's sessions stay listed, as long as its work is recorded.
-    const transcripts = await listTranscripts(await manager.sessionFolders(project), limit + 1, wanted ? listed : undefined);
+    const folders = await manager.sessionFolders(project);
+    const transcripts = await listTranscripts(folders, limit + 1, wanted ? listed : undefined);
     const hasMore = transcripts.length > limit;
+    const recent = wanted ? await listTranscripts(folders, limit) : transcripts.slice(0, limit);
+    const waiting = recent.map((t) => t.sessionId).filter((id) => !live.has(id) && manager.externalAttention(id) !== null);
     const list: SessionListItem[] = transcripts.slice(0, limit).map((t) => {
       const s = live.get(t.sessionId);
       live.delete(t.sessionId);
@@ -150,7 +152,7 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
       if (s.isNew) list.unshift(item);
       else list.push(item);
     }
-    res.json({ sessions: list, hasMore });
+    res.json({ sessions: list, hasMore, waiting });
   });
 
   /**

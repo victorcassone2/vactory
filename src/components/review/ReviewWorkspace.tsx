@@ -3,18 +3,21 @@
  * request. The list groups work by phase; the main column is the change itself (as git shows it);
  * the panel holds what the person does with it.
  */
-import { GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw, TriangleAlert } from 'lucide-react';
+import { GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { inReview, PHASE_LABEL, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
-import { loadWork, openMonitor, openTicket, selectWorkItem, showList, toast, useStore } from '../../lib/store';
+import { loadWork, openMonitor, selectWorkItem, showList, toast, useStore } from '../../lib/store';
 import { LETTER, LoadedDiff } from '../DiffView';
+import { DoneGroup } from '../DoneGroup';
 import { ListPane } from '../Sidebar';
+import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
 import { ReviewPanel } from './ReviewPanel';
+import { UncommittedFiles } from './UncommittedFiles';
 import { WaitingCard } from './WaitingCard';
 
 /** The change of the selected item, read again when the code may have changed: a session's turn ended, the work moved, or a pull request was made (the branch may be renamed). */
@@ -66,7 +69,7 @@ export function ReviewWorkspace() {
           <ReviewMain key={item.id} item={item} changes={changes} reload={reload} />
         )}
       </main>
-      {item ? <ReviewPanel key={item.id} item={item} changes={changes} /> : null}
+      {item ? <ReviewPanel key={item.id} item={item} changes={changes} reload={reload} /> : null}
     </div>
   );
 }
@@ -86,10 +89,9 @@ function ReviewIntro() {
  * Work still in Work, or closed straight from it, is in Sessions: only the person moves work here. Work
  * with an open pull request is in Monitor; Review links there.
  */
-const GROUPS: { key: string; label: string; has: (i: WorkItemListed) => boolean; max?: number }[] = [
+const GROUPS: { key: string; label: string; has: (i: WorkItemListed) => boolean }[] = [
   { key: 'review', label: 'In review', has: (i) => i.phase === 'review' && !i.waiting },
   { key: 'waiting', label: 'Waiting for confirmation', has: (i) => !!i.waiting },
-  { key: 'done', label: 'Done', has: (i) => i.phase === 'done' && inReview(i), max: 10 },
 ];
 
 function ReviewList() {
@@ -97,6 +99,7 @@ function ReviewList() {
   const selected = useStore((s) => s.work.selected);
   const error = useStore((s) => s.work.error);
   const prs = items.filter((i) => i.phase === 'pr').length;
+  const done = items.filter((i) => i.phase === 'done' && inReview(i)).slice(0, 10);
   return (
     <>
       {error ? <p className="sidebar-note form-error">{error}</p> : null}
@@ -107,7 +110,7 @@ function ReviewList() {
       ) : null}
       {items.some((i) => i.phase === 'review' && !i.waiting) ? null : <p className="sidebar-note">Nothing in review. Start Review in a session brings its work here.</p>}
       {GROUPS.map((g) => {
-        const list = items.filter(g.has).slice(0, g.max);
+        const list = items.filter(g.has);
         if (!list.length) return null;
         return (
           <section key={g.key}>
@@ -118,6 +121,11 @@ function ReviewList() {
           </section>
         );
       })}
+      <DoneGroup count={done.length}>
+        {done.map((i) => (
+          <WorkRow key={i.id} item={i} active={i.id === selected} />
+        ))}
+      </DoneGroup>
     </>
   );
 }
@@ -151,7 +159,7 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
   const [fetching, setFetching] = useState(false);
   const git = changes?.git;
   const base = git?.baseRef?.replace(/^origin\//, '');
-  const diffUrl = (path: string, uncommitted = false) => `/projects/${projectId}/work/${item.id}/diff?path=${encodeURIComponent(path)}${uncommitted ? '&uncommitted=1' : ''}`;
+  const diffUrl = (path: string) => `/projects/${projectId}/work/${item.id}/diff?path=${encodeURIComponent(path)}`;
   const totals = useMemo(() => (changes?.files ?? []).reduce((t, f) => ({ add: t.add + (f.additions ?? 0), del: t.del + (f.deletions ?? 0) }), { add: 0, del: 0 }), [changes]);
 
   async function updateBase() {
@@ -181,11 +189,7 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
         </div>
         <h1 className="ticket-title">{item.title || 'Untitled work'}</h1>
         <div className="review-meta">
-          {item.ticket ? (
-            <button className="ticket-chip" onClick={() => openTicket(item.ticket!.identifier)} title="Open the ticket">
-              {item.ticket.identifier}
-            </button>
-          ) : null}
+          {item.ticket ? <TicketButton ticket={item.ticket} /> : null}
           <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
           {git?.branch ? (
             <span className="review-branches">
@@ -225,20 +229,8 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
         ) : null}
 
         {git?.uncommitted.length ? (
-          <section className="card review-uncommitted">
-            <h3>
-              <TriangleAlert size={14} /> Uncommitted · {git.uncommitted.length}
-            </h3>
-            <p className="small">Not in the pull request until they are committed.</p>
-            {git.uncommitted.map((f) => (
-              <div key={f.path}>
-                <button className="file-line" onClick={() => setOpen(open === `u:${f.path}` ? null : `u:${f.path}`)}>
-                  <span className={`st ${LETTER[f.status] ?? ''}`}>{LETTER[f.status] ?? '·'}</span>
-                  <span className="p">{f.path}</span>
-                </button>
-                {open === `u:${f.path}` ? <LoadedDiff url={diffUrl(f.path, true)} /> : null}
-              </div>
-            ))}
+          <section className="card">
+            <UncommittedFiles key={item.id} item={item} git={git} reload={reload} />
           </section>
         ) : null}
 
