@@ -7,7 +7,7 @@
  * stay alive between turns.
  */
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { ServerMessage } from '../shared/api';
 import { attachmentMeta, type Attachment } from '../shared/attachments';
@@ -28,7 +28,7 @@ import {
 } from '../shared/session';
 import { ALLOWED_PERMISSION_MODES, type ClaudeCodeAdapter, type ClaudeCodeProcess, type PermissionMode } from './claude/adapter';
 import { findForeignProcess, type ForeignProcess } from './claude/liveSessions';
-import { findTranscript, readHistory, SESSION_ID_RE, summarize } from './claude/transcripts';
+import { findTranscript, lastReplyText, readHistory, SESSION_ID_RE, summarize } from './claude/transcripts';
 import { badRequest, conflict, forbidden, notFound } from './errors';
 import { checkoutListed, forgetCheckouts, projectCheckouts } from './git';
 import type { Malformed } from './jsonlSource';
@@ -72,6 +72,12 @@ export interface ManagerOptions {
   defaultPermissionMode?: () => PermissionMode | undefined;
   /** Claude finished writing a text in a session, just now: never when a conversation is read again. */
   onReply?: (project: Project, sessionId: string, messageId: string, text: string) => void;
+  /**
+   * Before a session starts or resumes in a worktree: the folders to add (--add-dir) so it has every
+   * skill, command and agent of the project's folder (skill-tiers S-I1). `creating`: Claude Code makes
+   * the worktree with this start.
+   */
+  checkoutDirs?: (project: Project, checkout: string, creating: boolean) => Promise<string[]>;
 }
 
 export class SessionManager {
@@ -206,7 +212,8 @@ export class SessionManager {
       const sessionId = entry.state.sessionId;
       // Ground truth for create-vs-resume is the transcript on disk, wherever Claude Code stored it
       // (a worktree session's is under the worktree's folder), not what we think happened.
-      const resume = (await this.findTranscript(entry.project, sessionId)) !== null;
+      const found = await this.findTranscript(entry.project, sessionId);
+      const resume = found !== null;
       if (resume) {
         const foreign = await (this.opts.findForeign ?? findForeignProcess)(sessionId, this.ownPids());
         if (foreign) {
@@ -231,6 +238,9 @@ export class SessionManager {
           this.emitViz(entry, { componentId: 'session-busy', type: 'abnormality', operation: 'update', evidence: 'observed', payload: { resolved: true } });
         }
       }
+      // A resumed session returns to the folder its transcript is in; a new one works where it was created for.
+      const checkout = found?.cwd ?? (entry.worktree ? worktreePath(entry.project.path, entry.worktree) : entry.project.path);
+      const addDirs = checkout !== entry.project.path ? await this.opts.checkoutDirs?.(entry.project, checkout, !resume && !!entry.worktree) : undefined;
       // The adapter may emit synchronously from start(), before it returns.
       const handle: { proc?: ClaudeCodeProcess } = {};
       handle.proc = this.adapter.start(
@@ -241,6 +251,7 @@ export class SessionManager {
           // A mode chosen for this session wins; otherwise Vactory's preference; otherwise Claude Code decides.
           permissionMode: entry.permissionMode ?? this.opts.defaultPermissionMode?.(),
           worktree: entry.worktree,
+          ...(addDirs?.length ? { addDirs } : {}),
           env: { FACTORY_SESSION_ID: sessionId, FACTORY_EVENTS_FILE: join(this.opts.eventsDir, `${sessionId}.jsonl`) },
         },
         (ev) => this.onProcessEvent(entry, handle, ev),
@@ -383,6 +394,22 @@ export class SessionManager {
     if (!e) return { finished: false };
     const text = [...e.state.items].reverse().find((i): i is Extract<Item, { kind: 'text' }> => i.kind === 'text' && !i.streaming)?.text;
     return { text, finished: !isWorking(deriveStatus(e.state)) && !!text };
+  }
+
+  /**
+   * When a session last did something, without opening it: now while it works or waits for the person,
+   * else when its transcript last changed or its last turn ended. With `reply`, also Claude's last reply,
+   * or its question while it waits. null when it is another project's, or has not run.
+   */
+  async activity(project: Project, sessionId: string, reply = false): Promise<{ at: number; reply?: string } | null> {
+    const e = this.entries.get(sessionId);
+    if (e && e.project.id !== project.id) return null;
+    const found = await this.findTranscript(project, sessionId, false);
+    const written = found ? await stat(found.path).then((s) => s.mtimeMs, () => 0) : 0;
+    if (!e) return found ? { at: written, ...(reply ? { reply: await lastReplyText(found.path).catch(() => undefined) } : {}) } : null;
+    const ended = e.state.lastTurn ? Date.parse(e.state.lastTurn.ts) || 0 : 0;
+    const at = isWorking(deriveStatus(e.state)) ? Date.now() : Math.max(written, ended);
+    return at ? { at, ...(reply ? { reply: replyOf(e.state) } : {}) } : null;
   }
 
   /** A session's title: the live one Vactory holds, else the one its transcript gives. */
@@ -545,6 +572,19 @@ export class SessionManager {
     return null;
   }
 
+  /**
+   * After the project folder's skills changed: the running sessions in worktrees get their links
+   * updated. Skills are picked up while a session runs; commands and agents with its next start.
+   */
+  async refreshCheckoutDirs(project: Project): Promise<void> {
+    const checkouts = new Set<string>();
+    for (const e of this.entries.values()) {
+      const checkout = e.state.info?.cwd ?? e.checkout;
+      if (e.project.id === project.id && e.proc && checkout && checkout !== project.path) checkouts.add(checkout);
+    }
+    for (const c of checkouts) await this.opts.checkoutDirs?.(project, c, false);
+  }
+
   /** Session states currently in memory for a project: the execution evidence Vactory has seen. */
   projectStates(projectId: string): SessionState[] {
     return [...this.entries.values()].filter((e) => e.project.id === projectId).map((e) => e.state);
@@ -561,4 +601,13 @@ export class SessionManager {
   async shutdown() {
     await Promise.all([...this.entries.values()].map((e) => e.proc?.stop()));
   }
+}
+
+/** What Claude said last: its pending question or request, else its last finished reply. */
+function replyOf(state: SessionState): string | undefined {
+  const items = [...state.items].reverse();
+  const waiting = items.find((i) => (i.kind === 'question' || i.kind === 'permission') && i.status === 'pending');
+  if (waiting?.kind === 'question') return waiting.questions[0]?.question;
+  if (waiting?.kind === 'permission') return waiting.description ?? `Asks to use ${waiting.toolName}`;
+  return items.find((i): i is Extract<Item, { kind: 'text' }> => i.kind === 'text' && !i.streaming)?.text;
 }

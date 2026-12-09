@@ -56,7 +56,72 @@ export interface TicketDetail extends TicketSummary {
   cycle: { number: number; name: string | null } | null;
   parent: { identifier: string; title: string } | null;
   children: { identifier: string; title: string; state: TicketState }[];
-  comments: { id: string; body: string; author: string | null; createdAt: string }[];
+  /** Linear's comments, oldest first: threads' first comments, their replies and inline comments, in one list (commentThreads groups them). */
+  comments: TicketComment[];
+  /** Linear has older comments than these. */
+  moreComments?: true;
+}
+
+/** Who wrote a comment: a person in Linear (`id`), someone through an integration (`via`, e.g. "slack"), or a bot. */
+export interface TicketCommentAuthor {
+  name: string;
+  /** The Linear user's id: the page compares it with the viewer's to say "you". */
+  id?: string;
+  bot?: true;
+  via?: string;
+}
+
+export interface TicketComment {
+  id: string;
+  body: string;
+  createdAt: string;
+  /** When its author last edited it. */
+  editedAt?: string;
+  /** The comment in Linear. */
+  url?: string;
+  author: TicketCommentAuthor;
+  /** The thread's first comment, for a reply. Replies are one level deep in Linear. */
+  parentId?: string;
+  /** The text of the description an inline comment is about. */
+  quotedText?: string;
+  /** When the thread was resolved (set on its first comment). */
+  resolvedAt?: string;
+}
+
+/** A thread: its first comment and the replies. `orphan`: the first comment is older than those Linear returned. */
+export interface TicketCommentThread {
+  root: TicketComment;
+  replies: TicketComment[];
+  orphan?: true;
+}
+
+/**
+ * The comments as Linear's threads, each in the order it was written, threads by when they started.
+ * Every comment is in exactly one thread: a reply whose first comment is missing starts one of its own.
+ */
+export function commentThreads(comments: TicketComment[]): TicketCommentThread[] {
+  const byDate = [...comments].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const roots = new Map<string, TicketCommentThread>();
+  for (const c of byDate) if (!c.parentId) roots.set(c.id, { root: c, replies: [] });
+  const orphans = new Map<string, TicketCommentThread>();
+  for (const c of byDate) {
+    if (!c.parentId) continue;
+    const thread = roots.get(c.parentId) ?? orphans.get(c.parentId);
+    if (thread) thread.replies.push(c);
+    else orphans.set(c.parentId, { root: c, replies: [], orphan: true });
+  }
+  return [...roots.values(), ...orphans.values()].sort((a, b) => a.root.createdAt.localeCompare(b.root.createdAt));
+}
+
+/** The session of a ticket that did something last, for the top of its page. */
+export interface LatestTicketSession {
+  sessionId: string;
+  purpose: TicketSessionPurpose;
+  skill?: string;
+  /** When it last did something; now while it works or waits for the person. */
+  lastActivity: string;
+  /** The start of Claude's last reply, or its question while it waits for an answer. */
+  excerpt?: string;
 }
 
 export type TicketScope = 'mine' | 'unassigned';

@@ -1,7 +1,7 @@
 /**
- * Review and Monitor share which work is selected. Choosing either in the navigation shows only work that is
- * there now: work that moved on is shown where it is, and done work only when asked for. Monitor's link to the change and checks is the one
- * way to see work with an open pull request in Review.
+ * Tickets, Review and Monitor are index pages. Choosing one in the navigation shows the list, whatever was
+ * open there before; merged pull requests are in Monitor's only when asked for. A link to a piece of work opens it where the
+ * link says, e.g. Monitor's to the change and checks, the one way to see work with an open pull request in Review.
  */
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { WorkItemListed } from '../shared/work';
@@ -21,12 +21,6 @@ const items = {
   merged: item('merged', { phase: 'done', pr: pr('merged'), history: [...moved('work', 'review', 'pr'), { phase: 'done', at, by: 'github' }] }),
   working: item('working', { phase: 'work', history: moved('work') }),
 };
-/** What is shown after choosing `list` in the navigation with `id` selected. */
-const choose = (list: 'review' | 'monitor', id: string) => {
-  store.setState((s) => ({ work: { ...s.work, selected: id } }));
-  store.showList(list);
-  return store.getState().work.selected;
-};
 let hash = '';
 
 beforeAll(async () => {
@@ -34,30 +28,38 @@ beforeAll(async () => {
   g.document ??= { querySelector: () => null, addEventListener: () => {}, visibilityState: 'visible', title: '' };
   g.localStorage ??= { getItem: () => null, setItem: () => {} };
   g.location ??= { pathname: '/', hash: '' };
-  g.history ??= { replaceState: (_: unknown, __: string, h: string) => void (hash = h) };
+  const write = (_: unknown, __: string, h: string) => void (hash = h);
+  g.history ??= { replaceState: write, pushState: write };
   store = await import('../src/lib/store');
 });
 beforeEach(() => store.setState((s) => ({ projectId: 'p', workspace: 'work', workList: 'sessions', work: { ...s.work, items: Object.values(items), loaded: true, selected: null } })));
 
-describe('the selected work, when Review or Monitor is chosen', () => {
-  it('Review keeps work in review, and lets go of work that is in Monitor, done or back in Work', () => {
-    for (const id of ['reviewing', 'waiting', 'backInReview']) expect(choose('review', id)).toBe(id);
-    for (const id of ['open', 'merged', 'working']) expect(choose('review', id)).toBeNull();
-    expect(hash).toBe('#work/p/review');
+describe('what is shown when Tickets, Review or Monitor is chosen', () => {
+  it('is the list, not the work or ticket that was open', () => {
+    for (const [list, id] of [['review', 'reviewing'], ['monitor', 'open']] as const) {
+      store.showList(list);
+      store.selectWorkItem(id);
+      expect(hash).toBe(`#work/p/${list}/${id}`);
+      store.showList(list);
+      expect(store.getState().work.selected).toBeNull();
+      expect(hash).toBe(`#work/p/${list}`);
+    }
+    for (const open of [() => store.openTicket('ENG-1'), store.showDrafts]) {
+      open();
+      expect(hash).toMatch(/^#work\/p\/tickets\/(ENG-1|drafts)$/);
+      store.showList('tickets');
+      expect(store.getState().tickets).toMatchObject({ selected: null, drafts: false });
+      expect(hash).toBe('#work/p/tickets');
+    }
   });
 
-  it('Monitor keeps open pull requests, and lets go of merged ones and work that is in Review', () => {
-    expect(choose('monitor', 'open')).toBe('open');
-    for (const id of ['merged', 'reviewing', 'waiting', 'backInReview', 'working']) expect(choose('monitor', id)).toBeNull();
-  });
-
-  it('finished work is hidden again each time a list is opened', () => {
-    store.showList('review');
-    store.setShowDone(true);
-    store.selectWorkItem('merged');
-    expect(store.getState().work).toMatchObject({ showDone: true, selected: 'merged' });
+  it('merged pull requests are hidden again each time one is chosen', () => {
     store.showList('monitor');
-    expect(store.getState().work).toMatchObject({ showDone: false, selected: null });
+    store.setShowMerged(true);
+    store.selectWorkItem('merged');
+    expect(store.getState().work).toMatchObject({ showMerged: true, selected: 'merged' });
+    store.showList('monitor');
+    expect(store.getState().work).toMatchObject({ showMerged: false, selected: null });
   });
 
   it('done work opens from a link to it, e.g. in the Overview’s activity', () => {

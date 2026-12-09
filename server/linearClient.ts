@@ -5,7 +5,21 @@
  * only to api.linear.app and uploads.linear.app, and never to the browser.
  */
 import type { ImageType } from '../shared/attachments';
-import { FINISHED_TYPES, IDENTIFIER_RE, LINEAR_UPLOAD_PREFIX, TO_DO_NAMES, type LinearConnection, type TicketDetail, type TicketList, type TicketScope, type TicketState, type TicketSummary, type TicketTeam } from '../shared/tickets';
+import {
+  FINISHED_TYPES,
+  IDENTIFIER_RE,
+  LINEAR_UPLOAD_PREFIX,
+  TO_DO_NAMES,
+  type LinearConnection,
+  type TicketComment,
+  type TicketCommentAuthor,
+  type TicketDetail,
+  type TicketList,
+  type TicketScope,
+  type TicketState,
+  type TicketSummary,
+  type TicketTeam,
+} from '../shared/tickets';
 import { sniffImage } from './attachments';
 import { badRequest, conflict, forbidden, HttpError, notFound } from './errors';
 import type { SecretStore } from './secrets';
@@ -25,7 +39,9 @@ export const LINEAR_KEY_RE = /^[A-Za-z0-9_-]{20,256}$/;
 
 const STATE = 'state { id name type color }';
 const SUMMARY = `id identifier title url priority priorityLabel updatedAt createdAt creator { id } ${STATE} assignee { id name } team { key name } project { name } labels(first: 20) { nodes { name color } }`;
-const DETAIL = `${SUMMARY} description branchName creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } comments(first: 100) { nodes { id body createdAt user { name } } }`;
+/** Linear returns the newest first with `first`, so the ones a long discussion leaves out are its oldest. */
+const COMMENTS = 'comments(first: 250) { nodes { id body createdAt editedAt url quotedText resolvedAt parent { id } user { id name } externalUser { name displayName } botActor { name subType } } pageInfo { hasNextPage } }';
+const DETAIL = `${SUMMARY} description branchName creator { name } estimate dueDate cycle { number name } parent { identifier title } children(first: 50) { nodes { identifier title ${STATE} } } ${COMMENTS}`;
 
 /** Every request Vactory makes to Linear. Exported so a test can check them against Linear's schema. */
 export const DOCUMENTS = {
@@ -37,6 +53,7 @@ export const DOCUMENTS = {
   issue: `query VactoryTicket($id: String!) { issue(id: $id) { ${DETAIL} } }`,
   update: `mutation VactoryUpdateTicket($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${DETAIL} } } }`,
   create: `mutation VactoryCreateTicket($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${DETAIL} } } }`,
+  comment: 'mutation VactoryComment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }',
   upload: 'mutation VactoryUpload($contentType: String!, $filename: String!, $size: Int!) { fileUpload(contentType: $contentType, filename: $filename, size: $size) { success uploadFile { uploadUrl assetUrl headers { key value } } } }',
 };
 
@@ -82,7 +99,44 @@ interface RawIssue {
   cycle?: { number: number; name: string | null } | null;
   parent?: { identifier: string; title: string } | null;
   children?: { nodes: TicketDetail['children'] };
-  comments?: { nodes: { id: string; body: string; createdAt: string; user: { name: string } | null }[] };
+  comments?: { nodes: RawComment[]; pageInfo?: { hasNextPage: boolean } };
+}
+
+interface RawComment {
+  id: string;
+  body: string;
+  createdAt: string;
+  editedAt?: string | null;
+  url?: string | null;
+  quotedText?: string | null;
+  resolvedAt?: string | null;
+  parent?: { id: string } | null;
+  user?: { id: string; name: string } | null;
+  externalUser?: { name: string; displayName?: string | null } | null;
+  botActor?: { name?: string | null; subType?: string | null } | null;
+}
+
+/** A person in Linear; else someone writing through an integration (Slack); else the bot credited; else nobody recorded (a deleted account). */
+function commentAuthor(c: RawComment): TicketCommentAuthor {
+  if (c.user) return { name: c.user.name, id: c.user.id };
+  const via = c.botActor?.subType ?? undefined;
+  if (c.externalUser) return { name: c.externalUser.displayName || c.externalUser.name, ...(via ? { via } : {}) };
+  if (c.botActor) return { name: c.botActor.name || via || 'A bot', bot: true };
+  return { name: 'Someone' };
+}
+
+function toComment(c: RawComment): TicketComment {
+  return {
+    id: c.id,
+    body: c.body,
+    createdAt: c.createdAt,
+    ...(c.editedAt ? { editedAt: c.editedAt } : {}),
+    ...(c.url ? { url: c.url } : {}),
+    author: commentAuthor(c),
+    ...(c.parent ? { parentId: c.parent.id } : {}),
+    ...(c.quotedText ? { quotedText: c.quotedText } : {}),
+    ...(c.resolvedAt ? { resolvedAt: c.resolvedAt } : {}),
+  };
 }
 
 function summary(i: RawIssue): TicketSummary {
@@ -115,7 +169,8 @@ function detail(i: RawIssue): TicketDetail {
     cycle: i.cycle ? { number: i.cycle.number, name: i.cycle.name ?? null } : null,
     parent: i.parent ? { identifier: i.parent.identifier, title: i.parent.title } : null,
     children: i.children?.nodes ?? [],
-    comments: (i.comments?.nodes ?? []).map((c) => ({ id: c.id, body: c.body, author: c.user?.name ?? null, createdAt: c.createdAt })).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    comments: (i.comments?.nodes ?? []).map(toComment).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    ...(i.comments?.pageInfo?.hasNextPage ? { moreComments: true as const } : {}),
   };
 }
 
@@ -134,6 +189,7 @@ export class LinearClient {
   private conn: { at: number; value: LinearConnection } | null = null;
   private teamStates = new Map<string, { at: number; value: TicketState[] }>();
   private creating = new Map<string, Promise<{ ticket: TicketDetail; existed: boolean }>>();
+  private commenting = new Map<string, Promise<TicketDetail>>();
   /** Told of every ticket read or saved, before the caller gets it: Vactory's copies of a title follow it (T7). */
   onRead?: (tickets: Pick<TicketSummary, 'id' | 'title'>[]) => Promise<void>;
 
@@ -370,6 +426,41 @@ export class LinearClient {
     if (current.title === title) return current;
     if (!sameText(current.title, base)) throw conflict('The title changed in Linear since you started editing.');
     return this.update(current.id, { title });
+  }
+
+  /**
+   * Posts a comment, or a reply to the thread whose first comment is `parentId`, at most once per `id`
+   * (I2): two requests at the same moment share one, a comment the ticket already has is not posted
+   * again, and when posting fails in any way the ticket is read again, since an answer can get lost
+   * after Linear made the comment. Returns the ticket as it is then.
+   */
+  addComment(idOrKey: string, input: { id: string; body: string; parentId?: string }): Promise<TicketDetail> {
+    const running = this.commenting.get(input.id);
+    if (running) return running;
+    const p = this.commentOnce(idOrKey, input).finally(() => this.commenting.delete(input.id));
+    this.commenting.set(input.id, p);
+    return p;
+  }
+
+  private async commentOnce(idOrKey: string, { id, body, parentId }: { id: string; body: string; parentId?: string }): Promise<TicketDetail> {
+    const ticket = await this.issue(idOrKey);
+    const has = (t: TicketDetail) => t.comments.some((c) => c.id === id);
+    if (has(ticket)) return ticket;
+    // Replies are one level deep: the parent is a thread's first comment, never a reply (I4).
+    const threads = new Set(ticket.comments.map((c) => c.parentId ?? c.id));
+    if (parentId && !threads.has(parentId)) throw badRequest('That thread is not on this ticket.');
+    try {
+      const d = await this.gql<{ commentCreate: { success: boolean } }>(DOCUMENTS.comment, { input: { id, issueId: ticket.id, body, ...(parentId ? { parentId } : {}) } });
+      if (!d.commentCreate.success) throw new HttpError(502, 'Linear did not post the comment.');
+    } catch (err) {
+      if (err instanceof LinearRejected) throw err;
+      const after = await this.issue(ticket.id).catch(() => {
+        throw new HttpError(502, `${(err as Error).message} Vactory could not check whether the comment was posted. You can try again: it will not be posted twice.`);
+      });
+      if (has(after)) return after;
+      throw err;
+    }
+    return this.issue(ticket.id);
   }
 
   /** Takes an unassigned ticket. A ticket someone else holds is never taken from them. */

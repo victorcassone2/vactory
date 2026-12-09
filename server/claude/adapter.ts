@@ -39,6 +39,8 @@ export interface StartOptions {
   forkFrom?: string;
   /** Start without MCP servers: the turn has no tool that reaches Linear or another service, whatever the person's permission rules allow (T1). */
   noMcp?: boolean;
+  /** Absolute folders passed with --add-dir: in a worktree, the links to the project folder's skills it lacks (skill-tiers §6.2). */
+  addDirs?: string[];
 }
 
 /** Read-only control requests that report Claude Code's effective configuration. */

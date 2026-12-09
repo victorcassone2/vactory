@@ -31,6 +31,7 @@ function item(id: string, over: Partial<WorkItemListed> = {}): WorkItemListed {
     ...over,
   };
 }
+const prOf = (state: 'merged' | 'closed') => ({ title: 'x', body: '', base: 'main', branch: 'b', draft: false, url: 'https://x/pull/7', number: 7, state });
 function comment(id: string, author: string, minutesAgo: number, over: Partial<PrComment> = {}): PrComment {
   return { id, kind: 'comment', author, bot: false, you: false, createdAt: ago(minutesAgo), url: `https://x/${id}`, body: 'text', ...over };
 }
@@ -127,8 +128,10 @@ describe('the board', () => {
         item('never', { checkoutExists: false }),
         item('r', { phase: 'review' }),
         item('p', { phase: 'pr' }),
-        item('d1', { phase: 'done', history: [{ phase: 'done', at: ago(60), by: 'github' }] }),
-        item('d2', { phase: 'done', history: [{ phase: 'done', at: ago(60 * 24 * 8), by: 'github' }] }),
+        item('merged', { phase: 'done', pr: prOf('merged'), history: [{ phase: 'done', at: ago(60), by: 'github' }] }),
+        item('merged before', { phase: 'done', pr: prOf('merged'), history: [{ phase: 'done', at: ago(60 * 24 * 8), by: 'github' }] }),
+        item('closed, as its pull request', { phase: 'done', pr: prOf('closed'), history: [{ phase: 'review', at: ago(70), by: 'github' }, { phase: 'done', at: ago(60), by: 'you' }] }),
+        item('closed without one', { phase: 'done', history: [{ phase: 'review', at: ago(70), by: 'you' }, { phase: 'done', at: ago(60), by: 'you' }] }),
       ],
       [],
       NOW,
@@ -136,7 +139,7 @@ describe('the board', () => {
     expect(b.inWork.map((i) => i.id)).toEqual(['started']);
     expect(b.inReview.map((i) => i.id)).toEqual(['r']);
     expect(b.prs.map((i) => i.id)).toEqual(['p']);
-    expect(b.doneThisWeek.map((i) => i.id)).toEqual(['d1']);
+    expect(b.mergedThisWeek.map((i) => i.id)).toEqual(['merged']);
   });
 
   it('counts checks by the person’s verdict', () => {

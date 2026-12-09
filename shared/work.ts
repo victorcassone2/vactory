@@ -1,4 +1,6 @@
 import type { ChangedFile } from './api';
+import { htmlToText } from './htmlText';
+import type { Tier, TierKind } from './skills';
 
 /**
  * Work items: one piece of work in progress, from its first session to its pull request. A work item
@@ -129,6 +131,24 @@ export interface WorkItem {
   findings: Finding[];
   pr?: PullRequestInfo;
   monitor?: MonitorRecord;
+  /** A skill, command, agent, plugin or MCP server moving to or from Project (docs/plans/skill-tiers.md §6.3). */
+  skillChange?: SkillChange;
+}
+
+/** What a skill change's branch does, and what is left to do on this Mac once it is merged or abandoned. */
+export interface SkillChange {
+  /** The item's id on the Skills board when the change started. */
+  itemId: string;
+  kind: TierKind;
+  name: string;
+  from: Tier;
+  to: Tier;
+  /** A skill's, command's or agent's place in the project (".claude/skills/x"). */
+  rel?: string;
+  /** Personal → Project: whether the Personal copy stays when it is merged (T-D5). */
+  keepPersonal?: boolean;
+  /** When every step after the merge (or after it was abandoned) has run. */
+  settledAt?: string;
 }
 
 /** What Monitor keeps about a pull request's comments: when the person last looked, and which comments went where (M1). */
@@ -245,6 +265,18 @@ export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unp
   return { blocked: null, problems };
 }
 
+/**
+ * An entry with nothing to read: a review with no text and no decision (GitHub makes one for each reply on a
+ * line) or a comment that is only hidden markup, such as a bot's marker. An approval says something without text.
+ */
+export function saysNothing(c: Pick<PrComment, 'kind' | 'body' | 'review'>): boolean {
+  if (c.kind === 'thread' || (c.review && c.review.state !== 'COMMENTED' && c.review.state !== 'PENDING')) return false;
+  return !htmlToText(c.body).trim();
+}
+
+/** What a bot posts about the whole pull request rather than in answer to something: walkthroughs, review summaries, a copy of the ticket. Its own decision is not one. */
+export const isBotSummary = (c: Pick<PrComment, 'kind' | 'bot' | 'review'>) => c.bot && c.kind !== 'thread' && (!c.review || c.review.state === 'COMMENTED');
+
 /** New since the person last looked (`seenAt`; never looked: everything is new): written, or replied to, by someone else since then. */
 export function isNewComment(c: PrComment, seenAt: string | undefined): boolean {
   const others = [c, ...(c.thread?.replies ?? [])].filter((x) => !x.you);
@@ -287,11 +319,8 @@ export function inReview(item: Pick<WorkItem, 'phase' | 'history'>): boolean {
   return !(closedByYou(item) && item.history.at(-2)?.phase === 'work');
 }
 
-/**
- * Whether the work is in Review or in Monitor now. Its details can be opened there otherwise too: done work
- * from the end of either list, and work with an open pull request in Review, from Monitor.
- */
-export const isNowIn = (list: 'review' | 'monitor', item: Pick<WorkItem, 'phase'>) => item.phase === (list === 'review' ? 'review' : 'pr');
+/** Done because its pull request was merged, not closed by the person. */
+export const isMerged = (item: Pick<WorkItem, 'phase' | 'pr'>) => item.phase === 'done' && item.pr?.state === 'merged';
 
 const WORKING: WorkSessionRole[] = ['work', 'follow-up', 'monitor'];
 

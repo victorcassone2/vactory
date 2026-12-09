@@ -1,27 +1,26 @@
 /**
- * Monitor: the phase after the pull request. Its conversation comments, reviews and review threads,
+ * Monitor: the phase after the pull request. The index page lists the open ones, with what reviewers and
+ * checks say. Opened, a pull request shows its conversation comments, reviews and review threads,
  * as GitHub returned them (Observed · GitHub; Vactory keeps no copy), read when Monitor opens, on
  * Refresh and every 5 minutes. The person chooses comments and hands them, with their own notes, to a
  * session for this step (Address), or learns from them (Learn from these). Vactory posts no comments or
  * reviews; Push, Mark ready for review and Merge are its outward actions, each on the person's click.
  */
-import { Ellipsis, Flag, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
-import { useEffect, useState, type CSSProperties } from 'react';
-import { canCommit, isNewComment, PHASE_LABEL, type CommentUse, type PrActivity, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { Flag, GitPullRequest, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
+import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { canCommit, isBotSummary, isMerged, isNewComment, PHASE_LABEL, type PrActivity, type PrCheck, type PrComment, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
-import { addressComments, goToObservation, goToSession, hiddenAuthors, learnFromComments, loadMonitor, loadWork, markMonitorSeen, newComments, openReview, selectWorkItem, setAuthorHidden, toast, useStore } from '../../lib/store';
-import { DoneGroup } from '../DoneGroup';
-import { CreatedTickets } from '../NewTicket';
-import { htmlToText, Markdown } from '../Markdown';
+import { addressComments, hiddenAuthors, learnFromComments, loadMonitor, loadWork, markMonitorSeen, newComments, openReview, pollMonitor, mergedHref, setAuthorHidden, setShowMerged, showList, toast, useStore } from '../../lib/store';
 import { SessionLine } from '../SessionLine';
-import { ListPane } from '../Sidebar';
+import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexMore, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
 import { UncommittedFiles } from '../review/UncommittedFiles';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
+import { Discussion } from './Discussion';
 import { MergeCard, MergedCard } from './MergeCard';
 
 /** A pull request's review decision, as GitHub reports it. */
@@ -30,104 +29,202 @@ export const DECISION: Record<string, { label: string; tone: string }> = {
   CHANGES_REQUESTED: { label: 'Changes requested', tone: 'red' },
   REVIEW_REQUIRED: { label: 'Review required', tone: '' },
 };
-const REVIEW_STATE: Record<NonNullable<PrComment['review']>['state'], { label: string; tone: string }> = {
-  APPROVED: { label: 'Approved', tone: 'green' },
-  CHANGES_REQUESTED: { label: 'Changes requested', tone: 'red' },
-  COMMENTED: { label: 'Reviewed', tone: '' },
-  DISMISSED: { label: 'Dismissed', tone: '' },
-  PENDING: { label: 'Pending', tone: 'amber' },
-};
-
 export function MonitorWorkspace() {
   useClock();
   const items = useStore((s) => s.work.items);
-  const loaded = useStore((s) => s.work.loaded);
   const selected = useStore((s) => s.work.selected);
+  const opening = useStore((s) => !!s.work.selected && !s.work.loaded && !s.work.error);
   const item = items.find((i) => i.id === selected && i.pr?.url);
 
   useEffect(() => {
     void loadWork();
   }, []);
 
+  const list = useMonitorList();
+  const mergedPage = useStore((s) => s.work.mergedPage);
+  if (mergedPage && !item) return <MergedPage page={mergedPage} merged={list.merged} />;
+  if (!item) return opening ? <IndexOpening /> : <MonitorIndex list={list} />;
   return (
-    <div className={`layout ${item ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '340px' } as CSSProperties}>
-      <ListPane>
-        <MonitorList />
-      </ListPane>
-      {item ? (
-        <MonitorScreen key={item.id} item={item} />
-      ) : (
-        <main className="main">
-          {loaded ? (
-            <div className="empty">
-              <h2>Monitor</h2>
-              <p>Once a pull request is open, its review comments show up here: from people and from review bots. Choose comments to address them in a session, or to learn from them, and merge when it is ready. Vactory posts no comments to GitHub.</p>
-            </div>
-          ) : (
-            <div className="empty">
-              <LoaderCircle size={18} className="spin" />
-            </div>
-          )}
-        </main>
-      )}
+    <div className="layout page" style={{ '--inspector-width': '340px' } as CSSProperties}>
+      <MonitorScreen key={item.id} item={item} bar={<DetailBar list="monitor" ids={list.shown.map((i) => i.id)} id={item.id} />} />
     </div>
   );
 }
 
-// ------------------------------------------------------------------ the list
+// ------------------------------------------------------------------ the index
 
-function MonitorList() {
+/** Merged pull requests shown in Monitor's list when asked for; the rest are on pages of their own. */
+const LATEST = 10;
+const PAGE = 25;
+const mergedAt = (i: WorkItemListed) => i.history.at(-1)?.at ?? i.updatedAt;
+
+function useMonitorList() {
   const items = useStore((s) => s.work.items);
-  const selected = useStore((s) => s.work.selected);
-  const error = useStore((s) => s.work.error);
+  const showMerged = useStore((s) => s.work.showMerged);
   const open = items.filter((i) => i.phase === 'pr' && i.pr?.url);
-  const done = items.filter((i) => i.phase === 'done' && i.pr?.url).slice(0, 10);
+  // The most recently merged first.
+  const merged = items.filter(isMerged).sort((a, b) => mergedAt(b).localeCompare(mergedAt(a)));
+  const latest = merged.slice(0, LATEST);
+  return { open, merged, latest, showMerged, shown: showMerged ? [...open, ...latest] : open };
+}
+
+const COLUMNS = { id: 'Number', title: 'Pull request', ticket: 'Ticket', review: 'Review', checks: 'Checks', comments: 'Comments', time: 'Opened' };
+
+/** Every merged pull request, the most recent first, a page at a time. */
+function MergedPage({ page, merged }: { page: number; merged: WorkItemListed[] }) {
+  const pages = Math.max(1, Math.ceil(merged.length / PAGE));
+  const at = Math.min(page, pages);
+  const from = (at - 1) * PAGE;
+  const list = merged.slice(from, from + PAGE);
+  const newer = useStore((s) => mergedHref(s, at - 1));
+  const older = useStore((s) => mergedHref(s, at + 1));
   return (
-    <>
-      {error ? <p className="sidebar-note form-error">{error}</p> : null}
-      <section>
-        <p className="section-label">Open pull requests</p>
-        {open.length === 0 ? <p className="sidebar-note">None open. Create a pull request from Review; its review comments show up here.</p> : null}
-        {open.map((i) => (
-          <PrRow key={i.id} item={i} active={i.id === selected} />
-        ))}
-      </section>
-      <DoneGroup count={done.length}>
-        {done.map((i) => (
-          <PrRow key={i.id} item={i} active={i.id === selected} />
-        ))}
-      </DoneGroup>
-    </>
+    <IndexPage list="monitor" title="Merged" lead="Pull requests merged in this project, the most recent first">
+      {list.length ? (
+        <>
+          <IndexGroup name="Merged" columns={MERGED_COLUMNS}>
+            {list.map((i) => (
+              <PrRow key={i.id} item={i} into />
+            ))}
+          </IndexGroup>
+          {pages > 1 ? (
+            <nav className="index-pages" aria-label="Pages">
+              {at > 1 ? <a href={newer}>‹ Newer</a> : <span />}
+              <span className="small">
+                {from + 1}–{from + list.length} of {merged.length}
+              </span>
+              {at < pages ? <a href={older}>Older ›</a> : <span />}
+            </nav>
+          ) : null}
+        </>
+      ) : (
+        <IndexEmpty icon={GitPullRequest} title="Nothing merged yet">
+          <p>Pull requests merged from Monitor, or on GitHub, show up here.</p>
+        </IndexEmpty>
+      )}
+    </IndexPage>
   );
 }
 
-function PrRow({ item, active }: { item: WorkItemListed; active: boolean }) {
+const MERGED_COLUMNS = { id: 'Number', title: 'Pull request', ticket: 'Ticket', review: 'Into', checks: '', comments: '', time: 'Merged' };
+
+function MonitorIndex({ list: { open, merged, latest, showMerged } }: { list: ReturnType<typeof useMonitorList> }) {
+  const seeAll = useStore((s) => mergedHref(s));
+  const loaded = useStore((s) => s.work.loaded);
+  const error = useStore((s) => s.work.error);
+  const [reading, setReading] = useState(false);
+  const refresh = async () => {
+    setReading(true);
+    await Promise.all([loadWork(), pollMonitor()]);
+    setReading(false);
+  };
+  return (
+    <IndexPage
+      list="monitor"
+      lead="Open pull requests, and what their reviewers and checks say"
+      actions={
+        open.length ? (
+          <button className="icon-button" title="Read the pull requests from GitHub again" aria-label="Refresh the list" disabled={reading} onClick={() => void refresh()}>
+            <RefreshCw size={14} className={reading ? 'spin' : ''} />
+          </button>
+        ) : null
+      }
+    >
+      {error ? <p className="form-error">{error}</p> : null}
+      {!loaded ? (
+        error ? null : <IndexLoading />
+      ) : (
+        <>
+          {open.length ? (
+            <IndexGroup name="Open" columns={COLUMNS}>
+              {open.map((i) => (
+                <PrRow key={i.id} item={i} />
+              ))}
+            </IndexGroup>
+          ) : (
+            <IndexEmpty icon={GitPullRequest} title="No open pull requests">
+              <p>Create one from Review. Its review comments then show up here, from people and from bots: address them in a session, learn from them, and merge when it is ready.</p>
+              <button className="secondary bordered" onClick={() => showList('review')}>
+                Open Review
+              </button>
+            </IndexEmpty>
+          )}
+          {/* Out of sight until asked for, and again the next time Monitor is chosen. */}
+          {merged.length ? (
+            <section className="index-group" aria-label="Merged">
+              <IndexMore name="Merged" open={showMerged} toggle={() => setShowMerged(!showMerged)} />
+              {showMerged ? (
+                <div className="index-card">
+                  {latest.map((i) => (
+                    <PrRow key={i.id} item={i} />
+                  ))}
+                </div>
+              ) : null}
+              {showMerged && merged.length > latest.length ? (
+                <a className="link-button index-see-all" href={seeAll}>
+                  See all merged pull requests →
+                </a>
+              ) : null}
+            </section>
+          ) : null}
+        </>
+      )}
+    </IndexPage>
+  );
+}
+
+/** `into`: among merged ones only, where the outcome would say the same each time; the branch it went into instead. */
+function PrRow({ item, into = false }: { item: WorkItemListed; into?: boolean }) {
   const activity = useStore((s) => s.monitor.activity[item.id]);
   const error = useStore((s) => s.monitor.errors[item.id]);
   const fresh = useStore((s) => (item.phase === 'pr' ? newComments(s, item).length : 0));
-  const decision = activity?.pr.reviewDecision ? DECISION[activity.pr.reviewDecision] : undefined;
-  const detail =
-    item.phase === 'done'
-      ? item.pr?.state === 'closed'
-        ? 'Closed'
-        : 'Merged'
-      : error && !activity
-        ? 'Could not read it from GitHub'
-        : !activity
-          ? 'Reading…'
-          : [activity.pr.isDraft ? 'Draft' : null, decision?.label, fresh ? `${fresh} new` : null, `${activity.comments.length} comment${activity.comments.length === 1 ? '' : 's'}`].filter(Boolean).join(' · ');
+  const title = item.title || 'Untitled work';
+  // When it was opened; for a merged one, when that was. A pull request can go back to Review and return.
+  const at = item.history.findLast((h) => h.phase === item.phase)?.at ?? item.updatedAt;
   return (
-    <button className={`item ${active ? 'active' : ''}`} onClick={() => selectWorkItem(item.id)} title={item.title}>
-      <i className={`status-dot ${fresh ? 'blue' : 'gray'}`} aria-label={fresh ? 'New comments since you last looked' : undefined} />
-      <span>
-        <span className="item-title">
-          #{item.pr?.number} · {item.ticket ? `${item.ticket.identifier} · ` : ''}
-          {item.title || 'Untitled work'}
-        </span>
-        <small className="small">{detail}</small>
+    <IndexRow list="monitor" id={item.id} title={title}>
+      <span className="c-id">{item.pr?.number ? `#${item.pr.number}` : null}</span>
+      <span className="c-title">
+        {fresh ? <i className="status-dot blue" role="img" aria-label="New comments since you last looked" /> : null}
+        <b>{title}</b>
+        {activity?.unpushed && item.phase === 'pr' ? <span className="index-chip amber">{activity.unpushed} not pushed</span> : null}
       </span>
-    </button>
+      <span className="c-ticket">{item.ticket?.identifier}</span>
+      {item.phase === 'done' ? (
+        <span className="c-outcome">{into ? item.pr?.base : 'Merged'}</span>
+      ) : !activity ? (
+        <span className="c-outcome">{error ? 'Could not read it from GitHub' : 'Reading from GitHub…'}</span>
+      ) : (
+        <>
+          <span className="c-review">
+            <Decision pr={activity.pr} />
+          </span>
+          <span className="c-checks">
+            <CheckSummary checks={activity.merge.checks} />
+          </span>
+          <span className="c-comments">
+            {activity.comments.length || null}
+            {fresh ? <span className="ov-blue">{fresh} new</span> : null}
+          </span>
+        </>
+      )}
+      <span className="c-time">{relativeTime(Date.parse(at))}</span>
+    </IndexRow>
   );
+}
+
+function Decision({ pr }: { pr: PrActivity['pr'] }) {
+  if (pr.isDraft) return <>Draft</>;
+  const d = pr.reviewDecision ? DECISION[pr.reviewDecision] : undefined;
+  return d ? <span className={d.tone ? `ov-${d.tone}` : ''}>{d.label}</span> : null;
+}
+
+/** The worst of the checks on the latest commit: what failed, else what still runs, else that they passed. */
+function CheckSummary({ checks }: { checks: PrCheck[] }) {
+  const n = (state: PrCheck['state']) => checks.filter((c) => c.state === state).length;
+  if (n('failed')) return <span className="ov-red">✗ {n('failed')} failed</span>;
+  if (n('running')) return <span>○ {n('running')} running</span>;
+  return n('passed') ? <span className="ov-green">✓ Passed</span> : null;
 }
 
 // ------------------------------------------------------------------ one pull request
@@ -149,7 +246,7 @@ function useWorkGit(item: WorkItemListed) {
   return [git, () => setN((x) => x + 1)] as const;
 }
 
-function MonitorScreen({ item }: { item: WorkItemListed }) {
+function MonitorScreen({ item, bar }: { item: WorkItemListed; bar: ReactNode }) {
   const activity = useStore((s) => s.monitor.activity[item.id]);
   const error = useStore((s) => s.monitor.errors[item.id]);
   const turns = useStore((s) => item.sessions.map((x) => s.statuses[x.sessionId]?.turnEndedAt ?? '').join('|'));
@@ -169,6 +266,7 @@ function MonitorScreen({ item }: { item: WorkItemListed }) {
   return (
     <>
       <main className="main">
+        {bar}
         <MonitorMain item={item} activity={activity} error={error} seenBefore={seenBefore} chosen={chosen} setChosen={setChosen} />
       </main>
       <MonitorPanel item={item} activity={activity} chosen={chosen} setChosen={setChosen} />
@@ -190,18 +288,26 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
     setRefreshing(false);
   }
 
+  const [summariesShown, setSummariesShown] = useState(false);
   const shown = (activity?.comments ?? []).filter((c) => !hidden.includes(c.author));
   const isNew = (c: PrComment) => isNewComment(c, seenBefore);
-  const groups: { label: string; list: PrComment[] }[] = [
-    { label: 'Unresolved threads', list: shown.filter((c) => c.thread && !c.thread.resolved) },
-    { label: 'Reviews', list: shown.filter((c) => c.kind === 'review') },
-    { label: 'Conversation', list: shown.filter((c) => c.kind === 'comment') },
+  const isNewMessage = (m: { you: boolean; createdAt: string }) => !m.you && (!seenBefore || Date.parse(m.createdAt) > Date.parse(seenBefore));
+  // The discussion first; what bots say about the whole pull request last, folded.
+  const said = shown.filter((c) => !isBotSummary(c));
+  const unresolved = said.filter((c) => c.thread && !c.thread.resolved);
+  const groups: { label: string; list: PrComment[]; folded?: true }[] = [
+    { label: 'Unresolved', list: unresolved },
+    { label: 'Comments', list: said.filter((c) => !c.thread) },
+    { label: 'Resolved', list: said.filter((c) => c.thread?.resolved), folded: true },
   ];
-  const resolved = shown.filter((c) => c.thread?.resolved);
+  const summaries = shown.filter(isBotSummary);
   const hiddenCounts = hidden.map((a) => [a, (activity?.comments ?? []).filter((c) => c.author === a).length] as const).filter(([, n]) => n > 0);
   const add = (ids: string[]) => setChosen([...new Set([...chosen, ...ids])]);
-  const unresolvedIds = groups[0].list.map((c) => c.id);
+  const unresolvedIds = unresolved.map((c) => c.id);
   const newIds = shown.filter(isNew).map((c) => c.id);
+  const card = (c: PrComment, folded = false) => (
+    <Discussion key={c.id} c={c} item={item} isNew={isNewMessage} startFolded={folded} checked={chosen.includes(c.id)} onCheck={(on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id))} />
+  );
 
   return (
     <div className="system-scroll">
@@ -268,23 +374,17 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
         {activity && !shown.length ? <p className="small">No comments{hiddenCounts.length ? ' from authors you have not hidden' : ''} yet.</p> : null}
         {groups.map((g) =>
           g.list.length ? (
-            <section key={g.label} className="monitor-group">
-              <p className="section-label">
-                {g.label} · {g.list.length}
-              </p>
-              {g.list.map((c) => (
-                <CommentCard key={c.id} c={c} item={item} isNew={isNew(c)} checked={chosen.includes(c.id)} onCheck={(on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id))} />
-              ))}
+            <section key={g.label} className="discussion-group" aria-label={g.label}>
+              <h2 className="index-group-head">{g.label}</h2>
+              {g.list.map((c) => card(c, g.folded))}
             </section>
           ) : null,
         )}
-        {resolved.length ? (
-          <details className="monitor-group">
-            <summary className="section-label">{resolved.length} resolved</summary>
-            {resolved.map((c) => (
-              <CommentCard key={c.id} c={c} item={item} isNew={isNew(c)} checked={chosen.includes(c.id)} onCheck={(on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id))} />
-            ))}
-          </details>
+        {summaries.length ? (
+          <section className="discussion-group" aria-label="Summaries from bots">
+            <IndexMore name="Summaries from bots" open={summariesShown} toggle={() => setSummariesShown(!summariesShown)} title="What review bots and integrations say about the whole pull request" />
+            {summariesShown ? summaries.map((c) => card(c, true)) : null}
+          </section>
         ) : null}
         {hiddenCounts.length ? (
           <p className="notice">
@@ -302,118 +402,6 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
         ) : null}
       </article>
     </div>
-  );
-}
-
-/** "app/cart.rb:42"; an outdated thread is placed by the line it was written on. */
-function threadPlace(t: NonNullable<PrComment['thread']>) {
-  const line = t.outdated || t.line === undefined ? t.originalLine : t.line;
-  return `${t.path}${line !== undefined ? `:${line}` : ''}`;
-}
-
-function CommentCard({ c, item, isNew, checked, onCheck }: { c: PrComment; item: WorkItemListed; isNew: boolean; checked: boolean; onCheck: (on: boolean) => void }) {
-  const [menu, setMenu] = useState(false);
-  // The latest use per session and purpose: where this comment went.
-  const uses = [...new Map((item.monitor?.used ?? []).filter((u) => u.commentId === c.id).map((u) => [`${u.purpose}:${u.sessionId}`, u] as const)).values()];
-  const review = c.review ? REVIEW_STATE[c.review.state] : undefined;
-  return (
-    <div className={`comment-card ${checked ? 'chosen' : ''}`}>
-      <div className="comment-head">
-        <input type="checkbox" checked={checked} onChange={(e) => onCheck(e.target.checked)} aria-label={`Choose the comment from ${c.author}`} />
-        {review ? <span className={`tag ${review.tone}`}>{review.label} by</span> : null}
-        <b>{c.author}</b>
-        {c.bot ? <span className="bot-label">Bot</span> : null}
-        {c.you ? <span className="small">you</span> : null}
-        {isNew ? <span className="new-label">new</span> : null}
-        <span className="spacer" />
-        <span className="small" title={c.createdAt}>
-          {c.createdAt ? relativeTime(Date.parse(c.createdAt)) : ''}
-        </span>
-        <div className="menu-anchor">
-          <button className="icon-button" style={{ width: 22, height: 22 }} aria-label={`More about ${c.author}`} onClick={() => setMenu(!menu)}>
-            <Ellipsis size={13} />
-          </button>
-          {menu ? (
-            <ul className="menu" role="menu" onMouseLeave={() => setMenu(false)}>
-              <li>
-                <button role="menuitem" onClick={() => (setMenu(false), void setAuthorHidden(c.author, true).catch((e: Error) => toast(e.message, 'error')))}>
-                  <span>Hide comments from {c.author}</span>
-                  <span className="menu-hint">In this project; you can show them again below the comments</span>
-                </button>
-              </li>
-            </ul>
-          ) : null}
-        </div>
-      </div>
-      {c.thread ? (
-        <p className="comment-where">
-          <code>{threadPlace(c.thread)}</code>
-          {c.thread.outdated ? <span className="tag"> outdated</span> : null}
-        </p>
-      ) : null}
-      <CommentBody text={c.body} />
-      {c.thread?.replies.map((r, i) => (
-        <Reply key={i} r={r} />
-      ))}
-      <div className="comment-foot">
-        <a className="link" href={c.url} target="_blank" rel="noopener noreferrer">
-          On GitHub ↗
-        </a>
-        {uses.map((u) => (
-          <UseMark key={`${u.purpose}:${u.sessionId}`} u={u} />
-        ))}
-        <CreatedTickets match={(s) => s.kind === 'comments' && s.commentIds.includes(c.id)} />
-      </div>
-    </div>
-  );
-}
-
-function UseMark({ u }: { u: CommentUse }) {
-  const when = relativeTime(Date.parse(u.at)).toLowerCase();
-  return u.purpose === 'learn' && u.observationId ? (
-    <button className="link use-mark" onClick={() => goToObservation(u.observationId!)} title="The observation in Improve">
-      <Flag size={10} /> Learned from · {when}
-    </button>
-  ) : (
-    <button className="link use-mark" onClick={() => void goToSession(u.sessionId)} title="Open the session it was sent to">
-      Sent to session · {when}
-    </button>
-  );
-}
-
-function Reply({ r }: { r: PrCommentReply }) {
-  return (
-    <div className="comment-reply">
-      <div className="comment-head">
-        <b>{r.author}</b>
-        {r.bot ? <span className="bot-label">Bot</span> : null}
-        {r.you ? <span className="small">you</span> : null}
-        <span className="spacer" />
-        <span className="small" title={r.createdAt}>
-          {relativeTime(Date.parse(r.createdAt))}
-        </span>
-      </div>
-      <CommentBody text={r.body} />
-    </div>
-  );
-}
-
-/** A comment's text as Markdown, raw HTML reduced to its text, folded after about 12 lines (M-D11). Images stay links. */
-function CommentBody({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
-  if (!htmlToText(text).trim()) return null;
-  const long = text.split('\n').length > 12 || text.length > 1200;
-  return (
-    <>
-      <div className={`comment-body ${long && !open ? 'folded' : ''}`}>
-        <Markdown text={text} htmlAsText />
-      </div>
-      {long ? (
-        <button className="link" onClick={() => setOpen(!open)}>
-          {open ? 'Fold' : 'Show all'}
-        </button>
-      ) : null}
-    </>
   );
 }
 

@@ -10,15 +10,18 @@ import { apiErrorHandler, createApi } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { StreamJsonAdapter } from './claude/streamJsonAdapter';
 import { JsonlEventSource } from './jsonlSource';
+import { baseRefFor } from './git';
 import { GitHub } from './github';
 import { AfterMerge, type SettleTiming } from './board';
 import { ImproveStore } from './improve';
 import { LinearClient } from './linearClient';
+import { linkFolderFor, syncLinks } from './linkFolders';
 import { createNewTicketsApi, keepReplyDrafts } from './newTicketsApi';
 import { pullRequests } from './pullRequests';
 import { KeychainSecret, type SecretStore } from './secrets';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
+import { createSkillsApi } from './skillsApi';
 import { Store } from './store';
 import { createSystemApi, makeInvestigator, SystemService } from './systemApi';
 import { TicketStore } from './tickets';
@@ -91,6 +94,12 @@ export async function createFactory(o: FactoryOptions) {
     formerWorktrees: (projectId) => work.worktrees(projectId),
     defaultPermissionMode: () => store.getPreferences().defaultPermissionMode ?? undefined,
     onReply: (p, sessionId, messageId, text) => void keepReplyDrafts({ manager, tickets }, p, sessionId, messageId, text).catch((err: Error) => console.warn(`[factory] a ticket draft in a session could not be kept: ${err.message}`)),
+    // A session must still start if its links cannot be made; it then lacks the project folder's gitignored items, as before.
+    checkoutDirs: async (p, checkout, creating) =>
+      syncLinks(linkFolderFor(o.home, p.id, checkout), p.path, checkout, creating ? await baseRefFor(p.path) : null).catch((err: Error) => {
+        console.warn(`[factory] the project's skills could not be linked for ${checkout}: ${err.message}`);
+        return [];
+      }),
   });
   tickets.onDrafts = () => manager.announce({ type: 'drafts' });
   // An observation from a finding in Review, or from review comments on a pull request, is investigated with the work it was found in.
@@ -122,6 +131,7 @@ export async function createFactory(o: FactoryOptions) {
     // Requests that carry files (base64) may be large; every other request stays small.
     (req: express.Request, res: express.Response, next: express.NextFunction) => (LARGE_ROUTES.some((r) => r.test(req.path)) ? largeJson : smallJson)(req, res, next),
     createSystemApi({ store, manager, improve, adapter, system, investigate }),
+    createSkillsApi({ store, manager, system, work, home: o.home }),
     createTicketsApi({ store, manager, linear, tickets, system, work }),
     createNewTicketsApi({ store, manager, linear, tickets, system, work, improve, prs, adapter }),
     createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge }),

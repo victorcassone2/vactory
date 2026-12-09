@@ -13,7 +13,7 @@ import { Markdown } from '../Markdown';
 
 const MAX_BYTES = 20 * 1024 * 1024;
 
-export function MarkdownField({ text, setText, onUploading, onFiles, onSubmit, autoFocus = false, minHeight = 180, maxHeight = 560 }: {
+export function MarkdownField({ text, setText, onUploading, onFiles, onSubmit, autoFocus = false, minHeight = 180, maxHeight = 560, label = 'Description (Markdown)', placeholder = 'Describe the problem, the desired outcome and how we will know it works. Markdown; paste or drop files.' }: {
   text: string;
   /** Always from the text as it is now: an upload can finish after more was typed. */
   setText: (fn: (cur: string) => string) => void;
@@ -26,6 +26,8 @@ export function MarkdownField({ text, setText, onUploading, onFiles, onSubmit, a
   autoFocus?: boolean;
   minHeight?: number;
   maxHeight?: number;
+  label?: string;
+  placeholder?: string;
 }) {
   const [tab, setTab] = useState<'write' | 'preview'>('write');
   const [uploading, setUploading] = useState(0);
@@ -115,8 +117,8 @@ export function MarkdownField({ text, setText, onUploading, onFiles, onSubmit, a
           className="field description-field"
           value={text}
           autoFocus={autoFocus}
-          aria-label="Description (Markdown)"
-          placeholder="Describe the problem, the desired outcome and how we will know it works. Markdown; paste or drop files."
+          aria-label={label}
+          placeholder={placeholder}
           onChange={(e) => {
             const { value } = e.target;
             setText(() => value);

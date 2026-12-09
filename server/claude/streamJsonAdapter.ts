@@ -13,6 +13,7 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import type { Attachment } from '../../shared/attachments';
 import type { ActivityEntry, Command, Question, SessionEvent } from '../../shared/session';
 import {
@@ -80,6 +81,10 @@ export function buildArgs(o: StartOptions): string[] {
   if (o.worktree !== undefined && !o.resume) {
     if (!WORKTREE_NAME_RE.test(o.worktree)) throw new Error(`Invalid worktree name: ${o.worktree}`);
     args.push('--worktree', o.worktree);
+  }
+  for (const dir of o.addDirs ?? []) {
+    if (!isAbsolute(dir) || dir.includes('\0')) throw new Error(`Invalid folder to add: ${dir}`);
+    args.push('--add-dir', dir); // once per folder: the flag takes several, and repeating it works (2.1.333)
   }
   if (o.ephemeral) args.push('--no-session-persistence');
   if (o.noMcp) args.push('--strict-mcp-config'); // with no --mcp-config: none at all

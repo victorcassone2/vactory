@@ -220,6 +220,35 @@ export class WorkStore {
     return [...new Set((await this.load(projectId)).items.flatMap((i) => (i.checkout.kind === 'worktree' ? [i.checkout.path] : [])))];
   }
 
+  /**
+   * Work that starts in Review with no session: a skill change Vactory committed on its own branch
+   * (skill-tiers §6.3). Send back to Work starts a session in its worktree when the person wants one.
+   */
+  async createInReview(projectId: string, init: NewWorkItem & Pick<WorkItem, 'skillChange'>): Promise<WorkItem> {
+    const d = await this.load(projectId);
+    const at = new Date().toISOString();
+    const item: WorkItem = {
+      id: randomUUID().slice(0, 8),
+      projectId,
+      title: init.title,
+      createdAt: at,
+      updatedAt: at,
+      checkout: init.checkout,
+      phase: 'review',
+      history: [
+        { phase: 'work', at, by: 'you' },
+        { phase: 'review', at, by: 'you', note: 'Committed by Vactory from the Skills screen' },
+      ],
+      sessions: [],
+      checks: [],
+      findings: [],
+      ...(init.skillChange ? { skillChange: init.skillChange } : {}),
+    };
+    d.items.push(item);
+    await this.persist(projectId, d);
+    return item;
+  }
+
   /** Adds a session to an item; a session that already belongs to another item is refused (I3). */
   async addSession(projectId: string, id: string, session: Omit<WorkSession, 'createdAt'>): Promise<WorkItem> {
     const owner = ownerOf(await this.load(projectId), session.sessionId);

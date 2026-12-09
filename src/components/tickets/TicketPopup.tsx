@@ -9,7 +9,8 @@ import type { WorkTicket } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
 import { openTicket, useStore } from '../../lib/store';
 import { Markdown } from '../Markdown';
-import { SubIssues, TicketComments, useTicket } from './TicketsWorkspace';
+import { TicketComments } from './TicketComments';
+import { SubIssues, useTicket } from './TicketsWorkspace';
 
 /** The ticket's identifier, which opens it: a chip in a header, or a link in a sentence (`inline`). */
 export function TicketButton({ ticket, inline = false }: { ticket: WorkTicket; inline?: boolean }) {
@@ -80,7 +81,7 @@ function TicketPopup({ ticket, close }: { ticket: WorkTicket; close: () => void 
             </div>
             <section className="detail-section">{t.description.trim() ? <Markdown className="ticket-description" text={t.description} linearImages /> : <p className="small">No description.</p>}</section>
             <SubIssues ticket={t} open={openTicket} />
-            <TicketComments ticket={t} />
+            <TicketComments ticket={t} readOnly />
           </>
         ) : error ? null : (
           <LoaderCircle size={16} className="spin" />

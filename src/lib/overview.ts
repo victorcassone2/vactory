@@ -12,7 +12,7 @@ import type { SessionKind, SessionKindInfo, SessionListItem } from '../../shared
 import type { Attention, SessionStatus } from '../../shared/session';
 import type { Observation } from '../../shared/system';
 import type { TicketSummary } from '../../shared/tickets';
-import { inReview, isNewComment, type PrActivity, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { isMerged, isNewComment, type PrActivity, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { sessionTitle } from './format';
 
 /** What Vactory reports live about a session it holds (the store's `statuses`). */
@@ -133,8 +133,8 @@ export function board(items: WorkItemListed[], tickets: TicketSummary[] | null, 
     // In Review, but waiting for someone's confirmation rather than for the person.
     waiting: of('review').filter((i) => i.waiting),
     prs: of('pr'),
-    // As Review lists it: work closed straight from Work never got there.
-    doneThisWeek: of('done').filter((i) => inReview(i) && now - lastMove(i) < 7 * DAY),
+    // As Monitor lists them.
+    mergedThisWeek: of('done').filter((i) => isMerged(i) && now - lastMove(i) < 7 * DAY),
   };
 }
 

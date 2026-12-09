@@ -4,6 +4,7 @@ import { needsHuman, type AbnormalityPayload, type ArtifactPayload, type Decisio
 import { attentionOf, deriveStatus, EDIT_TOOLS, isLive, type ActivityEntry, type Item, type SessionState } from '../../shared/session';
 import { api } from '../lib/api';
 import { sessionQuery, useCheckout } from '../lib/checkout';
+import { dragEdge } from '../lib/drag';
 import { clockTime, describeTool, describeToolInProgress, languageFor, shortPath } from '../lib/format';
 import { presentStatus, setInspector, setState, setWorkspace, useStore, type InspectorTab } from '../lib/store';
 import { ToolStep } from './Conversation';
@@ -34,22 +35,15 @@ export function Inspector({ sessionId }: { sessionId: string }) {
   const p = state ? presentStatus(deriveStatus(state), attention) : null;
 
   function startResize(e: React.PointerEvent) {
-    const startX = e.clientX;
-    const startW = width;
-    let w = startW;
-    const move = (ev: PointerEvent) => {
-      w = Math.max(280, Math.min(720, startW + (startX - ev.clientX)));
-      setState({ inspectorWidth: w });
-    };
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-      document.body.classList.remove('resizing');
-      setInspector({ inspectorWidth: w });
-    };
-    document.body.classList.add('resizing');
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
+    let w = width;
+    dragEdge(
+      e,
+      (dx) => {
+        w = Math.max(280, Math.min(720, width - dx));
+        setState({ inspectorWidth: w });
+      },
+      () => setInspector({ inspectorWidth: w }),
+    );
   }
 
   return (

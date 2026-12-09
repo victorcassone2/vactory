@@ -8,10 +8,11 @@ import type { CheckoutStatus, ServerMessage, SessionKind, SessionListItem, Sessi
 import { attentionOf, reduceSession, type Attention, type SessionState, type SessionStatus } from '../../shared/session';
 import type { CategoryId, EffectiveConfig, Experiment, Inventory, Observation, SessionLink } from '../../shared/system';
 import type { BoardResult } from '../../shared/board';
+import type { KindFilter, Tier, TierBoard } from '../../shared/skills';
 import type { NewTicketDraft } from '../../shared/newTicketDraft';
 import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
-import { inReview, isNewComment, isNowIn, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { inReview, isNewComment, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -22,7 +23,7 @@ export interface Project {
 export type InspectorTab = 'context' | 'activity' | 'changes' | 'artifacts';
 const PERSISTED_TABS = new Set(['context', 'activity', 'changes', 'artifacts']);
 /** Where things stand (the Overview), work within the production system, understand it, or improve it. */
-export type Workspace = 'overview' | 'work' | 'system' | 'improve';
+export type Workspace = 'overview' | 'work' | 'system' | 'skills' | 'improve';
 /** What the System map has selected: a category, the engine (effective configuration), outcomes, or the improvement loop. */
 export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
 /** Work's lists, in the order of the work: tickets, then sessions, then review before a pull request, then the pull request's review comments. */
@@ -40,11 +41,11 @@ export const SESSION_FILTERS: { id: SessionFilter; label: string; empty: string 
 
 /** Where this browser remembers which finished runs the person has seen. */
 const SEEN_KEY = 'factory.seen';
-/** Where this browser remembers Work's list, the session filter, and whether the navigation is hidden. */
+/** Where this browser remembers Work's list, the session filter, and the columns' widths and whether they are hidden. */
 const SIDEBAR_KEY = 'factory.sidebar';
 
 /** The sidebar lists this many recent sessions at first, and this many more per "Show more". */
-export const SESSIONS_PAGE = 10;
+export const SESSIONS_PAGE = 15;
 
 export interface AppState {
   ready: boolean;
@@ -93,8 +94,12 @@ export interface AppState {
   /** What issue keys link to right now. */
   linear: LinearLinks | null;
   workspace: Workspace;
-  /** The navigation column is hidden (remembered in this browser). */
+  /** The columns on the left, remembered in this browser. A width is null until the person drags the column's edge. */
   navHidden: boolean;
+  navWidth: number | null;
+  sessionsHidden: boolean;
+  /** The list column: Sessions, Production system and Improve. */
+  listWidth: number | null;
   /** Which of Work's lists is shown. */
   workList: WorkList;
   /** What the Overview reads for itself: every kind of session, and the tickets assigned to the person. */
@@ -108,6 +113,17 @@ export interface AppState {
     ticketsError: string | null;
     /** When the Overview last read everything. */
     readAt: number | null;
+  };
+  /** The Skills screen: three tiers (docs/plans/skill-tiers.md). */
+  skills: {
+    board: TierBoard | null;
+    loading: boolean;
+    error: string | null;
+    filter: KindFilter;
+    /** The item whose page is open, by its board id. */
+    selected: string | null;
+    /** The Add sheet, open on this tier. */
+    adding: Tier | null;
   };
   system: {
     inventory: Omit<Inventory, 'roots'> | null;
@@ -153,9 +169,9 @@ export interface AppState {
     error: string | null;
     /** How many open tickets are assigned to the person, once that list has been read. */
     mine: number | null;
-    /** The identifier of the ticket on screen. */
+    /** The identifier of the ticket on screen; null: the list. */
     selected: string | null;
-    /** The Drafts screen is shown instead of a ticket. */
+    /** The Drafts screen is shown instead. */
     drafts: boolean;
     /** Sessions started from tickets in this project. */
     links: TicketSessionLink[];
@@ -189,10 +205,12 @@ export interface AppState {
     items: WorkItemListed[];
     loaded: boolean;
     error: string | null;
-    /** The item Review (or Monitor) shows. */
+    /** The item Review (or Monitor) shows; null: its list. */
     selected: string | null;
-    /** Whether Review's and Monitor's lists show finished work; hidden again each time a list is opened. */
-    showDone: boolean;
+    /** Whether Monitor's list shows its latest merged pull requests; hidden again each time a list is chosen in the navigation. */
+    showMerged: boolean;
+    /** The page of all merged pull requests on screen, from 1; null: not that page. */
+    mergedPage: number | null;
   };
   /** Monitor: each pull request's comments as GitHub returned them at the last read (by work item; never stored). */
   monitor: {
@@ -204,8 +222,9 @@ export interface AppState {
   };
 }
 
-/** In the URL in place of a ticket (no identifier looks like it). */
+/** In the URL in place of a ticket, and of a piece of work in Monitor (no identifier or id looks like them). */
 const DRAFTS_SEGMENT = 'drafts';
+const MERGED_SEGMENT = 'merged';
 
 let state: AppState = {
   ready: false,
@@ -243,13 +262,14 @@ let state: AppState = {
   workspace: 'overview',
   ...loadSidebar(),
   overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
+  skills: { board: null, loading: false, error: null, filter: 'all', selected: null, adding: null },
   system: { inventory: null, effective: null, liveSession: null, loading: false, error: null, selection: null, artifactId: null, version: 0 },
   improve: { observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false, filter: 'open' },
   tickets: { connection: null, scope: 'mine', team: '', query: '', teams: null, list: [], more: false, moreToDo: false, states: {}, read: {}, loading: false, loaded: false, error: null, mine: null, selected: null, drafts: false, links: [], skills: [], created: [] },
   newTicket: { open: null, drafts: {}, generating: {}, options: null, error: null },
   ticketSkills: null,
   worktrees: null,
-  work: { items: [], loaded: false, error: null, selected: null, showDone: false },
+  work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null },
   monitor: { activity: {}, errors: {}, hidden: {} },
   reviewSkills: null,
   improveSkills: null,
@@ -266,16 +286,21 @@ function loadSeen(): Record<string, string> {
     return {};
   }
 }
-function loadSidebar(): Pick<AppState, 'navHidden' | 'workList' | 'sessionFilter'> {
+type SidebarState = Pick<AppState, 'navHidden' | 'navWidth' | 'sessionsHidden' | 'listWidth' | 'workList' | 'sessionFilter'>;
+function loadSidebar(): SidebarState {
+  const width = (v: unknown) => (typeof v === 'number' && v > 0 ? v : null);
   try {
     const v = JSON.parse(localStorage.getItem(SIDEBAR_KEY) ?? '{}');
     return {
       navHidden: v.navHidden === true,
+      navWidth: width(v.navWidth),
+      sessionsHidden: v.sessionsHidden === true,
+      listWidth: width(v.listWidth),
       workList: v.work === 'tickets' || v.work === 'review' || v.work === 'monitor' ? v.work : 'sessions',
       sessionFilter: SESSION_FILTERS.some((f) => f.id === v.filter) ? v.filter : 'all',
     };
   } catch {
-    return { navHidden: false, workList: 'sessions', sessionFilter: 'all' };
+    return { navHidden: false, navWidth: null, sessionsHidden: false, listWidth: null, workList: 'sessions', sessionFilter: 'all' };
   }
 }
 
@@ -494,9 +519,9 @@ export async function boot() {
     monitor: { activity: {}, errors: {}, hidden: prefs.monitorHiddenAuthors ?? {} },
   });
   connect();
-  if (projectId && projectId === hashProject) applyHash();
-  // Vactory itself rewrites the URL with replaceState, which never fires hashchange;
-  // this only runs when the person edits the address or pastes a Vactory link into an open tab.
+  if (projectId) applyHash();
+  // Back and Forward, a link in the page (a row of a list), and an address the person edits or pastes into an open
+  // tab. Not what Vactory writes itself: pushState and replaceState never fire hashchange.
   window.addEventListener('hashchange', applyHash);
   void loadLinear();
   void loadLinearConnection();
@@ -519,13 +544,14 @@ export async function boot() {
  */
 function readHash() {
   const parts = location.hash.slice(1).split('/').map(decodeURIComponent);
-  const workspace: Workspace = ['overview', 'work', 'system', 'improve'].includes(parts[0]) ? (parts.shift() as Workspace) : 'work';
-  const [projectId, a, b] = parts;
-  return { workspace, projectId: projectId || undefined, a: a || null, b: b || null };
+  const workspace: Workspace = ['overview', 'work', 'system', 'skills', 'improve'].includes(parts[0]) ? (parts.shift() as Workspace) : 'work';
+  const [projectId, a, b, c] = parts;
+  return { workspace, projectId: projectId || undefined, a: a || null, b: b || null, c: c || null };
 }
 
-/** Shows what the URL names, so a refresh or a pasted link lands in the same place. */
+/** Shows what the URL names, so Back, a refresh or a pasted link lands in the same place. */
 function applyHash() {
+  sameStep(); // the browser has made the step already
   const h = readHash();
   if (!h.projectId || !state.projects.some((p) => p.id === h.projectId)) return writeHash();
   if (h.projectId !== state.projectId) selectProject(h.projectId);
@@ -534,7 +560,8 @@ function applyHash() {
     setTickets(h.b === DRAFTS_SEGMENT ? { selected: null, drafts: true } : { selected: h.b, drafts: false });
   } else if (h.workspace === 'work' && (h.a === 'review' || h.a === 'monitor')) {
     setSidebar({ workList: h.a });
-    setWork({ selected: h.b });
+    const merged = h.a === 'monitor' && h.b === MERGED_SEGMENT;
+    setWork({ selected: merged ? null : h.b, mergedPage: merged ? Math.max(1, Math.floor(Number(h.c)) || 1) : null });
   } else if (h.workspace === 'work') {
     // The named session first, so the one open until now is never on screen (and seen) in between.
     if (h.a !== state.activeSessionId) void openSession(h.a);
@@ -542,6 +569,7 @@ function applyHash() {
   }
   if (h.workspace === 'system') setState((s) => ({ system: { ...s.system, selection: h.a as SystemSelection | null, artifactId: h.a ? h.b : null } }));
   if (h.workspace === 'improve') setState((s) => ({ improve: { ...s.improve, selectedId: h.a, creating: false } }));
+  if (h.workspace === 'skills') setState((s) => ({ skills: { ...s.skills, selected: h.a, adding: null } }));
   setWorkspace(h.workspace);
 }
 
@@ -627,10 +655,11 @@ export function selectProject(projectId: string) {
     worktrees: null,
     inspectorOpen: false,
     system: { ...s.system, inventory: null, effective: null, selection: null, artifactId: null, error: null },
+    skills: { ...s.skills, board: null, error: null, selected: null, adding: null },
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
     tickets: { ...s.tickets, links: [], skills: [], created: [] },
-    work: { items: [], loaded: false, error: null, selected: null, showDone: false },
+    work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null },
     monitor: { ...s.monitor, activity: {}, errors: {} },
     overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
   }));
@@ -638,6 +667,7 @@ export function selectProject(projectId: string) {
   void loadTicketLinks(); // a session's link to its ticket shows in Work, not only under Tickets
   if (state.workspace === 'system') void loadSystem();
   if (state.workspace === 'improve') void loadImprove();
+  void loadSkills(); // the navigation's dot says when an item is neither committed nor ignored
   savePreferences({ lastProjectId: projectId });
   void refreshSessions();
   void refreshSkills();
@@ -740,29 +770,52 @@ export function presentStatus(status: SessionStatus, attention: Attention, backg
 
 // ------------------------------------------------------------------ workspaces
 
-/** Keeps the URL in step with what is on screen, so a refresh or a copied link returns there. */
+const seg = (v: string | null | undefined) => (v ? `/${encodeURIComponent(v)}` : '');
+
+/** The address of one of Work's index pages, or of one thing listed there: a link to it can also be opened in a new tab. */
+export const workHref = (s: AppState, list: Exclude<WorkList, 'sessions'>, id?: string | null) => `#work/${s.projectId}/${list}${seg(id)}`;
+
+/** The address of a page of all the merged pull requests. */
+export const mergedHref = (s: AppState, page = 1) => `${workHref(s, 'monitor', MERGED_SEGMENT)}${page > 1 ? `/${page}` : ''}`;
+
+/** What is written to the URL until the current event is handled belongs to a step already made. */
+let stepped = false;
+function sameStep() {
+  stepped = true;
+  queueMicrotask(() => (stepped = false));
+}
+
+/**
+ * Keeps the URL in step with what is on screen, so a refresh or a copied link returns there. Going
+ * somewhere is a step that the browser's Back returns from: one step, however many of these a click makes.
+ */
 export function writeHash() {
   const s = state;
   if (!s.projectId) return history.replaceState(null, '', location.pathname);
-  const seg = (v: string | null | undefined) => (v ? `/${encodeURIComponent(v)}` : '');
   const hash =
     s.workspace === 'overview'
       ? `#overview/${s.projectId}`
       : s.workspace === 'system'
       ? `#system/${s.projectId}${seg(s.system.selection)}${s.system.selection ? seg(s.system.artifactId) : ''}`
+      : s.workspace === 'skills'
+      ? `#skills/${s.projectId}${seg(s.skills.selected)}`
       : s.workspace === 'improve'
         ? `#improve/${s.projectId}${seg(s.improve.selectedId)}`
-        : s.workList === 'tickets'
-          ? `#work/${s.projectId}/tickets${seg(s.tickets.drafts ? DRAFTS_SEGMENT : s.tickets.selected)}`
-          : s.workList === 'review' || s.workList === 'monitor'
-            ? `#work/${s.projectId}/${s.workList}${seg(s.work.selected)}`
-            : `#work/${s.projectId}${seg(s.activeSessionId)}`;
-  history.replaceState(null, '', hash);
+        : s.workList === 'sessions'
+          ? `#work/${s.projectId}${seg(s.activeSessionId)}`
+          : s.workList === 'monitor' && s.work.mergedPage
+            ? mergedHref(s, s.work.mergedPage)
+            : workHref(s, s.workList, s.workList !== 'tickets' ? s.work.selected : s.tickets.drafts ? DRAFTS_SEGMENT : s.tickets.selected);
+  if (hash === location.hash) return;
+  if (stepped) history.replaceState(null, '', hash);
+  else history.pushState(null, '', hash);
+  sameStep();
 }
 
-function setSidebar(patch: Partial<Pick<AppState, 'navHidden' | 'workList' | 'sessionFilter'>>) {
+export function setSidebar(patch: Partial<SidebarState>) {
   setState(patch);
-  localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ navHidden: state.navHidden, work: state.workList, filter: state.sessionFilter }));
+  const { navHidden, navWidth, sessionsHidden, listWidth, workList: work, sessionFilter: filter } = state;
+  localStorage.setItem(SIDEBAR_KEY, JSON.stringify({ navHidden, navWidth, sessionsHidden, listWidth, work, filter }));
 }
 
 function setTickets(patch: Partial<AppState['tickets']>) {
@@ -779,21 +832,18 @@ export function toggleNav() {
 }
 
 /**
- * Opens a list, in the workspace it belongs to. Skills are part of System: its Procedures. Review and
- * Monitor share what is selected: work that is not there any more, because it moved on or is done, is let go.
+ * Opens a list, in the workspace it belongs to. Tickets, Review, Monitor and Skills open on their index
+ * page, not on what was last open there: Back returns to that.
  */
 export function showList(list: WorkList | 'system' | 'skills' | 'improve') {
   if (list === 'skills') {
-    selectSystem('procedures');
-    setWorkspace('system');
+    setState((s) => ({ skills: { ...s.skills, selected: null, adding: null } }));
+    setWorkspace('skills');
   } else if (list === 'system' || list === 'improve') {
-    // Production system and Skills are both System: leaving Skills shows the map again.
-    if (list === 'system' && state.system.selection === 'procedures') selectSystem(null);
     setWorkspace(list);
   } else {
-    const selected = state.work.items.find((i) => i.id === state.work.selected);
-    if (selected && (list === 'review' || list === 'monitor') && !isNowIn(list, selected)) setWork({ selected: null });
-    setWork({ showDone: false });
+    setTickets({ selected: null, drafts: false });
+    setWork({ selected: null, showMerged: false, mergedPage: null });
     setSidebar({ workList: list });
     setWorkspace('work');
   }
@@ -804,6 +854,7 @@ export function setWorkspace(workspace: Workspace) {
   setState({ workspace });
   writeHash();
   if (workspace === 'system' && !state.system.inventory) void loadSystem();
+  if (workspace === 'skills') void loadSkills();
   if (workspace === 'improve') void loadImprove();
 }
 
@@ -986,14 +1037,15 @@ export function selectTicket(identifier: string | null) {
 
 /** Tickets started and not created yet, in Work's Tickets. */
 export function showDrafts() {
-  setTickets({ selected: null, drafts: true });
   showList('tickets');
+  setTickets({ drafts: true });
+  writeHash();
 }
 
-/** Shows a ticket in Work's Tickets list, e.g. from a session started from it. */
+/** Shows a ticket in Work's Tickets, e.g. from a session started from it. */
 export function openTicket(identifier: string) {
-  setTickets({ selected: identifier, drafts: false });
   showList('tickets');
+  selectTicket(identifier);
 }
 
 /** Keeps the list row, and what work screens show of the ticket, in step with a ticket just read or changed. */
@@ -1182,12 +1234,12 @@ export function upsertWorkItem(item: WorkItem) {
 }
 
 export function selectWorkItem(id: string | null) {
-  setWork({ selected: id });
+  setWork({ selected: id, mergedPage: null });
   writeHash();
 }
 
-/** Shows or hides finished work at the end of Review's or Monitor's list, until a list is opened again. */
-export const setShowDone = (showDone: boolean) => setWork({ showDone });
+/** Shows or hides merged pull requests at the end of Monitor's list. */
+export const setShowMerged = (showMerged: boolean) => setWork({ showMerged });
 
 /** Opens Review on an item, also one whose pull request is open (Monitor's link to its change and checks). */
 export function openReview(id: string) {
@@ -1372,7 +1424,7 @@ export async function reloadWorkItem(itemId: string) {
 
 /** Reads every open pull request of the project. */
 export function pollMonitor() {
-  for (const i of state.work.items) if (i.phase === 'pr' && i.pr?.url) void loadMonitor(i.id);
+  return Promise.all(state.work.items.filter((i) => i.phase === 'pr' && i.pr?.url).map((i) => loadMonitor(i.id)));
 }
 
 const NONE: string[] = [];
@@ -1413,4 +1465,94 @@ export async function learnFromComments(itemId: string, input: { comments: strin
   upsertWorkItem(r.item);
   void loadImprove();
   await goToSession(r.sessionId);
+}
+
+// ------------------------------------------------------------------ Skills (docs/plans/skill-tiers.md)
+
+function setSkills(patch: Partial<AppState['skills']>) {
+  setState((s) => ({ skills: { ...s.skills, ...patch } }));
+}
+
+/** The board of three tiers, as the files and git say now. */
+export async function loadSkills(refresh = false) {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  setSkills({ loading: true, error: null });
+  try {
+    const board = await api<TierBoard>(`/projects/${projectId}/skill-tiers${refresh ? '?refresh=1' : ''}`);
+    if (state.projectId === projectId) setSkills({ board, loading: false });
+  } catch (err) {
+    if (state.projectId === projectId) setSkills({ loading: false, error: (err as Error).message });
+  }
+}
+
+export function setSkillFilter(filter: KindFilter) {
+  setSkills({ filter });
+}
+
+/** Opens an item's page (one step Back returns from), or the board. */
+export function selectSkill(id: string | null) {
+  setSkills({ selected: id, adding: null });
+  writeHash();
+}
+
+export function openAddSkill(tier: Tier | null) {
+  setSkills({ adding: tier ?? 'experimental' });
+}
+export function closeAddSkill() {
+  setSkills({ adding: null });
+}
+
+export interface MovePreview {
+  viaReview: boolean;
+  steps: string[];
+  warnings: string[];
+}
+
+const skillsPath = (rest = '') => `/projects/${state.projectId}/skill-tiers${rest}`;
+
+export function previewSkillMove(item: string, to: Tier, keepPersonal = true) {
+  return api<MovePreview>(skillsPath('/preview'), { method: 'POST', body: { item, to, keepPersonal } });
+}
+
+/** After a change that went through Review: say so, with the way there. `before`: what else happened, as a sentence. */
+function reviewStarted(workItemId: string | undefined, commitError: string | undefined, before = '') {
+  if (!workItemId) return;
+  void loadWork();
+  const open = { label: 'Open in Review', run: () => openReview(workItemId) };
+  if (commitError) toast(`${before}The change is in Review, not committed yet: the commit hook said “${commitError.slice(0, 200)}”. Commit it from Review.`, 'error', open);
+  else toast(`${before}The change to the project is in Review: create the pull request there.`, 'info', open);
+}
+
+export async function moveSkill(item: string, to: Tier, keepPersonal = true) {
+  const r = await api<{ board: TierBoard; workItemId?: string; commitError?: string }>(skillsPath('/move'), { method: 'POST', body: { item, to, keepPersonal } });
+  setSkills({ board: r.board });
+  if (r.workItemId) reviewStarted(r.workItemId, r.commitError);
+  return r;
+}
+
+export async function keepSkillExperimental(item: string) {
+  const r = await api<{ board: TierBoard }>(skillsPath('/keep'), { method: 'POST', body: { item } });
+  setSkills({ board: r.board });
+}
+
+export async function addSkill(id: string, path: string, tier: Tier, kind?: 'command' | 'agent') {
+  const r = await api<{ board: TierBoard; workItemId?: string; commitError?: string }>(skillsPath('/add'), { method: 'POST', body: { id, path, tier, ...(kind ? { kind } : {}) } });
+  setSkills({ board: r.board, adding: null });
+  if (r.workItemId) reviewStarted(r.workItemId, r.commitError, 'It is in Experimental for you now. ');
+  return r;
+}
+
+export async function installMarketplacePlugin(key: string, tier: Tier) {
+  const r = await api<{ board: TierBoard; workItemId?: string }>(skillsPath('/install'), { method: 'POST', body: { key, tier } });
+  setSkills({ board: r.board });
+  if (r.workItemId) reviewStarted(r.workItemId, undefined, `${key} is installed for this project now. `);
+  return r;
+}
+
+/** Write with Claude: a session that writes the skill in Experimental; Work opens on it. */
+export async function writeSkillWithClaude(name: string, what: string) {
+  const r = await api<{ sessionId: string }>(skillsPath('/write'), { method: 'POST', body: { name, what } });
+  setSkills({ adding: null });
+  void goToSession(r.sessionId);
 }

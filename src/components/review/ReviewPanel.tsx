@@ -35,53 +35,59 @@ export function ReviewPanel({ item, changes, reload }: { item: WorkItemListed; c
   const reviewable = !item.waiting || hasChange || item.checks.length > 0 || item.findings.length > 0;
   return (
     <aside className="inspector" aria-label={item.waiting ? 'When the answer comes' : 'Review the work'}>
-      <div className="inspector-head">
-        <h2>{item.waiting ? 'When the answer comes' : 'Review the work'}</h2>
-        <p className="small">{item.waiting ? 'Send it back with the answer, or close it when nothing is left to do.' : 'Final checks before a pull request. You decide what passes.'}</p>
-      </div>
+      {item.waiting ? (
+        <div className="inspector-head">
+          <h2>When the answer comes</h2>
+          <p className="small">Send it back with the answer, or close it when nothing is left to do.</p>
+        </div>
+      ) : null}
       <div className="panel">
         {item.phase === 'done' ? <DoneCard item={item} /> : null}
         {item.waiting && hasChange ? <BackToReviewCard item={item} /> : null}
+        {/* Waiting, the answer is what comes next; otherwise the pull request, and the checks before it. */}
         {item.waiting ? <EndCards item={item} sendBackWith={sendBackWith} setSendBackWith={setSendBackWith} /> : null}
-        {reviewable ? (
-          <>
-            <ChecksCard item={item} changes={changes} onIssues={setDraft} />
-            <FindingsCard item={item} changes={changes} draft={draft} setDraft={setDraft} onFix={(id) => setSendBackWith([id])} />
-          </>
-        ) : null}
-        {item.waiting ? null : <EndCards item={item} sendBackWith={sendBackWith} setSendBackWith={setSendBackWith} />}
         <PullRequestCard item={item} changes={changes} reload={reload} />
+        {reviewable ? <ChecksCard item={item} changes={changes} onIssues={setDraft} /> : null}
+        {item.waiting ? null : <EndCards item={item} sendBackWith={sendBackWith} setSendBackWith={setSendBackWith} />}
         <ReflectCard item={item} />
         <WorkSessions item={item} />
+        {/* Last; a new one from a check's Found issues takes the focus, which brings it into view. */}
+        {reviewable ? <FindingsCard item={item} changes={changes} draft={draft} setDraft={setDraft} onFix={(id) => setSendBackWith([id])} /> : null}
       </div>
     </aside>
   );
 }
 
-/** Send back to Work, and Close work: the ways out of Review other than a pull request. */
+/** Send back to Work, and Close work: the ways out of Review other than a pull request. Side by side; the one chosen opens in their place. */
 function EndCards({ item, sendBackWith, setSendBackWith }: { item: WorkItemListed; sendBackWith: string[] | null; setSendBackWith: (ids: string[] | null) => void }) {
+  const [closing, setClosing] = useState(false);
+  const [sending, setSending] = useState(false);
+  const back = item.phase === 'review' || item.phase === 'pr';
+  const close = canClose(item);
+  const openFindings = item.findings.filter((f) => f.status === 'open').map((f) => f.id);
+  if (!back && !close) return null;
+  // A finding's Fix in Work opens Send back with it.
+  if (back && (sending || sendBackWith))
+    return <SendBackCard key={sendBackWith?.join() ?? ''} item={item} preset={sendBackWith ?? openFindings} onClose={() => (setSending(false), setSendBackWith(null))} />;
+  if (close && closing)
+    return (
+      <section className="card">
+        <h3>Close work</h3>
+        <CloseWorkForm item={item} onDone={() => setClosing(false)} />
+      </section>
+    );
   return (
-    <>
-      {item.phase === 'review' || item.phase === 'pr' ? <SendBackCard key={sendBackWith?.join() ?? ''} item={item} preset={sendBackWith} onClose={() => setSendBackWith(null)} /> : null}
-      {canClose(item) ? <CloseCard item={item} /> : null}
-    </>
-  );
-}
-
-function CloseCard({ item }: { item: WorkItemListed }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <section className="card">
-      {open ? (
-        <>
-          <h3>Close work</h3>
-          <CloseWorkForm item={item} onDone={() => setOpen(false)} />
-        </>
-      ) : (
-        <button className="secondary bordered wide" onClick={() => setOpen(true)} title="Done, without a pull request">
+    <section className="card end-actions">
+      {back ? (
+        <button className="secondary bordered" onClick={() => setSending(true)}>
+          <CornerUpLeft size={13} /> Send back to Work
+        </button>
+      ) : null}
+      {close ? (
+        <button className="secondary bordered" onClick={() => setClosing(true)} title="Done, without a pull request">
           <Archive size={13} /> Close work
         </button>
-      )}
+      ) : null}
     </section>
   );
 }
@@ -122,10 +128,9 @@ function DoneCard({ item }: { item: WorkItemListed }) {
 }
 
 /** Back to Work: a note (and open findings) to the work session, resumed in its worktree, or to a new follow-up session there. */
-function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset: string[] | null; onClose: () => void }) {
-  const [open, setOpen] = useState(!!preset);
+function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset: string[]; onClose: () => void }) {
   const [note, setNote] = useState('');
-  const [chosen, setChosen] = useState<string[]>(preset ?? []);
+  const [chosen, setChosen] = useState<string[]>(preset);
   const [newSession, setNewSession] = useState(false);
   const [moveTicketBack, setMoveTicketBack] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -144,15 +149,6 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
     }
   }
 
-  if (!open) {
-    return (
-      <section className="card">
-        <button className="secondary bordered wide" onClick={() => (setOpen(true), setChosen(openFindings.map((f) => f.id)))}>
-          <CornerUpLeft size={13} /> Send back to Work
-        </button>
-      </section>
-    );
-  }
   return (
     <section className="card">
       <h3>Send back to Work</h3>
@@ -175,7 +171,7 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
       <MoveBackBox ticket={ticket} decision={move} checked={moveTicketBack} onChange={setMoveTicketBack} />
       <div className="flex" style={{ marginTop: 10 }}>
         <span className="spacer" />
-        <button className="secondary tiny" onClick={() => (setOpen(false), onClose())}>
+        <button className="secondary tiny" onClick={onClose}>
           Cancel
         </button>
         <button className="primary tiny" disabled={busy || !note.trim()} onClick={() => void send()}>

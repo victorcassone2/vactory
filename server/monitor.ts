@@ -3,7 +3,7 @@
  * Vactory keeps no copy: they are read again when needed (at most once a minute per piece of work),
  * and the work item records only which comment ids were used, where and when.
  */
-import type { MergeMethod, PrActivity, PrCheck, PrComment, PrCommentReply, PrMerge } from '../shared/work';
+import { saysNothing, type MergeMethod, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type PrMerge } from '../shared/work';
 import { git, refExists, safeRef } from './git';
 import type { GitHub } from './github';
 
@@ -79,7 +79,9 @@ export function normalizeActivity(repository: Record<string, any>, you: string |
     const originalLine = typeof t.originalLine === 'number' ? { originalLine: t.originalLine } : {};
     comments.push({ id: str(t.id), kind: 'thread', ...entry(first), thread: { path: str(t.path), ...line, ...originalLine, resolved: t.isResolved === true, outdated: t.isOutdated === true, replies: replies.map(entry) } });
   }
-  comments.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  // Entries with nothing to read are not shown, nor counted as new.
+  const said = comments.filter((c) => !saysNothing(c));
+  said.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const state = str(pr.state).toLowerCase();
   return {
     pr: {
@@ -90,7 +92,7 @@ export function normalizeActivity(repository: Record<string, any>, you: string |
       ...(pr.reviewDecision ? { reviewDecision: str(pr.reviewDecision) } : {}),
     },
     merge: mergeOf(repository),
-    comments,
+    comments: said,
     truncated: [pr.comments, pr.reviews, pr.reviewThreads].some((c) => c?.pageInfo?.hasNextPage === true),
     readAt,
   };

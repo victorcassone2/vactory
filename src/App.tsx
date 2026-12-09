@@ -3,6 +3,7 @@ import { useEffect, useState, type CSSProperties } from 'react';
 import { Header } from './components/Header';
 import { ImproveWorkspace } from './components/improve/ImproveWorkspace';
 import { SystemWorkspace } from './components/system/SystemWorkspace';
+import { SkillsWorkspace } from './components/skills/SkillsWorkspace';
 import { MonitorWorkspace } from './components/monitor/MonitorWorkspace';
 import { ReviewWorkspace } from './components/review/ReviewWorkspace';
 import { TicketsWorkspace } from './components/tickets/TicketsWorkspace';
@@ -11,7 +12,7 @@ import { OverviewWorkspace } from './components/overview/OverviewWorkspace';
 import { NewTicketSheet } from './components/NewTicket';
 import { ObservationDialog } from './components/Observation';
 import { SessionView } from './components/SessionView';
-import { Navigation, SessionsPane } from './components/Sidebar';
+import { Navigation, SessionsClosed, SessionsPane } from './components/Sidebar';
 import { boot, newSession, setState, toast, useStore } from './lib/store';
 
 export function App() {
@@ -25,7 +26,9 @@ export function App() {
   const toastMsg = useStore((s) => s.toast);
   const workspace = useStore((s) => s.workspace);
   const workList = useStore((s) => s.workList);
-  const navHidden = useStore((s) => s.navHidden);
+  const sessionsHidden = useStore((s) => s.sessionsHidden);
+  const navWidth = useStore((s) => s.navWidth);
+  const listWidth = useStore((s) => s.listWidth);
   const [bootError, setBootError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -54,7 +57,7 @@ export function App() {
   return (
     <div className="app">
       <Header />
-      <div className={`shell ${navHidden ? 'nav-hidden' : ''}`}>
+      <div className="shell" style={{ ...(navWidth ? { '--nav-set': `${navWidth}px` } : {}), ...(listWidth ? { '--list-set': `${listWidth}px` } : {}) } as CSSProperties}>
         <Navigation />
         {!projectId ? (
           <main className="main">
@@ -70,6 +73,8 @@ export function App() {
           <OverviewWorkspace />
         ) : workspace === 'system' ? (
           <SystemWorkspace />
+        ) : workspace === 'skills' ? (
+          <SkillsWorkspace />
         ) : workspace === 'improve' ? (
           <ImproveWorkspace />
         ) : workList === 'tickets' ? (
@@ -82,12 +87,13 @@ export function App() {
           <div className={`layout ${showInspector ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}>
             <SessionsPane />
             <main className="main">
+              <SessionsClosed />
               {sessionId ? (
                 <SessionView key={sessionId} sessionId={sessionId} />
               ) : (
                 <div className="empty">
                   <h2>Start a Claude Code session</h2>
-                  <p>Choose a session on the left, or start a new one.</p>
+                  <p>{sessionsHidden ? 'Show the session list to choose one' : 'Choose a session on the left'}, or start a new one.</p>
                   <button className="primary" onClick={() => void newSession().catch((e) => toast(e.message, 'error'))}>
                     New session
                   </button>

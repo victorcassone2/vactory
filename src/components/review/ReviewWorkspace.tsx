@@ -1,18 +1,18 @@
 /**
  * Review: the third phase of the work. The work is done; it gets its final checks before a pull
- * request. The list groups work by phase; the main column is the change itself (as git shows it);
- * the panel holds what the person does with it.
+ * request. The index page lists it, in review or waiting for someone. Opened, the main column is the
+ * change itself (as git shows it) and the panel holds what the person does with it.
  */
-import { GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw } from 'lucide-react';
+import { ClipboardCheck, GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw } from 'lucide-react';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { inReview, PHASE_LABEL, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
-import { loadWork, openMonitor, selectWorkItem, showList, toast, useStore } from '../../lib/store';
+import { checkCounts, openFindings } from '../../lib/overview';
+import { loadWork, openMonitor, showList, toast, useStore } from '../../lib/store';
 import { LETTER, LoadedDiff } from '../DiffView';
-import { DoneGroup } from '../DoneGroup';
-import { ListPane } from '../Sidebar';
+import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
@@ -43,8 +43,8 @@ export function useWorkChanges(item: WorkItemListed | undefined) {
 export function ReviewWorkspace() {
   useClock();
   const items = useStore((s) => s.work.items);
-  const loaded = useStore((s) => s.work.loaded);
   const selected = useStore((s) => s.work.selected);
+  const opening = useStore((s) => !!s.work.selected && !s.work.loaded && !s.work.error);
   // Work is in Review only once the person moved it there, whatever link or earlier selection names it.
   const item = items.find((i) => i.id === selected && inReview(i));
   const [changes, reload] = useWorkChanges(item);
@@ -53,101 +53,125 @@ export function ReviewWorkspace() {
     void loadWork();
   }, []);
 
+  const list = useReviewList();
+  if (!item) return opening ? <IndexOpening /> : <ReviewIndex list={list} />;
   return (
-    <div className={`layout ${item ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '372px' } as CSSProperties}>
-      <ListPane>
-        <ReviewList />
-      </ListPane>
+    <div className="layout page" style={{ '--inspector-width': '372px' } as CSSProperties}>
       <main className="main">
-        {!loaded ? (
-          <div className="empty">
-            <LoaderCircle size={18} className="spin" />
-          </div>
-        ) : !item ? (
-          <ReviewIntro />
-        ) : (
-          <ReviewMain key={item.id} item={item} changes={changes} reload={reload} />
-        )}
+        <DetailBar list="review" ids={list.shown.map((i) => i.id)} id={item.id} />
+        <ReviewMain key={item.id} item={item} changes={changes} reload={reload} />
       </main>
-      {item ? <ReviewPanel key={item.id} item={item} changes={changes} reload={reload} /> : null}
+      <ReviewPanel key={item.id} item={item} changes={changes} reload={reload} />
     </div>
   );
 }
 
-function ReviewIntro() {
-  return (
-    <div className="empty">
-      <h2>Review</h2>
-      <p>Work that is done gets its final checks here, before a pull request. Open a session and choose Start Review by its message box, or pick work on the left.</p>
-    </div>
-  );
-}
-
-// ------------------------------------------------------------------ the list
+// ------------------------------------------------------------------ the index
 
 /**
- * Work still in Work, or closed straight from it, is in Sessions: only the person moves work here. Work
- * with an open pull request is in Monitor; Review links there.
+ * Work still in Work is in Sessions: only the person moves work here. It leaves for Monitor with its pull
+ * request; work closed without one is found in its session.
  */
-const GROUPS: { key: string; label: string; has: (i: WorkItemListed) => boolean }[] = [
-  { key: 'review', label: 'In review', has: (i) => i.phase === 'review' && !i.waiting },
-  { key: 'waiting', label: 'Waiting for confirmation', has: (i) => !!i.waiting },
-];
-
-function ReviewList() {
+function useReviewList() {
   const items = useStore((s) => s.work.items);
-  const selected = useStore((s) => s.work.selected);
+  const reviewing = items.filter((i) => i.phase === 'review' && !i.waiting);
+  const waiting = items.filter((i) => i.waiting);
+  return { reviewing, waiting, shown: [...reviewing, ...waiting] };
+}
+
+const COLUMNS = { id: 'Ticket', title: 'Work', branch: 'Branch', checks: 'Checks', findings: 'Findings', time: 'Updated' };
+
+function ReviewIndex({ list: { reviewing, waiting } }: { list: ReturnType<typeof useReviewList> }) {
+  const loaded = useStore((s) => s.work.loaded);
   const error = useStore((s) => s.work.error);
-  const prs = items.filter((i) => i.phase === 'pr').length;
-  const done = items.filter((i) => i.phase === 'done' && inReview(i)).slice(0, 10);
   return (
-    <>
-      {error ? <p className="sidebar-note form-error">{error}</p> : null}
-      {prs ? (
-        <button className="sidebar-note link review-to-monitor" onClick={() => showList('monitor')}>
-          {prs} pull request{prs === 1 ? '' : 's'} open: in Monitor →
-        </button>
-      ) : null}
-      {items.some((i) => i.phase === 'review' && !i.waiting) ? null : <p className="sidebar-note">Nothing in review. Start Review in a session brings its work here.</p>}
-      {GROUPS.map((g) => {
-        const list = items.filter(g.has);
-        if (!list.length) return null;
-        return (
-          <section key={g.key}>
-            <p className="section-label">{g.label}</p>
-            {list.map((i) => (
-              <WorkRow key={i.id} item={i} active={i.id === selected} />
-            ))}
-          </section>
-        );
-      })}
-      <DoneGroup count={done.length}>
-        {done.map((i) => (
-          <WorkRow key={i.id} item={i} active={i.id === selected} />
-        ))}
-      </DoneGroup>
-    </>
+    <IndexPage
+      list="review"
+      lead="Final checks on finished work, before its pull request"
+    >
+      {error ? <p className="form-error">{error}</p> : null}
+      {!loaded ? (
+        error ? null : <IndexLoading />
+      ) : (
+        <>
+          {reviewing.length ? (
+            <IndexGroup name="In review" columns={COLUMNS}>
+              {reviewing.map((i) => (
+                <WorkRow key={i.id} item={i} />
+              ))}
+            </IndexGroup>
+          ) : (
+            <IndexEmpty icon={ClipboardCheck} title="Nothing in review">
+              <p>When a session’s work is done, choose Start Review by its message box. The work comes here for its checks.</p>
+              <button className="secondary bordered" onClick={() => showList('sessions')}>
+                Open Sessions
+              </button>
+            </IndexEmpty>
+          )}
+          {waiting.length ? (
+            <IndexGroup name="Waiting for confirmation" heading count={waiting.length} columns={COLUMNS}>
+              {waiting.map((i) => (
+                <WorkRow key={i.id} item={i} />
+              ))}
+            </IndexGroup>
+          ) : null}
+        </>
+      )}
+    </IndexPage>
   );
 }
 
-function WorkRow({ item, active }: { item: WorkItemListed; active: boolean }) {
-  const title = `${item.ticket ? `${item.ticket.identifier} · ` : ''}${item.title || 'Untitled work'}`;
+/** How far the review has come; for work that waits, what for. */
+function WorkRow({ item }: { item: WorkItemListed }) {
+  const title = item.title || 'Untitled work';
   const where = item.checkout.kind === 'worktree' ? item.checkout.name : (item.checkout.branch ?? 'project folder');
+  const findings = openFindings(item);
   return (
-    <button className={`item ${active ? 'active' : ''}`} onClick={() => selectWorkItem(item.id)} title={`${title}\n${where}`}>
-      <span>
-        <span className="item-title">{title}</span>
-        {item.waiting ? (
-          <small className="small">
-            {relativeTime(Date.parse(item.waiting.since))} · {item.waiting.on}
-          </small>
-        ) : (
-          <small className="small">
-            {relativeTime(Date.parse(item.updatedAt))} · <GitBranch size={10} /> {where}
-          </small>
-        )}
+    <IndexRow list="review" id={item.id} title={[`${item.ticket ? `${item.ticket.identifier} · ` : ''}${title}`, where, item.waiting?.on].filter(Boolean).join('\n')}>
+      <span className="c-id">{item.ticket?.identifier}</span>
+      <span className="c-title">
+        <b>{title}</b>
       </span>
-    </button>
+      <span className="c-branch">
+        <GitBranch size={11} /> <span>{where}</span>
+      </span>
+      {item.waiting ? (
+        <span className="c-outcome">{item.waiting.on}</span>
+      ) : (
+        <>
+          <span className="c-checks">
+            <Checks item={item} />
+          </span>
+          <span className="c-findings">{findings ? <span className="ov-amber">{findings} open</span> : null}</span>
+        </>
+      )}
+      <span className="c-time">{relativeTime(Date.parse(item.waiting?.since ?? item.updatedAt))}</span>
+    </IndexRow>
+  );
+}
+
+function Checks({ item }: { item: WorkItemListed }) {
+  const c = checkCounts(item);
+  if (!item.checks.length) return <>None yet</>;
+  return (
+    <>
+      {/* The words go when there is no room for them. */}
+      {c.passed ? (
+        <span className="ov-green" title={`${c.passed} passed`}>
+          ✓ {c.passed} <i>passed</i>
+        </span>
+      ) : null}
+      {c.issues ? (
+        <span className="ov-amber" title={`${c.issues} with issues`}>
+          ⚠ {c.issues} <i>with issues</i>
+        </span>
+      ) : null}
+      {c.pending ? (
+        <span title={`${c.pending} without your verdict`}>
+          ○ {c.pending} <i>undecided</i>
+        </span>
+      ) : null}
+    </>
   );
 }
 

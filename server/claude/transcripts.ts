@@ -172,6 +172,25 @@ export async function summarize(path: string, sessionId: string, cwd: string): P
 }
 
 /**
+ * The text of Claude's last reply in the main conversation, from the end of the transcript only: a
+ * glance, not a replay. undefined when the end holds none (for example one long tool result).
+ */
+export async function lastReplyText(path: string): Promise<string | undefined> {
+  const size = (await stat(path)).size;
+  const entries = parseLines(await readSlice(path, Math.max(0, size - TAIL), Math.min(TAIL, size)), size > TAIL);
+  for (const e of entries.reverse()) {
+    if (e?.type !== 'assistant' || e.isSidechain || !Array.isArray(e.message?.content)) continue;
+    const text = e.message.content
+      .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b: any) => b.text)
+      .join('\n')
+      .trim();
+    if (text) return text;
+  }
+  return undefined;
+}
+
+/**
  * The most recent sessions across checkouts (a project's main checkout and its worktrees): Claude
  * Code keeps each cwd's transcripts in its own folder. `include`: only sessions it accepts are read
  * and counted, so a page fills with matching sessions (K3).

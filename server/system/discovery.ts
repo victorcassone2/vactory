@@ -521,7 +521,9 @@ async function plugins(ctx: Ctx, settings: SettingsSource[]) {
   const enabled = new Map<string, boolean>();
   for (const s of [...settings].reverse()) for (const [k, v] of Object.entries(s.json.enabledPlugins ?? {})) if (!enabled.has(k)) enabled.set(k, v === true);
   for (const [key, installs] of Object.entries(installed) as [string, any[]][]) {
-    const inst = installs?.[0];
+    // A record counts here when it is for this project (local or project scope) or for every project (user scope);
+    // one installed for another project's folder is not this project's.
+    const inst = installs?.find((i) => (i?.scope === 'local' || i?.scope === 'project') && i.projectPath === ctx.root) ?? installs?.find((i) => !i?.scope || i.scope === 'user');
     if (!inst?.installPath) continue;
     const on = enabled.get(key) === true;
     const dir = inst.installPath as string;

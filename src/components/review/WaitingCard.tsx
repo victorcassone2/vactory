@@ -68,7 +68,7 @@ export function WaitingCard({ item }: { item: WorkItemListed }) {
           {since.map((c) => (
             <div key={c.id} className="ticket-comment">
               <p className="small">
-                <b>{c.author ?? 'Someone'}</b> · {relativeTime(Date.parse(c.createdAt)).toLowerCase()}
+                <b>{c.author.name}</b> · {relativeTime(Date.parse(c.createdAt)).toLowerCase()}
               </p>
               <Markdown text={c.body} linearImages />
             </div>

@@ -1,4 +1,4 @@
-import { ChevronDown, ClipboardCheck, Flag, FolderOpen, GitBranch, GitPullRequest, LayoutDashboard, Layers, Plus, Sparkles, SquareTerminal, Ticket } from 'lucide-react';
+import { ChevronDown, ClipboardCheck, Flag, FolderOpen, GitBranch, GitPullRequest, LayoutDashboard, Layers, PanelLeftClose, PanelLeftOpen, Plus, Sparkles, SquareTerminal, Ticket } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { SessionListItem } from '../../shared/api';
 import { api } from '../lib/api';
@@ -15,6 +15,7 @@ import {
   presentStatus,
   SESSION_FILTERS,
   setSessionFilter,
+  setSidebar,
   setState,
   setWorkspace,
   showList,
@@ -24,39 +25,51 @@ import {
   useStore,
   type AppState,
 } from '../lib/store';
+import { Column } from './Column';
 
-/** The list column beside the navigation: each section passes its own list. */
-export function ListPane({ children }: { children: ReactNode }) {
-  return <aside className="list-pane">{children}</aside>;
+/** The list column beside the navigation: each section that has one passes its own list. One width for all of them. */
+export function ListPane({ children, ...hiding }: { children: ReactNode; hidden?: boolean; onHide?: (hidden: boolean) => void }) {
+  const width = useStore((s) => s.listWidth);
+  return (
+    <Column kind="list" label="the list" width={width} range={[200, 480]} onWidth={(listWidth) => setSidebar({ listWidth })} {...hiding}>
+      <aside className="list-pane">{children}</aside>
+    </Column>
+  );
 }
 
-/** The navigation: always there (unless hidden with the header's sidebar button), with what each section holds. */
+/** The navigation: always there (unless hidden, by its edge or the header's sidebar button), with what each section holds. */
 export function Navigation() {
   const version = useStore((s) => s.claudeVersion);
   const auth = useStore((s) => s.claudeAuth);
   const adding = useStore((s) => s.addingProject);
   const hasProjects = useStore((s) => s.projects.length > 0);
   const cli = version ? version.replace(/\s*\(Claude Code\)/, '') : null;
+  const hidden = useStore((s) => s.navHidden);
+  const width = useStore((s) => s.navWidth);
 
   return (
-    <aside className="sidebar">
-      <NavList />
-      <div className="sidebar-bottom">
-        <div className="flex">
-          <span className={`dot ${cli ? (auth?.loggedIn === false ? 'amber' : 'green') : 'red'}`} />
-          <b>Claude Code</b>
-        </div>
-        <p className="small">{cli ? `${cli} · ${auth == null ? 'sign-in unknown' : auth.loggedIn ? 'signed in' : 'not signed in — run claude in a terminal'}` : 'CLI not found on PATH'}</p>
-      </div>
+    <>
+      <Column kind="nav" label="the navigation" width={width} range={[160, 320]} onWidth={(navWidth) => setSidebar({ navWidth })} hidden={hidden} onHide={(navHidden) => setSidebar({ navHidden })}>
+        <aside className="sidebar">
+          <NavList />
+          <div className="sidebar-bottom">
+            <div className="flex">
+              <span className={`dot ${cli ? (auth?.loggedIn === false ? 'amber' : 'green') : 'red'}`} />
+              <b>Claude Code</b>
+            </div>
+            <p className="small">{cli ? `${cli} · ${auth == null ? 'sign-in unknown' : auth.loggedIn ? 'signed in' : 'not signed in — run claude in a terminal'}` : 'CLI not found on PATH'}</p>
+          </div>
+        </aside>
+      </Column>
+      {/* Not in the column: it is asked for from the header, also while the navigation is hidden. */}
       {adding ? <AddProject canCancel={hasProjects} /> : null}
-    </aside>
+    </>
   );
 }
 
-/** Which navigation entry the screen belongs to. Skills is System's Procedures. */
+/** Which navigation entry the screen belongs to. */
 function current(s: AppState): string {
   if (s.workspace === 'work') return s.workList;
-  if (s.workspace === 'system') return s.system.selection === 'procedures' ? 'skills' : 'system';
   return s.workspace;
 }
 
@@ -73,8 +86,8 @@ function NavItem({ id, icon, label, title, trail, onClick }: { id: string; icon:
 }
 
 function NavList() {
-  // Your own skills and commands, as System lists them; unknown (no count) until System has looked.
-  const skills = useStore((s) => s.system.inventory?.artifacts.filter((a) => (a.kind === 'skill' || a.kind === 'command') && !a.provider).length);
+  // No count (T-D9): only the one state that needs the person, an item neither committed nor ignored.
+  const looseSkills = useStore((s) => s.skills.board?.items.filter((i) => i.notIgnored).length ?? 0);
   const linear = useStore((s) => s.tickets.connection?.status);
   const mine = useStore((s) => s.tickets.mine);
   const openObservations = useStore((s) => s.improve.observations.filter((o) => o.status !== 'closed').length);
@@ -117,7 +130,14 @@ function NavList() {
 
       <p className="nav-heading">System</p>
       <NavItem id="system" icon={<Layers size={size} />} label="Production system" title="Understand the production system: instructions, skills, rules, hooks, permissions, tools" onClick={() => showList('system')} />
-      <NavItem id="skills" icon={<Sparkles size={size} />} label="Skills" title="Skills, commands and agents: how work is done here" trail={skills !== undefined ? <span className="item-count">{skills}</span> : null} onClick={() => showList('skills')} />
+      <NavItem
+        id="skills"
+        icon={<Sparkles size={size} />}
+        label="Skills"
+        title="Skills, commands, agents, plugins and MCP servers: yours, the ones you are trying here, and the project's"
+        trail={looseSkills ? <i className="status-dot amber" role="img" aria-label={`${looseSkills} neither committed nor ignored`} title={`${looseSkills} item${looseSkills > 1 ? 's are' : ' is'} neither committed nor ignored: the next commit of everything would include ${looseSkills > 1 ? 'them' : 'it'}`} /> : null}
+        onClick={() => showList('skills')}
+      />
       <NavItem id="improve" icon={<Flag size={size} />} label="Improve" title="Investigate observations and experiment with improvements" trail={openObservations ? <span className="item-count">{openObservations}</span> : null} onClick={() => showList('improve')} />
     </nav>
   );
@@ -137,12 +157,29 @@ function SessionSignal() {
   );
 }
 
-/** Work's session list. Tickets have their own workspace layout. */
+/** Work's session list, which can be hidden to leave the window to the session. */
 export function SessionsPane() {
+  const hidden = useStore((s) => s.sessionsHidden);
   return (
-    <ListPane>
+    <ListPane hidden={hidden} onHide={(sessionsHidden) => setSidebar({ sessionsHidden })}>
       <SessionList />
     </ListPane>
+  );
+}
+
+/** In place of the hidden session list: the way back to it, and what the person would open it for most. */
+export function SessionsClosed() {
+  const hidden = useStore((s) => s.sessionsHidden);
+  if (!hidden) return null;
+  return (
+    <div className="sessions-closed">
+      <button className="icon-button" title="Show the session list" aria-label="Show the session list" onClick={() => setSidebar({ sessionsHidden: false })}>
+        <PanelLeftOpen size={16} strokeWidth={1.7} />
+      </button>
+      <button className="icon-button" title="New session" aria-label="New session" onClick={() => void newSession().catch((e) => toast(e.message, 'error'))}>
+        <Plus size={16} strokeWidth={2} />
+      </button>
+    </div>
   );
 }
 
@@ -201,6 +238,9 @@ function NewSessionButton({ disabled }: { disabled: boolean }) {
       </button>
       <button className="icon-button new-session-where" disabled={disabled} aria-label="Where the new session works" title="Where the new session works" onClick={() => setMenu(!menu)}>
         <ChevronDown size={13} />
+      </button>
+      <button className="icon-button new-session-where" title="Hide the session list" aria-label="Hide the session list" onClick={() => setSidebar({ sessionsHidden: true })}>
+        <PanelLeftClose size={15} strokeWidth={1.7} />
       </button>
       {menu ? (
         <ul className="menu" role="menu" onMouseLeave={() => setMenu(false)}>

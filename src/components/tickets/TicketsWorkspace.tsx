@@ -1,8 +1,9 @@
 /**
- * Work › Tickets: the first phase of the work. Tickets come from Linear; the person hones one, by
- * hand or with a skill in a separate session, then starts work on it in a session tied back to it.
+ * Work › Tickets: the first phase of the work. Tickets come from Linear, listed by status on an index
+ * page; the person opens one and hones it, by hand or with a skill in a separate session, then starts
+ * work on it in a session tied back to it.
  */
-import { ChevronDown, ChevronRight, Ellipsis, LoaderCircle, Pencil, Plus, RefreshCw, Search } from 'lucide-react';
+import { FilePen, LoaderCircle, Pencil, Plus, RefreshCw, Search, Ticket } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { isBlank } from '../../../shared/newTicketDraft';
 import { CREATE_SKILL, groupTickets, type TicketDetail, type TicketGroup, type TicketSessionLink, type TicketSource, type TicketSummary } from '../../../shared/tickets';
@@ -29,15 +30,17 @@ import {
   upsertTicket,
   useStore,
 } from '../../lib/store';
+import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexMore, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
 import { Markdown } from '../Markdown';
-import { ListPane } from '../Sidebar';
 import { ConnectLinear } from './ConnectLinear';
 import { DescriptionEditor, hasDraft } from './DescriptionEditor';
 import { Drafts } from './Drafts';
+import { LatestSession } from './LatestSession';
 import { SessionLine } from '../SessionLine';
 import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
 import { StatusMenu } from '../TicketStatus';
 import { StartWork } from './StartWork';
+import { TicketComments } from './TicketComments';
 import { TicketTitle } from './TicketTitle';
 
 /** Skills offered to refine tickets until the person chooses: ones whose name or description is about tickets or specs, but not the one that writes new ones. */
@@ -107,23 +110,33 @@ export function TicketsWorkspace() {
     seen.current = { id: ticket.id, turns };
   }, [ticket?.id, turns]);
 
-  const showPanel = connected && !!ticket;
+  // Comments are often written while the person is elsewhere: coming back reads the ticket again (C-D7),
+  // and its sessions, in case one was started from another tab.
+  const readAt = useRef(0);
+  useEffect(() => {
+    readAt.current = Date.now();
+  }, [ticket]);
+  useEffect(() => {
+    if (!ticket) return;
+    const back = () => {
+      if (Date.now() - readAt.current < 60_000) return;
+      void reload();
+      void loadTicketLinks();
+    };
+    window.addEventListener('focus', back);
+    return () => window.removeEventListener('focus', back);
+  }, [ticket?.id, reload]);
+
+  const list = useTicketList();
+  const showPanel = connected && !drafts && !!ticket;
+  if (!drafts && selected && !conn) return <IndexOpening />;
+  if (!drafts && (!connected || !selected)) return <TicketIndex list={list} />;
   return (
-    <div className={`layout ${showPanel ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '372px' } as CSSProperties}>
-      <ListPane>
-        <TicketList />
-      </ListPane>
+    <div className={`layout page ${showPanel ? '' : 'inspector-hidden'}`} style={{ '--inspector-width': '372px' } as CSSProperties}>
       <main className="main">
+        <DetailBar list="tickets" ids={list.shown.map((t) => t.identifier)} id={drafts ? undefined : selected!} />
         {drafts ? (
           <Drafts />
-        ) : !conn ? (
-          <div className="empty">
-            <LoaderCircle size={18} className="spin" />
-          </div>
-        ) : !connected ? (
-          <ConnectLinear />
-        ) : !selected ? (
-          <TicketsIntro />
         ) : error ? (
           <div className="empty">
             <h2>{selected} could not be opened</h2>
@@ -145,50 +158,112 @@ export function TicketsWorkspace() {
   );
 }
 
-function TicketsIntro() {
-  const count = useStore((s) => s.tickets.list.length);
-  return (
-    <div className="empty">
-      <h2>Prepare the work before it starts</h2>
-      <p>Choose a ticket, hone it by hand or with a skill, then start work on it.</p>
-      <p className="small" style={{ maxWidth: 440 }}>
-        A ticket is what goes into the factory. The clearer it is, the less Claude has to guess. Each refining session and each work session stays linked to its ticket.
-      </p>
-      <button className="secondary bordered" onClick={() => newTicket()}>
-        <Plus size={13} /> New ticket
-      </button>
-      {count ? null : <p className="small">Nothing is assigned to you? Look under Unassigned on the left.</p>}
-    </div>
-  );
-}
-
-// ------------------------------------------------------------------ sidebar list
+// ------------------------------------------------------------------ the index
 
 /** What has happened to a ticket in this project, from the sessions started from it. */
 function phaseOf(links: TicketSessionLink[], ticketId: string): string | null {
   const own = links.filter((l) => l.ticketId === ticketId);
-  if (own.some((l) => l.purpose === 'work')) return 'work started';
-  if (own.some((l) => l.purpose === 'refine')) return 'refining';
+  if (own.some((l) => l.purpose === 'work')) return 'Work started';
+  if (own.some((l) => l.purpose === 'refine')) return 'Refining';
   return null;
 }
 
-/** Whether the list also shows the statuses other than Todo and In Progress; remembered in this browser. */
+/** Whether the page also shows the statuses other than Todo and In Progress; remembered in this browser. */
 const ALL_STATUSES = 'factory.ticketsAllStatuses';
 
-function TicketList() {
-  const t = useStore((s) => s.tickets);
-  const [q, setQ] = useState(t.query);
-  const [all, setAll] = useState(() => localStorage.getItem(ALL_STATUSES) === '1');
-  const me = t.connection?.viewer?.id;
-  const { first, rest } = useMemo(() => groupTickets(t.list, me), [t.list, me]);
-  const others = rest.reduce((n, g) => n + g.tickets.length, 0);
+/** The tickets by status, and which of the groups are on the page. */
+function useTicketList() {
+  const tickets = useStore((s) => s.tickets.list);
+  const me = useStore((s) => s.tickets.connection?.viewer?.id);
   // A search looks for a ticket whatever its status.
-  const searching = !!t.query.trim();
-  const showOthers = all || searching;
+  const searching = useStore((s) => !!s.tickets.query.trim());
+  const [all, setAll] = useState(() => localStorage.getItem(ALL_STATUSES) === '1');
+  const { first, rest } = useMemo(() => groupTickets(tickets, me), [tickets, me]);
+  const others = all || searching ? rest : [];
   const toggle = () => {
     localStorage.setItem(ALL_STATUSES, all ? '0' : '1');
     setAll(!all);
   };
+  return { first, rest, others, shown: [...first, ...others].flatMap((g) => g.tickets), searching, all, toggle };
+}
+
+function TicketIndex({ list }: { list: ReturnType<typeof useTicketList> }) {
+  const t = useStore((s) => s.tickets);
+  const drafts = useStore((s) => Object.values(s.newTicket.drafts).filter((d) => !isBlank(d)).length);
+  const connected = t.connection?.status === 'connected';
+  const { first, rest, others, searching } = list;
+  const inTeam = t.teams?.find((x) => x.key === t.team)?.name;
+  const where = inTeam ? ` in ${inTeam}` : '';
+  const refresh = () => {
+    void loadTickets();
+    void loadTicketTeams();
+  };
+  const source = connected ? `Linear · ${t.connection!.organization?.name ?? ''}` : t.connection?.status === 'rejected' ? 'Linear · key no longer accepted' : t.connection?.status === 'unreachable' ? 'Linear · not reachable' : 'Linear · not connected';
+
+  return (
+    <IndexPage
+      list="tickets"
+      lead={
+        t.connection ? (
+          <span title={connected ? `Signed in to Linear as ${t.connection.viewer?.name}` : undefined}>
+            <i className={`dot ${connected ? 'green' : t.connection.status === 'disconnected' ? '' : 'amber'}`} /> {source}
+          </span>
+        ) : null
+      }
+      actions={
+        <>
+          {connected ? (
+            <button className="icon-button" title="Read the list from Linear again" aria-label="Refresh the list" disabled={t.loading} onClick={refresh}>
+              <RefreshCw size={14} className={t.loading ? 'spin' : ''} />
+            </button>
+          ) : null}
+          {/* Drafts are not in Linear, so they are there without it too. */}
+          <button className="secondary bordered" title="Tickets you started and have not created yet" onClick={showDrafts}>
+            <FilePen size={13} /> Drafts{drafts ? <span className="ov-count">{drafts}</span> : null}
+          </button>
+          {connected ? (
+            <button className="primary" onClick={() => newTicket()}>
+              <Plus size={14} strokeWidth={2.4} /> New ticket
+            </button>
+          ) : null}
+        </>
+      }
+      filters={connected ? <TicketFilters /> : null}
+    >
+      {connected && t.error ? <p className="form-error">{t.error}</p> : null}
+      {!t.connection ? (
+        <IndexLoading />
+      ) : !connected ? (
+        <ConnectLinear />
+      ) : t.list.length === 0 && t.error ? null : !t.loaded ? (
+        <IndexLoading />
+      ) : t.list.length === 0 ? (
+        <IndexEmpty icon={Ticket} title={searching ? 'No tickets found' : t.scope === 'mine' ? 'Nothing is assigned to you' : 'Nothing is unassigned'}>
+          <p>{searching ? `No open ${t.scope === 'mine' ? 'tickets of yours' : 'unassigned tickets'}${where} match “${t.query.trim()}”.` : t.scope === 'mine' ? `No open tickets${where} are assigned to you. Others may be under Unassigned.` : `Every open ticket${where} has someone.`}</p>
+        </IndexEmpty>
+      ) : (
+        <>
+          {first.length === 0 && !searching ? <p className="index-note">Nothing in Todo or In Progress{where}.</p> : null}
+          {first.map((g) => (
+            <TicketRows key={g.key} group={g} />
+          ))}
+          {t.moreToDo ? <p className="index-note">The 50 most recently updated of these. Search to find others.</p> : null}
+          {rest.length && !searching ? (
+            <IndexMore name="Other statuses" count={`${rest.reduce((n, g) => n + g.tickets.length, 0)}${t.more ? '+' : ''}`} open={list.all} toggle={list.toggle} title={rest.map((g) => `${g.name}: ${g.tickets.length}`).join('\n')} />
+          ) : null}
+          {others.map((g) => (
+            <TicketRows key={g.key} group={g} />
+          ))}
+          {t.more && others.length ? <p className="index-note">Not all are listed, only the most recently updated. Search to find others.</p> : null}
+        </>
+      )}
+    </IndexPage>
+  );
+}
+
+function TicketFilters() {
+  const t = useStore((s) => s.tickets);
+  const [q, setQ] = useState(t.query);
   useEffect(() => {
     if (q === t.query) return;
     const timer = setTimeout(() => void setTicketFilter({ query: q }), 350);
@@ -196,133 +271,67 @@ function TicketList() {
   }, [q]);
   // Cleared from elsewhere, so that a ticket just created is not hidden.
   useEffect(() => setQ(t.query), [t.query]);
-  const refresh = () => {
-    void loadTickets();
-    void loadTicketTeams();
-  };
-  const teamName = t.teams?.find((x) => x.key === t.team)?.name;
-  const inTeam = teamName ? ` in ${teamName}` : '';
-  const connected = t.connection?.status === 'connected';
-  const source = connected ? `Linear · ${t.connection!.organization?.name ?? ''}` : t.connection?.status === 'rejected' ? 'Linear · key no longer accepted' : t.connection?.status === 'unreachable' ? 'Linear · not reachable' : 'Linear · not connected';
-
   return (
     <>
-      <div className="ticket-source" title={connected ? `Signed in to Linear as ${t.connection!.viewer?.name}` : undefined}>
-        <i className={`dot ${connected ? 'green' : t.connection?.status === 'disconnected' ? '' : 'amber'}`} />
-        <span>{source}</span>
-        {connected ? (
-          <button className="icon-button" title="New ticket" aria-label="New ticket" onClick={() => newTicket()}>
-            <Plus size={14} />
+      <div className="mini-tabs" role="tablist" aria-label="Whose tickets">
+        {(['mine', 'unassigned'] as const).map((scope) => (
+          <button key={scope} role="tab" aria-selected={t.scope === scope} className={t.scope === scope ? 'active' : ''} onClick={() => setTicketFilter({ scope })}>
+            {scope === 'mine' ? 'Mine' : 'Unassigned'}
           </button>
-        ) : null}
-        {connected ? (
-          <button className="icon-button" title="Refresh the list" aria-label="Refresh the list" disabled={t.loading} onClick={refresh}>
-            <RefreshCw size={12} className={t.loading ? 'spin' : ''} />
-          </button>
-        ) : null}
-        <TicketsMenu />
+        ))}
       </div>
-      {connected ? (
-        <section>
-          <label className="ticket-search">
-            <Search size={13} />
-            <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or ENG-123" aria-label="Search tickets" spellCheck={false} />
-          </label>
-          {t.teams && t.teams.length > 1 ? (
-            <select className="mini-select ticket-team" aria-label="Team" value={t.team} onChange={(e) => setTicketFilter({ team: e.target.value })}>
-              <option value="">All teams</option>
-              {t.teams.map((x) => (
-                <option key={x.key} value={x.key}>
-                  {x.name}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <div className="flex between" style={{ margin: '12px 4px 7px 10px' }}>
-            <p className="section-label" style={{ margin: 0 }}>
-              Tickets
-            </p>
-            <div className="mini-tabs" role="tablist" aria-label="Whose tickets">
-              {(['mine', 'unassigned'] as const).map((scope) => (
-                <button key={scope} role="tab" aria-selected={t.scope === scope} className={t.scope === scope ? 'active' : ''} onClick={() => setTicketFilter({ scope })}>
-                  {scope === 'mine' ? 'Mine' : 'Unassigned'}
-                </button>
-              ))}
-            </div>
-          </div>
-          {t.error ? <p className="sidebar-note form-error">{t.error}</p> : null}
-          {t.loaded && !t.error && t.list.length === 0 ? (
-            <p className="sidebar-note">{t.query.trim() ? `No open ${t.scope === 'mine' ? 'tickets of yours' : 'unassigned tickets'}${inTeam} match “${t.query.trim()}”.` : t.scope === 'mine' ? `No open tickets${inTeam} are assigned to you.` : `No open tickets${inTeam} are unassigned.`}</p>
-          ) : null}
-          {t.loaded && !t.error && t.list.length > 0 && first.length === 0 && !searching ? <p className="sidebar-note">Nothing in Todo or In Progress{inTeam}.</p> : null}
-          {first.map((g) => (
-            <TicketGroupRows key={g.key} group={g} />
+      {t.teams && t.teams.length > 1 ? (
+        <select className="mini-select" aria-label="Team" value={t.team} onChange={(e) => setTicketFilter({ team: e.target.value })}>
+          <option value="">All teams</option>
+          {t.teams.map((x) => (
+            <option key={x.key} value={x.key}>
+              {x.name}
+            </option>
           ))}
-          {t.moreToDo ? <p className="sidebar-note">The 50 most recently updated of these. Search to find others.</p> : null}
-          {others && !searching ? (
-            <button className="link ticket-see-more" aria-expanded={all} onClick={toggle} title={rest.map((g) => `${g.name}: ${g.tickets.length}`).join('\n')}>
-              {all ? <ChevronDown size={12} /> : <ChevronRight size={12} />} {all ? 'See less' : `See more · ${others}${t.more ? '+' : ''} in other statuses`}
-            </button>
-          ) : null}
-          {showOthers ? rest.map((g) => <TicketGroupRows key={g.key} group={g} />) : null}
-          {t.more && showOthers ? <p className="sidebar-note">Not all are listed, only the most recently updated. Search to find others.</p> : null}
-        </section>
-      ) : (
-        <p className="sidebar-note">Connect Linear to see the tickets assigned to you.</p>
-      )}
+        </select>
+      ) : null}
+      <span className="spacer" />
+      <label className="ticket-search">
+        <Search size={13} />
+        <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search, or ENG-123" aria-label="Search tickets" spellCheck={false} />
+      </label>
     </>
   );
 }
 
-/** The … at the top of the list. Drafts are not in Linear, so it is there without it too. */
-function TicketsMenu() {
-  const [open, setOpen] = useState(false);
-  const count = useStore((s) => Object.values(s.newTicket.drafts).filter((d) => !isBlank(d)).length);
-  return (
-    <div className="menu-anchor">
-      <button className="icon-button" title="More" aria-label="More" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Ellipsis size={14} />
-      </button>
-      {open ? (
-        <ul className="menu" role="menu" onMouseLeave={() => setOpen(false)}>
-          <li>
-            <button role="menuitem" onClick={() => (setOpen(false), showDrafts())}>
-              <span>Drafts{count ? ` (${count})` : ''}</span>
-              <span className="menu-hint">Tickets you started and have not created yet</span>
-            </button>
-          </li>
-        </ul>
-      ) : null}
-    </div>
-  );
-}
+const COLUMNS = { id: 'Ticket', title: 'Title', labels: 'Labels', project: 'Project', priority: 'Priority', time: 'Updated' };
 
-function TicketGroupRows({ group }: { group: TicketGroup }) {
-  const selected = useStore((s) => s.tickets.selected);
+function TicketRows({ group }: { group: TicketGroup }) {
   const links = useStore((s) => s.tickets.links);
   return (
-    <div className="ticket-group" role="group" aria-label={group.name}>
-      <p className="ticket-group-head">
-        <i className="status-dot" style={{ background: group.color }} /> {group.name} <span className="item-count">{group.tickets.length}</span>
-      </p>
-      {group.tickets.map((x) => (
-        <TicketRow key={x.id} t={x} active={x.identifier === selected} phase={phaseOf(links, x.id) ?? (group.key === 'new' ? x.state.name : null)} />
+    <IndexGroup name={group.name} heading color={group.color} count={group.tickets.length} columns={COLUMNS}>
+      {group.tickets.map((t) => (
+        <TicketRow key={t.id} t={t} phase={phaseOf(links, t.id) ?? (group.key === 'new' ? t.state.name : null)} />
       ))}
-    </div>
+    </IndexGroup>
   );
 }
 
-function TicketRow({ t, active, phase }: { t: TicketSummary; active: boolean; phase: string | null }) {
+function TicketRow({ t, phase }: { t: TicketSummary; phase: string | null }) {
   return (
-    <button className={`item ${active ? 'active' : ''}`} onClick={() => selectTicket(t.identifier)} title={`${t.identifier} ${t.title}`}>
-      <span>
-        <span className="item-title">{t.title}</span>
-        <small className="small">
-          {t.identifier}
-          {phase ? ` · ${phase}` : ''}
-        </small>
+    <IndexRow list="tickets" id={t.identifier} title={`${t.identifier} ${t.title}`}>
+      <span className="c-id">{t.identifier}</span>
+      <span className="c-title">
+        <b>{t.title}</b>
+        {phase ? <span className="index-chip">{phase}</span> : null}
       </span>
-    </button>
+      <span className="c-labels">
+        {t.labels.slice(0, 2).map((l) => (
+          <span key={l.name} className="ticket-label">
+            <i style={{ background: l.color }} /> {l.name}
+          </span>
+        ))}
+        {t.labels.length > 2 ? <span title={t.labels.map((l) => l.name).join(', ')}>+{t.labels.length - 2}</span> : null}
+      </span>
+      <span className="c-project">{t.project?.name}</span>
+      <span className="c-priority">{t.priority ? t.priorityLabel : null}</span>
+      <span className="c-time">{relativeTime(Date.parse(t.updatedAt))}</span>
+    </IndexRow>
   );
 }
 
@@ -399,6 +408,7 @@ function TicketView({ ticket, reload, replace }: { ticket: TicketDetail; reload:
             </button>
           </p>
         ) : null}
+        <LatestSession ticket={ticket} />
 
         <section className="detail-section">
           <div className="section-head">
@@ -430,7 +440,7 @@ function TicketView({ ticket, reload, replace }: { ticket: TicketDetail; reload:
         </section>
 
         <SubIssues ticket={ticket} open={selectTicket} />
-        <TicketComments ticket={ticket} />
+        <TicketComments ticket={ticket} onPosted={replace} />
       </article>
     </div>
   );
@@ -452,27 +462,6 @@ export function SubIssues({ ticket, open }: { ticket: TicketDetail; open: (ident
           </span>
         </button>
       ))}
-    </section>
-  );
-}
-
-export function TicketComments({ ticket }: { ticket: TicketDetail }) {
-  if (!ticket.comments.length) return null;
-  return (
-    <section className="detail-section">
-      <details className="ticket-comments">
-        <summary>
-          <h2>Comments ({ticket.comments.length})</h2>
-        </summary>
-        {ticket.comments.map((c) => (
-          <div key={c.id} className="ticket-comment">
-            <p className="small">
-              <b>{c.author ?? 'Someone'}</b> · {relativeTime(Date.parse(c.createdAt)).toLowerCase()}
-            </p>
-            <Markdown text={c.body} linearImages />
-          </div>
-        ))}
-      </details>
     </section>
   );
 }

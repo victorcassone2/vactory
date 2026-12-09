@@ -63,6 +63,24 @@ export function issue(n: number, fields: Partial<Issue> = {}): Issue {
   };
 }
 
+/** A comment as Linear returns it: by a teammate unless `fields` say otherwise. */
+export function comment(id: string, fields: Record<string, any> = {}) {
+  return {
+    id,
+    body: `Comment ${id}`,
+    createdAt: new Date(Date.UTC(2026, 11, 1)).toISOString(),
+    editedAt: null,
+    url: `https://linear.app/acme/issue/ENG-1#comment-${id}`,
+    quotedText: null,
+    resolvedAt: null,
+    parent: null,
+    user: { id: 'user-dana', name: 'Dana Design' },
+    externalUser: null,
+    botActor: null,
+    ...fields,
+  };
+}
+
 const teamId = (key: string) => `team-${key.toLowerCase()}`;
 
 export function fakeLinear() {
@@ -76,7 +94,7 @@ export function fakeLinear() {
     projects: {} as Record<string, { id: string; name: string; type: string }[]>,
     /** The status the teams' new tickets start in. */
     startIn: 'Backlog' as keyof typeof STATES,
-    /** The next create makes the ticket, but the connection drops before its answer arrives. */
+    /** The next create or comment is made, but the connection drops before its answer arrives. */
     loseNextAnswer: false,
     /** Each team's statuses, in no particular order, as Linear returns them. */
     states: Object.values(STATES) as { id: string; name: string; type: string; position: number; color: string }[],
@@ -89,6 +107,8 @@ export function fakeLinear() {
     /** Where each upload URL's file can be read once it has been put there. */
     uploads: new Map<string, string>(),
     unreachable: false,
+    /** Milliseconds each answer takes, as a real Linear's do: requests then overlap. */
+    delay: 0,
   };
 
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -127,6 +147,22 @@ export function fakeLinear() {
           throw new TypeError('fetch failed');
         }
         return { issueCreate: { success: true, issue: made } };
+      }
+      case 'VactoryComment': {
+        const { id, issueId, body, parentId, ...rest } = v.input;
+        if (Object.keys(rest).length) throw new Error(`Unexpected input ${Object.keys(rest)}`);
+        const i = find(issueId);
+        if (!i) throw new Error('Entity not found: Issue');
+        // As for tickets, what real Linear says to an id it already has is not known; that it posts nothing twice is what matters.
+        if (state.issues.some((x) => x.comments.nodes.some((c: any) => c.id === id))) throw new Error('Argument Validation Error - id already exists');
+        if (parentId && !i.comments.nodes.some((c: any) => c.id === parentId && !c.parent)) throw new Error('Argument Validation Error - parentId');
+        // Newest first, as Linear returns them.
+        i.comments.nodes.unshift(comment(id, { body, createdAt: new Date().toISOString(), url: `${i.url}#comment-${id}`, parent: parentId ? { id: parentId } : null, user: { id: viewer.id, name: viewer.name } }));
+        if (state.loseNextAnswer) {
+          state.loseNextAnswer = false;
+          throw new TypeError('fetch failed');
+        }
+        return { commentCreate: { success: true } };
       }
       case 'VactoryStates':
         return { teams: { nodes: state.teams.some((t) => t.key === v.team) ? [{ states: { nodes: state.states.map((s) => ({ ...s })) } }] : [] } };
@@ -185,6 +221,7 @@ export function fakeLinear() {
       const { query, variables } = JSON.parse(String(init.body));
       const name = /^(?:query|mutation)\s+(\w+)/.exec(query)?.[1] ?? '?';
       state.operations.push({ name, variables, auth });
+      if (state.delay) await new Promise((r) => setTimeout(r, state.delay));
       if (!auth || !state.keys.has(auth)) return json(401, { errors: [{ message: 'Authentication required, not authenticated', extensions: { code: 'AUTHENTICATION_ERROR', type: 'authentication error' } }] });
       try {
         return json(200, { data: graphql(name, variables) });
