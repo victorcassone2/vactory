@@ -11,12 +11,12 @@ import type { Tier, TierKind } from './skills';
 
 export type Phase = 'work' | 'review' | 'pr' | 'done';
 
-/** The `pr` phase is Monitor: the pull request is open and its review comments are watched (M-D1). */
-export const PHASE_LABEL: Record<Phase, string> = { work: 'Work', review: 'Review', pr: 'Monitor', done: 'Done' };
+/** The `pr` phase is PRs (called Monitor until 2026-12-09; the ids kept that name): the pull request is open and its review comments are watched (M-D1). */
+export const PHASE_LABEL: Record<Phase, string> = { work: 'Work', review: 'Review', pr: 'PR', done: 'Done' };
 
-/** Why a session belongs to the item. monitor: addresses review comments on the pull request's branch. */
+/** Why a session belongs to the item. monitor: a PR session, which addresses review comments on the pull request's branch. */
 export type WorkSessionRole = 'work' | 'follow-up' | 'check' | 'improve' | 'monitor';
-export const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', monitor: 'Monitor', check: 'Check', improve: 'Improve' };
+export const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', monitor: 'PR', check: 'Check', improve: 'Improve' };
 
 export type WorkCheckout =
   /** A worktree; baseRef is the branch it started from, e.g. "origin/staging", recorded when the item was created. */
@@ -181,14 +181,33 @@ export interface PrComment extends PrCommentReply {
   /** GitHub's node id (a thread's own id for a thread). */
   id: string;
   kind: 'comment' | 'review' | 'thread';
-  review?: { state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING' };
-  /** The thread's first comment is the entry's own author and body; the rest are replies. */
-  thread?: { path: string; line?: number; originalLine?: number; resolved: boolean; outdated: boolean; replies: PrCommentReply[] };
+  /** `commit`: the commit the review was about. */
+  review?: { state: 'APPROVED' | 'CHANGES_REQUESTED' | 'COMMENTED' | 'DISMISSED' | 'PENDING'; commit?: string };
+  /**
+   * The thread's first comment is the entry's own author and body; the rest are replies. `line` (and
+   * `startLine` for several) are on the pull request's latest diff, on `side` (and `startSide`).
+   */
+  thread?: { path: string; line?: number; originalLine?: number; side?: 'LEFT' | 'RIGHT'; startLine?: number; startSide?: 'LEFT' | 'RIGHT'; resolved: boolean; outdated: boolean; replies: PrCommentReply[] };
 }
 
 /** GET /projects/:id/work/:item/monitor: the pull request's comments as GitHub returned them at `readAt`. */
 export interface PrActivity {
-  pr: { number: number; url: string; state: 'open' | 'merged' | 'closed'; isDraft: boolean; reviewDecision?: string };
+  /** `branch` is the head branch, `base` the one it would merge into. */
+  pr: {
+    number: number;
+    url: string;
+    title: string;
+    author: string;
+    branch: string;
+    base: string;
+    state: 'open' | 'merged' | 'closed';
+    isDraft: boolean;
+    reviewDecision?: string;
+    /** GitHub's word for the author's standing in the repository, e.g. FIRST_TIME_CONTRIBUTOR. */
+    authorAssociation?: string;
+    /** The person has a review of their own pending on GitHub (started on the website, not submitted). */
+    pendingReview?: true;
+  };
   merge: PrMerge;
   /** Oldest first. */
   comments: PrComment[];
@@ -196,6 +215,32 @@ export interface PrActivity {
   truncated: boolean;
   /** Commits on the branch that origin does not have (origin/<branch>..refs/heads/<branch>); null when origin has no such branch. */
   unpushed: number | null;
+  readAt: string;
+}
+
+/** GET /projects/:id/prs/:number: a pull request read for itself, not for a piece of work (nothing is counted in a checkout). */
+export type PrRead = Omit<PrActivity, 'unpushed'>;
+
+/** An open pull request in the project's repository, as `gh pr list` returned it (Observed). Never stored. */
+export interface OpenPr {
+  number: number;
+  url: string;
+  title: string;
+  author: string;
+  /** The person's own, by their GitHub login. */
+  you: boolean;
+  isDraft: boolean;
+  branch: string;
+  base: string;
+  createdAt: string;
+  reviewDecision?: string;
+}
+
+/** GET /projects/:id/prs: the open pull requests, the most recently opened first. */
+export interface OpenPrList {
+  prs: OpenPr[];
+  /** GitHub has more than these. */
+  more: boolean;
   readAt: string;
 }
 
@@ -256,10 +301,10 @@ export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unp
   const blocked = (code: string, error: string): MergeGate => ({ blocked: { code, error }, problems });
   if (a.pr.state !== 'open') return blocked('phase', `The pull request is ${a.pr.state}.`);
   if (a.pr.isDraft) return blocked('draft', 'It is a draft. Mark it ready for review first.');
-  if (a.merge.mergeable === 'conflicts' || a.merge.state === 'DIRTY') return blocked('conflicts', 'It has conflicts with its base branch. Ask the Monitor session to merge the base into this branch and resolve them.');
+  if (a.merge.mergeable === 'conflicts' || a.merge.state === 'DIRTY') return blocked('conflicts', 'It has conflicts with its base branch. Ask the PR session to merge the base into this branch and resolve them.');
   if (a.unpushed) return blocked('unpushed', `${n(a.unpushed, 'commit')} here ${a.unpushed === 1 ? 'is' : 'are'} not on GitHub. Push first.`);
   if (a.merge.state === 'BLOCKED') return blocked('rules', 'The base branch’s rules on GitHub do not allow it yet (a required review or check).');
-  if (a.merge.state === 'BEHIND') return blocked('behind', 'The base branch’s rules require this branch to be up to date. Ask the Monitor session to merge the base into it.');
+  if (a.merge.state === 'BEHIND') return blocked('behind', 'The base branch’s rules require this branch to be up to date. Ask the PR session to merge the base into it.');
   if (a.merge.mergeable === 'unknown') return blocked('unknown', 'GitHub is still working out whether it can be merged. Try again in a moment.');
   if (!a.merge.head || !a.merge.methods.length) return blocked('unknown', 'GitHub did not say how this can be merged.');
   return { blocked: null, problems };

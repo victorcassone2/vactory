@@ -30,13 +30,19 @@ export function ReviewersField({ itemId, chosen, onChange, typed, onType }: { it
   const login = typed.trim().replace(/^@/, '');
   // Someone GitHub did not list: it says whether they can review.
   const other = !matches.length && /^[A-Za-z0-9][\w-]*$/.test(login) && !chosen.includes(login) ? login : null;
+  // The list opens when the field is entered or a name typed, and closes once someone is chosen or removed.
   const add = (l: string) => {
     onChange([...chosen, l]);
     onType('');
+    setOpen(false);
+  };
+  const remove = (l: string) => {
+    onChange(chosen.filter((x) => x !== l));
+    setOpen(false);
   };
   const nameOf = (l: string) => people?.find((p) => p.login === l)?.name;
   return (
-    <div className="reviewers" onFocus={() => setOpen(true)} onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setOpen(false)}>
+    <div className="reviewers" onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setOpen(false)}>
       <label className="field-label" htmlFor="pr-reviewers">
         Reviewers (optional)
       </label>
@@ -45,7 +51,7 @@ export function ReviewersField({ itemId, chosen, onChange, typed, onType }: { it
           {chosen.map((l) => (
             <span key={l} className="reviewer" title={l}>
               {nameOf(l) ?? l}
-              <button type="button" aria-label={`Do not ask ${l}`} onClick={() => onChange(chosen.filter((x) => x !== l))}>
+              <button type="button" aria-label={`Do not ask ${l}`} onMouseDown={(e) => e.preventDefault()} onClick={() => remove(l)}>
                 <X size={11} />
               </button>
             </span>
@@ -59,7 +65,11 @@ export function ReviewersField({ itemId, chosen, onChange, typed, onType }: { it
         autoComplete="off"
         spellCheck={false}
         placeholder="Name or GitHub login"
-        onChange={(e) => onType(e.target.value)}
+        onFocus={() => setOpen(true)}
+        onChange={(e) => {
+          onType(e.target.value);
+          setOpen(true);
+        }}
         onKeyDown={(e) => {
           if (e.key === 'Escape') onType('');
           if (e.key !== 'Enter') return;
@@ -69,7 +79,8 @@ export function ReviewersField({ itemId, chosen, onChange, typed, onType }: { it
         }}
       />
       {open || typed.trim() ? (
-        <div className="picker">
+        // Clicking a person leaves the cursor in the field, ready for the next name.
+        <div className="picker" onMouseDown={(e) => e.preventDefault()}>
           {matches.map((p) => (
             <button key={p.login} type="button" className="item" onClick={() => add(p.login)}>
               <span>

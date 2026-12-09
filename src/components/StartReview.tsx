@@ -26,11 +26,11 @@ export function StartReview({ state, item, git }: { state: SessionState; item?: 
   if (kind === 'refine' || kind === 'improve') return null;
   if (item && item.phase !== 'work') {
     if (!inReview(item)) return null;
-    // Once the pull request is open, the work is looked at in Monitor.
+    // Once the pull request is open, the work is looked at in PRs.
     const monitor = item.phase === 'pr';
     return (
-      <button className="secondary" onClick={() => openWork(item)} title={monitor ? 'Open this pull request’s review comments in Monitor' : 'Open this work in Review'}>
-        <GitPullRequestArrow size={12} /> {monitor ? 'Open Monitor' : 'Open Review'}
+      <button className="secondary" onClick={() => openWork(item)} title={monitor ? 'Open this pull request’s review comments in PRs' : 'Open this work in Review'}>
+        <GitPullRequestArrow size={12} /> {monitor ? 'Open PR' : 'Open Review'}
       </button>
     );
   }

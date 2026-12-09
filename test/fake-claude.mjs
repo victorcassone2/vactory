@@ -193,6 +193,14 @@ async function turn(text) {
     await streamText(mid, 'Here is the draft.\n```pr-title\nAdd name search to the scoreboard\n```\n```pr-body\n## Summary\nSearch players by name.\n\n```ts\nsearchPlayers("ann")\n```\n\n## Verification\nunknown\n```');
     return finish();
   }
+  if (text.includes('```review-comments')) {
+    // A check of someone else's pull request: a report, then the proposals ($FAKE_CLAUDE_REVIEW, JSON; default none).
+    if (process.env.FAKE_CLAUDE_LOG) appendFileSync(`${process.env.FAKE_CLAUDE_LOG}.drafts`, `${JSON.stringify(text)}\n`);
+    const reply = `Checked the pull request in ${cwd}.\n\n- major: something to look at\n\n\`\`\`review-comments\n${process.env.FAKE_CLAUDE_REVIEW ?? '[]'}\n\`\`\``;
+    await streamText(mid, reply);
+    record(reply, 'assistant', mid);
+    return finish();
+  }
   const branch = /BRANCH:([\w./-]+)/.exec(text)?.[1];
   if (branch) {
     // Claude switches the folder to the work's branch (creating it if needed); the next entry records it.

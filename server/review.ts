@@ -2,7 +2,7 @@
  * What git says about a work item's checkout: where its code is, what it is measured against, and
  * whether there is anything to review. All observed; nothing here changes the repository.
  */
-import type { CheckoutInfo, SessionKind } from '../shared/api';
+import type { CheckoutInfo, SessionKind, SessionKindInfo } from '../shared/api';
 import { workSessionOf, type Check, type Finding, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { conflict } from './errors';
 import { baseBranchOf, branchFacts, checkoutListed, defaultBase, diffStat, gitStatus, mergeBase, refExists, treeFingerprint, type BranchFacts } from './git';
@@ -80,6 +80,12 @@ export const NOT_REVIEWED: Partial<Record<SessionKind, string>> = {
   refine: 'This session refines a ticket; there is no code of its own to review.',
   improve: 'This session works on the production system, not on code to review.',
 };
+
+/** A check of someone else's pull request has no work of the person's to review (R4, R8). */
+export const OTHERS_PR = 'This session checks someone else’s pull request; there is no work of yours to review.';
+
+/** Why Start Review refuses a session of this kind, or null. */
+export const reviewRefusal = (info: SessionKindInfo): string | null => NOT_REVIEWED[info.kind] ?? (info.kind === 'check' && info.about?.pr !== undefined && !info.about.workItemId ? OTHERS_PR : null);
 
 /**
  * The branch Start Review reviews for a session (K5). A worktree is the session's own, so it is what

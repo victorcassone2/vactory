@@ -115,8 +115,8 @@ function NavList() {
       <NavItem
         id="monitor"
         icon={<GitPullRequest size={size} />}
-        label="Monitor"
-        title="Phase 4: review comments on open pull requests, from people and bots"
+        label="PRs"
+        title="Phase 4: review comments on open pull requests, from people and bots; and every open pull request in the repository"
         trail={
           newOnPrs || openPrs ? (
             <>

@@ -6,6 +6,7 @@
 import type { SessionKind, SessionKindInfo, SessionOrigin } from '../shared/api';
 import type { WorkItem, WorkSession, WorkSessionRole } from '../shared/work';
 import type { ImproveStore } from './improve';
+import type { ReviewStore } from './prReviews';
 import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
 
@@ -13,6 +14,7 @@ export interface KindSources {
   tickets: TicketStore;
   work: WorkStore;
   improve: ImproveStore;
+  reviews: ReviewStore;
 }
 
 /** When a session has several records (only with data from before kinds existed), the first kind here wins (K-D1). */
@@ -37,8 +39,8 @@ function startedIn(item: WorkItem, s: WorkSession): SessionOrigin | undefined {
 }
 
 /** The kind of every session Vactory has a record of, and where it was started; a session missing from the map is Other. */
-export async function sessionKinds(projectId: string, { tickets, work, improve }: KindSources): Promise<Map<string, SessionKindInfo>> {
-  const [refines, items, improvements] = await Promise.all([tickets.sessions(projectId), work.list(projectId), improve.get(projectId)]);
+export async function sessionKinds(projectId: string, { tickets, work, improve, reviews }: KindSources): Promise<Map<string, SessionKindInfo>> {
+  const [refines, items, improvements, prReviews] = await Promise.all([tickets.sessions(projectId), work.list(projectId), improve.get(projectId), reviews.list(projectId)]);
   const out = new Map<string, SessionKindInfo>();
   const add = (sessionId: string, info: SessionKindInfo) => {
     const had = out.get(sessionId);
@@ -52,6 +54,8 @@ export async function sessionKinds(projectId: string, { tickets, work, improve }
       add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', ...(from ? { startedIn: from } : {}), about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier, ...(i.ticket.title ? { ticketTitle: i.ticket.title } : {}) } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
     }
   }
+  // Checks of someone else's pull request, started in PRs (R8).
+  for (const r of prReviews) for (const c of r.checks) add(c.sessionId, { kind: 'check', startedIn: 'monitor', about: { pr: r.pr.number, skill: c.skill } });
   for (const l of improvements.sessions) {
     // Sessions about an observation from before this was recorded count as started in Improve.
     const from = l.startedIn ?? (l.purpose === 'investigate-observation' ? 'improve' : undefined);

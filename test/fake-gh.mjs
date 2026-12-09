@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stand-in for the GitHub CLI (gh 2.15.0's flags): `auth status`, `pr view`, `pr create`, `pr ready`,
+// A stand-in for the GitHub CLI (gh 2.15.0's flags): `auth status`, `pr view`, `pr list`, `pr create`, `pr ready`,
 // `pr merge`, and the read-only `api graphql` (a pull request's comments, reviews, threads, checks and
 // mergeability) and `api user`; `repo view --json assignableUsers` ($FAKE_GH_STATE's `people`; none: it fails)
 // and the search for who reviewed the person's pull requests (from `requested` and `activity.reviews`; `noSearch`: it fails),
@@ -10,6 +10,12 @@
 // (which lists have a next page). Its `merge` is { mergeable, state, checks (GraphQL contexts), head, on }:
 // `head` overrides what the remote branch has; `on` says what `pr merge` does: 'queue' (accepts, merges
 // nothing), 'fail' (refuses), 'fail-merged' (merges, then fails, as when the answer is lost).
+// Reviews of a pull request (docs/plans/review-others-prs.md): `pr list --search review-requested:@me` (its
+// `requested` has the person), `pr view --json body`, its files as GitHub's diff has them (from origin, the
+// merge-base of `baseRefName` with refs/pull/<n>/head; `files` overrides), and the review POST, which like
+// GitHub takes all of it or none: a line outside that diff is a 422. Its `review` says what the POST does:
+// 'refuse' (422), 'lost' (posts it, then fails with no answer), 'down' (posts nothing, no answer).
+// `pending`: the person has a pending review on GitHub; `association`: GitHub's word for the author.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
@@ -42,6 +48,20 @@ if (args[0] === 'pr' && args[1] === 'view') {
   const pr = state.prs.find((p) => p.url === key || String(p.number) === key || p.headRefName === key);
   if (!pr) fail(`no pull requests found for branch "${key}"`);
   process.stdout.write(`${JSON.stringify(fields(pr, flag('--json') ?? 'url'))}\n`);
+  process.exit(0);
+}
+
+if (args[0] === 'pr' && args[1] === 'list') {
+  // gh 2.15: the newest first; author is { login }. A pull request's `author` defaults to the person.
+  if (!state.auth) fail('gh: To use GitHub CLI, please authenticate.');
+  if (flag('--state') !== 'open') fail('fake gh: expected --state open');
+  const search = flag('--search');
+  if (search !== undefined && search !== 'review-requested:@me') fail('fake gh: unexpected search');
+  const me = state.login ?? 'octo-me';
+  const list = state.prs.filter((p) => p.state === 'OPEN' && (!search || (p.requested ?? []).includes(me))).reverse().slice(0, Number(flag('--limit') ?? 30));
+  const out = `${JSON.stringify(list.map((p) => fields({ ...p, author: { login: p.author ?? state.login ?? 'octo-me' }, createdAt: p.createdAt ?? '2026-01-02T10:00:00Z' }, flag('--json'))))}\n`;
+  // A long list is more than a pipe holds: exit only once it is written, as gh does.
+  await new Promise((done) => process.stdout.write(out, done));
   process.exit(0);
 }
 
@@ -115,6 +135,88 @@ if (args[0] === 'api' && args.at(-3)?.endsWith('/requested_reviewers')) {
   process.exit(0);
 }
 
+// GitHub's own diff of a pull request: from its repository (origin), the merge-base of the base branch with its head.
+function prPatches(pr) {
+  if (pr.files) return pr.files;
+  const originDir = execFileSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
+  const g = (...a) => execFileSync('git', ['--git-dir', originDir, ...a], { encoding: 'utf8' });
+  const head = g('rev-parse', `refs/pull/${pr.number}/head`).trim();
+  const mb = g('merge-base', `refs/heads/${pr.baseRefName}`, head).trim();
+  const names = g('diff', '--name-only', '-M', mb, head).split('\n').filter(Boolean);
+  return names.map((filename) => {
+    const d = g('diff', '-M', mb, head, '--', filename);
+    const at = d.indexOf('\n@@');
+    return at < 0 ? { filename } : { filename, patch: d.slice(at + 1).replace(/\n$/, '') };
+  });
+}
+/** Whether a line on a side is inside one of a patch's hunks (what GitHub takes a comment on). */
+function inPatch(patch, line, side) {
+  let o = 0;
+  let n = 0;
+  for (const l of (patch ?? '').split('\n')) {
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
+    if (h) {
+      o = Number(h[1]);
+      n = Number(h[2]);
+      continue;
+    }
+    if (l.startsWith('\\')) continue;
+    if (l.startsWith('+')) {
+      if (side === 'RIGHT' && n === line) return true;
+      n++;
+    } else if (l.startsWith('-')) {
+      if (side === 'LEFT' && o === line) return true;
+      o++;
+    } else {
+      if ((side === 'RIGHT' ? n : o) === line) return true;
+      o++;
+      n++;
+    }
+  }
+  return false;
+}
+
+if (args[0] === 'api' && args[1] === '--hostname' && /^repos\/acme\/shop\/pulls\/\d+\/files\?per_page=100$/.test(args[3] ?? '')) {
+  if (args.join(' ') !== `api --hostname github.com ${args[3]} --paginate --jq .[] | {filename, patch}`) fail('fake gh: unexpected arguments');
+  const pr = state.prs.find((p) => `repos/acme/shop/pulls/${p.number}/files?per_page=100` === args[3]);
+  if (!pr) fail('gh: Not Found (HTTP 404)');
+  for (const f of prPatches(pr)) process.stdout.write(`${JSON.stringify({ filename: f.filename, patch: f.patch ?? null })}\n`);
+  process.exit(0);
+}
+
+if (args[0] === 'api' && args.at(-3)?.endsWith('/reviews')) {
+  if (args.join(' ') !== `api --method POST --hostname github.com ${args.at(-3)} --input -`) fail('fake gh: unexpected arguments');
+  const pr = state.prs.find((p) => `repos/acme/shop/pulls/${p.number}/reviews` === args.at(-3));
+  if (!pr) fail('gh: Not Found (HTTP 404)');
+  const r = JSON.parse(stdin);
+  const unprocessable = (message) => {
+    process.stdout.write(`${JSON.stringify({ message: 'Unprocessable Entity', errors: [message], documentation_url: 'https://docs.github.com/rest' })}\n`);
+    fail('gh: Unprocessable Entity (HTTP 422)');
+  };
+  if (pr.review === 'down') fail('error connecting to api.github.com');
+  if (pr.review === 'refuse') unprocessable('Something about the review');
+  if (!/^[0-9a-f]{40}$/.test(r.commit_id ?? '')) unprocessable('commit_id is not a commit');
+  if (!['APPROVE', 'REQUEST_CHANGES', 'COMMENT'].includes(r.event)) unprocessable('event is not valid');
+  if ((r.event === 'REQUEST_CHANGES' || (r.event === 'COMMENT' && !(r.comments ?? []).length)) && !r.body) unprocessable('Body is required');
+  if (pr.pending) unprocessable('User can only have one pending review per pull request');
+  const patches = prPatches(pr);
+  for (const c of r.comments ?? []) {
+    const f = patches.find((x) => x.filename === c.path);
+    const start = c.start_line === undefined || inPatch(f?.patch, c.start_line, c.start_side ?? c.side ?? 'RIGHT');
+    if (!f || !inPatch(f.patch, c.line, c.side ?? 'RIGHT') || !start) unprocessable('Line could not be resolved');
+  }
+  const id = 9000 + (pr.submitted ?? []).length;
+  const html_url = `${pr.url}#pullrequestreview-${id}`;
+  pr.submitted = [...(pr.submitted ?? []), r];
+  const a = (pr.activity ??= {});
+  const st = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED', COMMENT: 'COMMENTED' }[r.event];
+  a.reviews = [...(a.reviews ?? []), { id: `PRR_${id}`, author: { login: state.login ?? 'octo-me', __typename: 'User' }, state: st, submittedAt: new Date().toISOString(), url: html_url, body: r.body ?? '', commit: { oid: r.commit_id } }];
+  save(state);
+  if (pr.review === 'lost') fail('error connecting to api.github.com');
+  process.stdout.write(`${JSON.stringify({ id, html_url, state: st, commit_id: r.commit_id })}\n`);
+  process.exit(0);
+}
+
 if (args[0] === 'api' && args[1] === 'user') {
   if (!state.auth) fail('gh: To use GitHub CLI, please authenticate.');
   process.stdout.write(`${flag('--jq') === '.login' ? (state.login ?? 'octo-me') : JSON.stringify({ login: state.login ?? 'octo-me' })}\n`);
@@ -137,6 +239,13 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     process.stdout.write(`${JSON.stringify({ data: { search: { nodes } } })}\n`);
     process.exit(0);
   }
+  if (vars.query === '@-' && stdin.includes('$author: String!')) {
+    // The person's own last reviews of a pull request.
+    const pr = state.prs.find((p) => p.number === vars.number && p.url.includes(`/${vars.owner}/${vars.repo}/pull/`));
+    const nodes = (pr?.activity?.reviews ?? []).filter((r) => r.author?.login === vars.author).slice(-20).map((r) => ({ url: r.url, state: r.state, submittedAt: r.submittedAt, commit: r.commit ?? null }));
+    process.stdout.write(`${JSON.stringify({ data: { repository: { pullRequest: pr ? { reviews: { nodes } } : null } } })}\n`);
+    process.exit(0);
+  }
   if (vars.query !== '@-' || !stdin.includes('reviewThreads')) fail('fake gh: expected the query on standard input');
   if (typeof vars.number !== 'number') fail('fake gh: number must be an integer (-F)');
   const pr = state.prs.find((p) => p.number === vars.number && p.url.includes(`/${vars.owner}/${vars.repo}/pull/`));
@@ -146,7 +255,7 @@ if (args[0] === 'api' && args[1] === 'graphql') {
   }
   const a = pr.activity ?? {};
   const list = (k) => ({ pageInfo: { hasNextPage: !!a.more?.[k] }, nodes: a[k] ?? [] });
-  const { number, state: st, isDraft, url, headRefName, reviewDecision } = pr;
+  const { number, title, state: st, isDraft, url, headRefName, baseRefName, reviewDecision } = pr;
   const m = pr.merge ?? {};
   const merging = {
     mergeable: m.mergeable ?? 'MERGEABLE',
@@ -155,7 +264,7 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     commits: { nodes: [{ commit: { statusCheckRollup: m.checks ? { contexts: { pageInfo: { hasNextPage: false }, nodes: m.checks } } : null } }] },
   };
   const allowed = { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, viewerDefaultMergeMethod: 'SQUASH', ...state.repository };
-  process.stdout.write(`${JSON.stringify({ data: { repository: { ...allowed, pullRequest: { number, state: st, isDraft, url, headRefName, reviewDecision: reviewDecision || null, updatedAt: new Date().toISOString(), ...merging, comments: list('comments'), reviews: list('reviews'), reviewThreads: list('reviewThreads') } } } })}\n`);
+  process.stdout.write(`${JSON.stringify({ data: { repository: { ...allowed, pullRequest: { number, title, author: { login: pr.author ?? state.login ?? 'octo-me', __typename: 'User' }, ...(pr.association ? { authorAssociation: pr.association } : {}), pendingReviews: { totalCount: pr.pending ? 1 : 0 }, state: st, isDraft, url, headRefName, baseRefName, reviewDecision: reviewDecision || null, updatedAt: new Date().toISOString(), ...merging, comments: list('comments'), reviews: list('reviews'), reviewThreads: list('reviewThreads') } } } })}\n`);
   process.exit(0);
 }
 

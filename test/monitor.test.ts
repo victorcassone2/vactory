@@ -13,10 +13,11 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { isNewComment, type PrActivity, type PrComment, type WorkItem } from '../shared/work';
+import { isNewComment, type OpenPr, type PrActivity, type PrComment, type PrRead, type WorkItem } from '../shared/work';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { PR_ACTIVITY_QUERY } from '../server/github';
+import { normalizeOpenPr } from '../server/monitor';
 import { MemorySecret } from '../server/secrets';
 import { fakeLinear, GOOD_KEY, issue } from './fake-linear';
 import { apiClient, commit, draftPrompts, FAKE_CLAUDE, git, gitRepo, launches, tempDir, waitFor } from './helpers';
@@ -184,7 +185,7 @@ afterAll(async () => {
   delete process.env.CLAUDE_CONFIG_DIR;
   // M2, over everything this file ran: gh only read the pull request (and created it, in set-up), with
   // the fixed query on stdin and nothing from a comment in its arguments; git never forced anything.
-  const allowed = ['auth status', 'pr view', 'pr create', 'api graphql', 'api user'];
+  const allowed = ['auth status', 'pr view', 'pr list', 'pr create', 'api graphql', 'api user'];
   const calls = ghLog();
   expect(calls.some((g) => g.args[1] === 'graphql')).toBe(true);
   for (const g of calls) {
@@ -197,6 +198,7 @@ afterAll(async () => {
       expect(g.stdin).toBe(PR_ACTIVITY_QUERY);
     }
     if (g.args[1] === 'user') expect(g.args).toEqual(['api', 'user', '--jq', '.login']);
+    if (g.args[1] === 'list') expect(g.args).toEqual(['pr', 'list', '--state', 'open', '--limit', '101', '--json', 'number,title,url,author,isDraft,headRefName,baseRefName,createdAt,reviewDecision']);
   }
   for (const a of gitLog()) expect(a).not.toMatch(/(^|\s)(--force\S*|-f)(\s|$)/);
 });
@@ -211,7 +213,7 @@ describe('reading the pull request (M1, M6)', () => {
     const r = await monitor(p.id);
     expect(r.status).toBe(200);
     const a: PrActivity = r.body.activity;
-    expect(a.pr).toEqual({ number: p.number, url: p.url, state: 'open', isDraft: false });
+    expect(a.pr).toEqual({ number: p.number, url: p.url, title: 'ENG-1', author: ME, branch: p.branch, base: 'staging', state: 'open', isDraft: false });
     expect(a.truncated).toBe(false);
     expect(a.unpushed).toBe(0);
     expect(a.comments.map((c) => c.id)).toEqual(['PRRT_done', 'IC_human', 'IC_linear', 'PRR_changes', 'PRR_ok', 'PRRT_open']);
@@ -425,7 +427,7 @@ describe('addressing comments (M3, M4) and pushing (M2)', () => {
     const rejected = await push(p.id);
     expect(rejected.status).toBe(409);
     expect(rejected.body.code).toBe('push');
-    expect(rejected.body.error).toContain('Ask the Monitor session to pull them first.');
+    expect(rejected.body.error).toContain('Ask the PR session to pull them first.');
     // Once fetched, Vactory refuses before pushing.
     git(p.cwd, 'fetch', '-q', 'origin', p.branch);
     const before = gitLog().length;
@@ -567,5 +569,114 @@ describe('the prompt quotes', () => {
     expect(commentWhere(t({ outdated: true, resolved: true, originalLine: 12 }))).toBe('on a.rb:12 (outdated), resolved thread');
     expect(commentWhere({ review: { state: 'APPROVED' } } as PrComment)).toBe('review: approved');
     expect(commentWhere({} as PrComment)).toBe('conversation comment');
+  });
+});
+
+describe('PRs › Open PRs: every open pull request in the repository, read-only', () => {
+  const openPrs = () => call(`/projects/${projectId}/prs`);
+  const openPr = (n: number | string, refresh = false) => call(`/projects/${projectId}/prs/${n}${refresh ? '?refresh=1' : ''}`);
+  /** Someone else's draft, opened on GitHub: no work item has it. */
+  function theirs(over: object = {}) {
+    const s = ghState();
+    const number = s.prs.length + 1;
+    const pr = { number, url: `https://github.com/acme/shop/pull/${number}`, headRefName: 'dana/spike', baseRefName: 'staging', title: 'Spike: cache the cart', body: '', state: 'OPEN', isDraft: true, mergedAt: null, reviewDecision: '', author: 'dana', createdAt: '2026-01-03T09:00:00Z', ...over };
+    s.prs.push(pr);
+    setGh(s);
+    return pr;
+  }
+
+  it('lists the open ones, whoever opened them, the newest first; closed and merged ones are not listed', async () => {
+    const mine = await inMonitor(6);
+    const other = theirs();
+    const r = await openPrs();
+    expect(r.status).toBe(200);
+    expect(r.body.more).toBe(false);
+    const listed = r.body.prs as OpenPr[];
+    expect(listed[0]).toEqual({ number: other.number, url: other.url, title: 'Spike: cache the cart', author: 'dana', you: false, isDraft: true, branch: 'dana/spike', base: 'staging', createdAt: '2026-01-03T09:00:00Z' });
+    expect(listed.find((x) => x.number === mine.number)).toMatchObject({ url: mine.url, author: ME, you: true, isDraft: false, branch: mine.branch });
+    const open = ghState().prs.filter((x: any) => x.state === 'OPEN').map((x: any) => x.number);
+    expect(listed.map((x) => x.number).sort()).toEqual(open.sort());
+  });
+
+  it('reads one that is not Vactory’s work by its number: its comments, and nothing about it is kept', async () => {
+    const other = theirs({ isDraft: false });
+    seed(other.url);
+    const items = (await factory.work.list(projectId)).length;
+    await openPrs();
+    const graphql = () => ghLog().filter((l) => l.args[1] === 'graphql').length;
+    const before = graphql();
+    const r = await openPr(other.number);
+    expect(r.status).toBe(200);
+    const a: PrRead = r.body.activity;
+    expect(a.pr).toEqual({ number: other.number, url: other.url, title: 'Spike: cache the cart', author: 'dana', branch: 'dana/spike', base: 'staging', state: 'open', isDraft: false });
+    expect(a.comments.map((c) => c.id)).toEqual(['PRRT_done', 'IC_human', 'IC_linear', 'PRR_changes', 'PRR_ok', 'PRRT_open']);
+    expect('unpushed' in a).toBe(false);
+    expect(graphql()).toBe(before + 1); // listed, so its URL is known: no `pr view` first
+    expect((await openPr(other.number)).body.activity.readAt).toBe(a.readAt); // at most a minute old
+    expect((await openPr(other.number, true)).body.activity.readAt).not.toBe(a.readAt);
+    expect((await factory.work.list(projectId)).length).toBe(items);
+  });
+
+  it('finds one it has not listed with gh, and says when there is no such pull request', async () => {
+    const other = theirs();
+    const views = () => ghLog().filter((l) => l.args[1] === 'view').length;
+    const before = views();
+    expect((await openPr(other.number)).body.activity.pr.url).toBe(other.url);
+    expect(views()).toBe(before + 1);
+    const none = await openPr(999);
+    expect(none.status).toBe(404);
+    expect(none.body.error).toContain('#999');
+    for (const bad of ['0', 'abc', '1e3', '-1', '12345678901']) expect((await openPr(bad)).status).toBe(400);
+  });
+
+  it('M6: a read of a piece of work’s pull request from here observes it too: merged moves the work to Done, by GitHub', async () => {
+    const p = await inMonitor(7);
+    const s = ghState();
+    Object.assign(s.prs.find((x: any) => x.url === p.url), { state: 'MERGED', mergedAt: new Date().toISOString() });
+    setGh(s);
+    const r = await openPr(p.number, true);
+    expect(r.body.activity.pr.state).toBe('merged');
+    const item = await factory.work.get(projectId, p.id);
+    expect(item).toMatchObject({ phase: 'done', pr: { state: 'merged' } });
+    expect(item.history.at(-1)).toMatchObject({ phase: 'done', by: 'github' });
+    expect((await openPrs()).body.prs.some((x: OpenPr) => x.number === p.number)).toBe(false);
+  });
+
+  it('lists at most 100, and says GitHub has more', async () => {
+    const saved = ghState();
+    const s = structuredClone(saved);
+    for (let i = 0; i < 101; i++) {
+      const number = s.prs.length + 1;
+      s.prs.push({ number, url: `https://github.com/acme/shop/pull/${number}`, headRefName: `b${number}`, baseRefName: 'staging', title: `PR ${number}`, body: '', state: 'OPEN', isDraft: false, author: 'dana' });
+    }
+    setGh(s);
+    try {
+      const r = (await openPrs()).body;
+      expect(r).toMatchObject({ more: true });
+      expect(r.prs).toHaveLength(100);
+    } finally {
+      setGh(saved);
+    }
+  });
+
+  it('says why when gh cannot list them', async () => {
+    const saved = ghState();
+    setGh({ ...saved, auth: false });
+    try {
+      const r = await openPrs();
+      expect(r.status).toBe(409);
+      expect(r.body.error).toContain('authenticate');
+    } finally {
+      setGh(saved);
+    }
+  });
+
+  it('takes gh’s list as it is: a bot by its name, nothing that is not a pull request of its URL', () => {
+    const raw = { number: 3, url: 'https://github.com/acme/shop/pull/3', title: 'Bump', author: { login: 'app/dependabot' }, isDraft: false, headRefName: 'deps', baseRefName: 'main', createdAt: 'x', reviewDecision: 'APPROVED' };
+    expect(normalizeOpenPr(raw, 'octo-me')).toMatchObject({ author: 'dependabot', you: false, reviewDecision: 'APPROVED' });
+    expect(normalizeOpenPr({ ...raw, author: { login: 'Octo-Me' } }, 'octo-me')?.you).toBe(true);
+    expect(normalizeOpenPr({ ...raw, author: null }, null)?.author).toBe('ghost');
+    expect(normalizeOpenPr({ ...raw, number: 4 }, null)).toBeNull();
+    expect(normalizeOpenPr({ ...raw, url: 'https://evil.example/x' }, null)).toBeNull();
   });
 });

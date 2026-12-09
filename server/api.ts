@@ -18,7 +18,8 @@ import { projectSkills } from './skills';
 import { Preferences, type Project, type Store } from './store';
 import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
-import { NOT_REVIEWED, reviewBranch, reviewFacts } from './review';
+import type { ReviewStore } from './prReviews';
+import { NOT_REVIEWED, reviewBranch, reviewFacts, reviewRefusal } from './review';
 import { newWorktreeCheckout, sessionWorktreeName } from './worktrees';
 
 export interface ApiDeps {
@@ -27,6 +28,7 @@ export interface ApiDeps {
   improve: ImproveStore;
   work: WorkStore;
   tickets: TicketStore;
+  reviews: ReviewStore;
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
 }
@@ -66,7 +68,7 @@ export async function requestCheckout(manager: SessionManager, project: Project,
   return { kind: 'worktree', path, name: checkoutName(path), exists, ...(!exists && (await manager.transcriptOf(project, String(session))) ? { removed: true } : {}) };
 }
 
-export function createApi({ store, manager, improve, work, tickets, claudeVersion, claudeAuth }: ApiDeps): Router {
+export function createApi({ store, manager, improve, work, tickets, reviews, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
   const existingCheckout = async (project: Project, session: unknown) => {
     const c = await requestCheckout(manager, project, session);
@@ -123,7 +125,7 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
     const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 60));
     const wanted = originParam(req.query.startedIn);
     const live = manager.statuses(project.id);
-    const kinds = await sessionKinds(project.id, { tickets, work, improve });
+    const kinds = await sessionKinds(project.id, { tickets, work, improve, reviews });
     const listed = (sessionId: string) => !wanted || kindOf(kinds, sessionId).startedIn === wanted;
     // Claude Code keeps each checkout's transcripts apart: the project's folder and each worktree.
     const checkouts = await projectCheckouts(project.path);
@@ -164,7 +166,7 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
     for (const project of store.listProjects()) {
       const held = manager.statuses(project.id);
       if (!held.size) continue;
-      const kinds = await sessionKinds(project.id, { tickets, work, improve });
+      const kinds = await sessionKinds(project.id, { tickets, work, improve, reviews });
       for (const sessionId of held.keys()) out[sessionId] = kindOf(kinds, sessionId).kind;
     }
     res.json(out);
@@ -202,10 +204,11 @@ export function createApi({ store, manager, improve, work, tickets, claudeVersio
     const status: CheckoutStatus = git ? { ...git, checkout } : { isRepo: false, files: [], checkout };
     if (session !== undefined && req.query.review === '1' && git?.isRepo) {
       const sessionId = String(session);
-      const { kind } = kindOf(await sessionKinds(project.id, { tickets, work, improve }), sessionId);
+      const info = kindOf(await sessionKinds(project.id, { tickets, work, improve, reviews }), sessionId);
+      const { kind } = info;
       if (kind === 'check' || NOT_REVIEWED[kind]) {
-        // A check opens its work's Review; refining and improving have nothing to review (K4).
-        status.review = { kind, onBase: false, blocked: NOT_REVIEWED[kind] ?? null };
+        // A check opens its work's Review; refining and improving have nothing to review (K4); a check of someone else's pull request has no work (R4).
+        status.review = { kind, onBase: false, blocked: reviewRefusal(info) };
       } else {
         const item = await work.bySession(project.id, sessionId);
         const r = await reviewFacts(project, checkout.path, item, git, await reviewBranch(project, manager, checkout, item, sessionId));

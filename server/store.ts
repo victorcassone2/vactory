@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
-import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
+import { ALLOWED_PERMISSION_MODES, EFFORTS, MODEL_ALIASES } from './claude/adapter';
 import { notFound } from './errors';
 import { validateProjectDir } from './paths';
 
@@ -29,6 +29,12 @@ export const Preferences = z
      * decide (as in a terminal). bypassPermissions is not a valid value.
      */
     defaultPermissionMode: z.enum(ALLOWED_PERMISSION_MODES).nullable().optional(),
+    /**
+     * The model and effort every Claude Code process Vactory starts uses (--model, --effort): sessions,
+     * drafts and configuration reads. null/absent: no flag, so Claude Code's own settings decide.
+     */
+    model: z.enum(MODEL_ALIASES).nullable().optional(),
+    effort: z.enum(EFFORTS).nullable().optional(),
     /**
      * Where "ENG-1368" in a reply links to. Absent or "auto": found automatically in the person's
      * sessions; an object: their own choice; null: no links.

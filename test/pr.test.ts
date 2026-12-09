@@ -408,7 +408,7 @@ describe('Commit in Review (D3)', () => {
       git(root, 'branch', '-q', '-D', 'elsewhere');
     }
     await call(`/projects/${projectId}/work/${id}/phase`, { method: 'POST', body: { to: 'work' } });
-    expect((await commitIn(id, {})).body.error).toBe('Commit here while the work is in Review or Monitor.');
+    expect((await commitIn(id, {})).body.error).toBe('Commit here while the work is in Review or PRs.');
     expect(git(wt, 'rev-parse', 'HEAD')).toBe(head);
     expect(status(wt)).toEqual(['?? fine.ts']);
   });

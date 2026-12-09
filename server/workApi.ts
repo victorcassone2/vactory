@@ -23,7 +23,8 @@ import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
 import { branchVsOrigin } from './monitor';
 import type { PullRequests } from './pullRequests';
-import { hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, NOT_REVIEWED, requireCheckout, reviewBranch, reviewFacts } from './review';
+import type { ReviewStore } from './prReviews';
+import { hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, requireCheckout, reviewBranch, reviewFacts, reviewRefusal } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
 import { checkPrompt, clip, commitDraftPrompt, learnEvidence, monitorPrompt, parseCommitDraft, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { SessionManager } from './sessions';
@@ -46,6 +47,7 @@ export interface WorkDeps {
   prs: PullRequests;
   adapter: ClaudeCodeAdapter;
   afterMerge: AfterMerge;
+  reviews: ReviewStore;
 }
 
 /** Pull request templates GitHub recognises, in the order it looks for them. */
@@ -76,7 +78,7 @@ const COMMENT_IDS = z.array(z.string().min(1).max(200)).max(100);
 /** The files a commit, or its message, is for. */
 const COMMIT_PATHS = z.array(z.string().min(1).max(4096)).min(1, 'Choose the files to commit').max(10_000);
 
-const BEHIND = 'The remote has commits this branch does not. Ask the Monitor session to pull them first.';
+const BEHIND = 'The remote has commits this branch does not. Ask the PR session to pull them first.';
 
 /** A comment's first line of text, for an observation's title: without HTML (bots' comments are full of it) or Markdown marks. */
 const firstLine = (text: string) =>
@@ -107,7 +109,7 @@ export async function reviewSkills(system: SystemService, manager: SessionManage
   return [...out.values()];
 }
 
-export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge }: WorkDeps): Router {
+export function createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge, reviews }: WorkDeps): Router {
   const api = Router();
   const { observePr, activityOf, chosenComments } = prs;
   const project = (req: Request) => store.getProject(String(req.params.projectId));
@@ -196,7 +198,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const { on } = body(z.object({ on: z.string().trim().min(1, 'Write what it is waiting for').max(5000) }).strict(), req);
     res.json(
       await work.update(p.id, itemParam(req), (i) => {
-        if (i.phase !== 'work' && i.phase !== 'review') throw conflict(i.phase === 'pr' ? 'Its pull request is open: it waits for its reviewers in Monitor.' : 'This work is done.');
+        if (i.phase !== 'work' && i.phase !== 'review') throw conflict(i.phase === 'pr' ? 'Its pull request is open: it waits for its reviewers in PRs.' : 'This work is done.');
         if (i.waiting) i.waiting.on = on;
         else movePhase(i, 'review', 'you', on.slice(0, 2000), on);
       }),
@@ -207,7 +209,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   async function closeWork(p: Project, id: string): Promise<WorkItem> {
     let item = await work.get(p.id, id);
     if (item.phase === 'done') return item;
-    const openPr = `Pull request${item.pr?.number ? ` #${item.pr.number}` : ''} is open, so GitHub decides when this work is done: merge it in Monitor, or close it on GitHub.`;
+    const openPr = `Pull request${item.pr?.number ? ` #${item.pr.number}` : ''} is open, so GitHub decides when this work is done: merge it in PRs, or close it on GitHub.`;
     if (item.phase === 'pr') throw conflict(openPr);
     // Work sent back from Monitor still has its pull request, which is not polled meanwhile: ask GitHub.
     if (item.pr?.url && item.pr.state !== 'closed') {
@@ -607,7 +609,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
 
   /** The files the person chose to commit, in Review or Monitor, on the work's own branch. Fewer than asked for when some have nothing to commit any more. */
   async function toCommit(p: Project, item: WorkItem, paths: string[]) {
-    if (item.phase !== 'review' && item.phase !== 'pr') throw conflict('Commit here while the work is in Review or Monitor.');
+    if (item.phase !== 'review' && item.phase !== 'pr') throw conflict('Commit here while the work is in Review or PRs.');
     const { root, git } = await requireCheckout(p, item, { tree: true });
     if (git.checkedOutInstead) throw conflict(`The project’s folder has ${git.checkedOutInstead} checked out, not ${git.branch}.`);
     if (!git.branch || git.branch === 'HEAD') throw conflict('This work’s checkout has no branch to commit to.');
@@ -696,7 +698,20 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     res.json(await activityOf(p, await work.get(p.id, itemParam(req)), req.query.refresh === '1'));
   });
 
-  /** The person opened the pull request's Monitor screen: comments until now are no longer new. */
+  // ---------------------------------------------------------------- PRs › Open PRs: the repository's open pull requests, whoever opened them
+
+  api.get('/projects/:projectId/prs', async (req, res) => {
+    res.json(await prs.openPrs(project(req)));
+  });
+
+  /** One of them, read for itself: its comments, reviews and threads, read-only (M1, M2). */
+  api.get('/projects/:projectId/prs/:number', async (req, res) => {
+    const number = Number(req.params.number);
+    if (!/^[1-9]\d{0,9}$/.test(String(req.params.number))) throw badRequest('Not a pull request number.');
+    res.json({ activity: await prs.openPrRead(project(req), number, req.query.refresh === '1') });
+  });
+
+  /** The person opened the pull request's screen in PRs: comments until now are no longer new. */
   api.post('/projects/:projectId/work/:item/monitor/seen', async (req, res) => {
     const p = project(req);
     const id = itemParam(req);
@@ -715,7 +730,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const input = body(z.object({ comments: COMMENT_IDS, notes: z.string().max(20_000).default(''), newSession: z.boolean().default(false) }).strict(), req);
     if (!input.comments.length && !input.notes.trim()) throw badRequest('Choose comments, or write what Claude should do.');
     const before = await work.get(p.id, id);
-    if (before.phase !== 'pr') throw conflict('Comments are addressed while the pull request is open, in Monitor.');
+    if (before.phase !== 'pr') throw conflict('Comments are addressed while the pull request is open, in PRs.');
     const { item, comments, activity } = await chosenComments(p, before, input.comments);
     if (item.phase !== 'pr') throw conflict(`The pull request was ${item.pr?.state ?? 'closed'} meanwhile.`);
     if (!(await itemRoot(p, item))) throw conflict('This work’s checkout no longer exists.');
@@ -768,7 +783,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   api.post('/projects/:projectId/work/:item/monitor/push', async (req, res) => {
     const p = project(req);
     const item = await work.get(p.id, itemParam(req));
-    if (item.phase !== 'pr' || !item.pr?.url) return refuse(res, 'phase', 'Push is for work in Monitor, while its pull request is open.');
+    if (item.phase !== 'pr' || !item.pr?.url) return refuse(res, 'phase', 'Push is for work in PRs, while its pull request is open.');
     const root = await itemRoot(p, item);
     if (!root) throw conflict('This work’s checkout no longer exists.');
     const branch = item.pr.branch;
@@ -784,7 +799,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   api.post('/projects/:projectId/work/:item/pr/ready', async (req, res) => {
     const p = project(req);
     const item = await work.get(p.id, itemParam(req));
-    if (item.phase !== 'pr' || !item.pr?.url) return refuse(res, 'phase', 'Only an open pull request, in Monitor, can be marked ready for review.');
+    if (item.phase !== 'pr' || !item.pr?.url) return refuse(res, 'phase', 'Only an open pull request, in PRs, can be marked ready for review.');
     const r = await github.ready((await itemRoot(p, item)) ?? p.path, item.pr.url);
     const read = await activityOf(p, item, true);
     if (read.activity.pr.isDraft) return refuse(res, 'ready', `GitHub still has it as a draft: ${r.stderr.trim().slice(-600) || 'gh gave no reason'}`);
@@ -808,7 +823,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     merging.add(key);
     try {
       const before = await work.get(p.id, id);
-      if (before.phase !== 'pr' || !before.pr?.url) return refuse(res, 'phase', 'Merge is for work in Monitor, while its pull request is open.');
+      if (before.phase !== 'pr' || !before.pr?.url) return refuse(res, 'phase', 'Merge is for work in PRs, while its pull request is open.');
       const url = before.pr.url;
       let read = await activityOf(p, before, true);
       // GitHub works out mergeability when it is asked, so the first answer after a push can be unknown.
@@ -890,8 +905,9 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const p = project(req);
     const sessionId = String(req.params.sessionId);
     if (!SESSION_ID_RE.test(sessionId)) throw badRequest('Invalid session id');
-    const { kind } = kindOf(await sessionKinds(p.id, { tickets, work, improve }), sessionId);
-    const refused = NOT_REVIEWED[kind];
+    const info = kindOf(await sessionKinds(p.id, { tickets, work, improve, reviews }), sessionId);
+    const { kind } = info;
+    const refused = reviewRefusal(info);
     if (refused) throw conflict(refused);
     const checkout = await requestCheckout(manager, p, sessionId);
     if (!checkout.exists) throw conflict(checkout.removed ? 'This session’s worktree was removed, so there is nothing to review.' : 'This session has not run yet, so there is nothing to review.');

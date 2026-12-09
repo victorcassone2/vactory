@@ -1,5 +1,5 @@
 /**
- * The index pages of Work (Tickets, Review, Monitor): everything there is, in groups of rows with the same
+ * The index pages of Work (Tickets, Review, PRs): everything there is, in groups of rows with the same
  * columns, and what one row opens. Each page's columns are in styles.css, under its own class.
  */
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, LoaderCircle, type LucideIcon } from 'lucide-react';
@@ -8,13 +8,13 @@ import { useStore, workHref, type WorkList } from '../lib/store';
 
 export type IndexList = Exclude<WorkList, 'sessions'>;
 
-const NAME: Record<IndexList, string> = { tickets: 'Tickets', review: 'Review', monitor: 'Monitor' };
+const NAME: Record<IndexList, string> = { tickets: 'Tickets', review: 'Review', monitor: 'PRs' };
 
 /** How far each list was scrolled, so that coming back to it is coming back to the same place. */
 const scrolled = new Map<string, number>();
 
-/** `title`: a page of its own within the list's (`list` is then where its link back goes). */
-export function IndexPage({ list, title, lead, actions, filters, children }: { list: IndexList; title?: string; lead: ReactNode; actions?: ReactNode; filters?: ReactNode; children: ReactNode }) {
+/** `title`: a page of its own within the list's (`list` is then where its link back goes). `table`: a class for columns other than the list's own. */
+export function IndexPage({ list, title, lead, actions, filters, table, children }: { list: IndexList; title?: string; lead: ReactNode; actions?: ReactNode; filters?: ReactNode; table?: string; children: ReactNode }) {
   const back = useStore((s) => workHref(s, list));
   // Where this page is: the address names it (already written when it is drawn).
   const place = location.hash;
@@ -23,7 +23,7 @@ export function IndexPage({ list, title, lead, actions, filters, children }: { l
     ref.current!.scrollTop = scrolled.get(place) ?? 0;
   }, [place]);
   return (
-    <main className={`main overview index ${list}`}>
+    <main className={`main overview index ${table ?? list}`}>
       <div className="overview-scroll" ref={ref} onScroll={(e) => scrolled.set(place, e.currentTarget.scrollTop)}>
         <div className="overview-inner">
           <header className="ov-head">
@@ -83,9 +83,9 @@ export function IndexMore({ name, count, open, toggle, title }: { name: string; 
   );
 }
 
-/** One thing in the list. A link, so ⌘-click opens it in a new tab; its cells are the page's columns. */
-export function IndexRow({ list, id, title, children }: { list: IndexList; id: string; title: string; children: ReactNode }) {
-  const href = useStore((s) => workHref(s, list, id));
+/** One thing in the list. A link, so ⌘-click opens it in a new tab; its cells are the page's columns. `to`: an address other than the list's own for it. */
+export function IndexRow({ list, id, title, to, children }: { list: IndexList; id: string; title: string; to?: string; children: ReactNode }) {
+  const href = useStore((s) => to ?? workHref(s, list, id));
   return (
     <a className="index-row" href={href} title={title}>
       {children}
@@ -123,9 +123,11 @@ export function IndexOpening() {
 /**
  * Above what a row opened: the way back to the list, and to the ones before and after it there (`ids`, in the
  * list's order). Going from one to the next is not a step of its own, so Back still returns to the list.
+ * `href`: the list's address, when it is not the list's own (a tab of it).
  */
-export function DetailBar({ list, ids = [], id }: { list: IndexList; ids?: string[]; id?: string }) {
-  const index = useStore((s) => workHref(s, list));
+export function DetailBar({ list, ids = [], id, href }: { list: IndexList; ids?: string[]; id?: string; href?: string }) {
+  const own = useStore((s) => workHref(s, list));
+  const index = href ?? own;
   const at = id ? ids.indexOf(id) : -1;
   const go = (to: string) => location.replace(`${index}/${encodeURIComponent(to)}`);
   return (

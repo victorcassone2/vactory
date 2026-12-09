@@ -12,7 +12,7 @@ import type { KindFilter, Tier, TierBoard } from '../../shared/skills';
 import type { NewTicketDraft } from '../../shared/newTicketDraft';
 import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
-import { inReview, isNewComment, workSessionOf, type MergeMethod, type PrActivity, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { inReview, isNewComment, workSessionOf, type MergeMethod, type OpenPrList, type PrActivity, type PrRead, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 
 export interface Project {
@@ -35,7 +35,7 @@ export const SESSION_FILTERS: { id: SessionFilter; label: string; empty: string 
   { id: 'all', label: 'All', empty: 'No Claude Code sessions in this project yet.' },
   { id: 'tickets', label: 'Tickets', empty: 'No sessions started from a ticket in this project yet.' },
   { id: 'review', label: 'Review', empty: 'No sessions started in Review in this project yet.' },
-  { id: 'monitor', label: 'Monitor', empty: 'No sessions started in Monitor in this project yet.' },
+  { id: 'monitor', label: 'PRs', empty: 'No sessions started in PRs in this project yet.' },
   { id: 'improve', label: 'Improve', empty: 'No sessions started in Improve in this project yet.' },
 ];
 
@@ -87,6 +87,9 @@ export interface AppState {
   settingsOpen: boolean;
   /** Vactory-only starting permission mode; null leaves it to Claude Code's settings. */
   defaultPermissionMode: string | null;
+  /** The model and effort every Claude Code process Vactory starts uses; null leaves each to Claude Code's settings. */
+  claudeModel: string | null;
+  claudeEffort: string | null;
   /** The Linear preference: "auto" (found in your sessions), your own choice, or null (off). */
   linearPref: 'auto' | LinearLinks | null;
   /** What Vactory found in recent sessions (local files only). */
@@ -211,6 +214,19 @@ export interface AppState {
     showMerged: boolean;
     /** The page of all merged pull requests on screen, from 1; null: not that page. */
     mergedPage: number | null;
+    /** PRs' tab: the pull requests of Vactory's work (Mine), or every open one in the repository (Open PRs). */
+    prsTab: 'mine' | 'open';
+    /** The pull request Open PRs shows, by number; null: its list. */
+    openNumber: number | null;
+  };
+  /** PRs › Open PRs: the repository's open pull requests, and each one opened, as GitHub returned them (never stored). */
+  openPrs: {
+    list: OpenPrList | null;
+    /** Which of them GitHub asks the person to review (null: gh could not say), and which they are reviewing here (R-D9). */
+    groups: { requested: number[] | null; reviewing: number[] } | null;
+    error: string | null;
+    activity: Record<number, PrRead>;
+    errors: Record<number, string>;
   };
   /** Monitor: each pull request's comments as GitHub returned them at the last read (by work item; never stored). */
   monitor: {
@@ -225,6 +241,7 @@ export interface AppState {
 /** In the URL in place of a ticket, and of a piece of work in Monitor (no identifier or id looks like them). */
 const DRAFTS_SEGMENT = 'drafts';
 const MERGED_SEGMENT = 'merged';
+const OPEN_SEGMENT = 'open';
 
 let state: AppState = {
   ready: false,
@@ -255,6 +272,8 @@ let state: AppState = {
   addingProject: false,
   settingsOpen: false,
   defaultPermissionMode: null,
+  claudeModel: null,
+  claudeEffort: null,
   linearPref: 'auto',
   linearDetected: null,
   linear: null,
@@ -269,7 +288,8 @@ let state: AppState = {
   newTicket: { open: null, drafts: {}, generating: {}, options: null, error: null },
   ticketSkills: null,
   worktrees: null,
-  work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null },
+  work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, prsTab: 'mine', openNumber: null },
+  openPrs: { list: null, groups: null, error: null, activity: {}, errors: {} },
   monitor: { activity: {}, errors: {}, hidden: {} },
   reviewSkills: null,
   improveSkills: null,
@@ -511,6 +531,8 @@ export async function boot() {
     addingProject: b.projects.length === 0,
     inspectorWidth: prefs.inspectorWidth ?? 354,
     defaultPermissionMode: prefs.defaultPermissionMode ?? null,
+    claudeModel: prefs.model ?? null,
+    claudeEffort: prefs.effort ?? null,
     linearPref: prefs.linear === undefined ? 'auto' : prefs.linear,
     inspectorTab: prefs.inspectorTab ?? 'context',
     ticketSkills: prefs.ticketSkills ?? null,
@@ -539,7 +561,7 @@ export async function boot() {
 
 /**
  * #overview/<project>, #work/<project>/<session>, #work/<project>/tickets/<identifier>, #work/<project>/review/<item>,
- * #work/<project>/monitor/<item>, #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>;
+ * #work/<project>/monitor/<item> (PRs, Mine), #work/<project>/monitor/open/<number> (PRs, Open PRs), #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>;
  * the older #<project>/<session> still works.
  */
 function readHash() {
@@ -561,7 +583,14 @@ function applyHash() {
   } else if (h.workspace === 'work' && (h.a === 'review' || h.a === 'monitor')) {
     setSidebar({ workList: h.a });
     const merged = h.a === 'monitor' && h.b === MERGED_SEGMENT;
-    setWork({ selected: merged ? null : h.b, mergedPage: merged ? Math.max(1, Math.floor(Number(h.c)) || 1) : null });
+    const open = h.a === 'monitor' && h.b === OPEN_SEGMENT;
+    const number = Number(h.c);
+    setWork({
+      selected: merged || open ? null : h.b,
+      mergedPage: merged ? Math.max(1, Math.floor(Number(h.c)) || 1) : null,
+      prsTab: open ? 'open' : 'mine',
+      openNumber: open && Number.isSafeInteger(number) && number > 0 ? number : null,
+    });
   } else if (h.workspace === 'work') {
     // The named session first, so the one open until now is never on screen (and seen) in between.
     if (h.a !== state.activeSessionId) void openSession(h.a);
@@ -659,7 +688,8 @@ export function selectProject(projectId: string) {
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
     tickets: { ...s.tickets, links: [], skills: [], created: [] },
-    work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null },
+    work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, prsTab: 'mine', openNumber: null },
+    openPrs: { list: null, groups: null, error: null, activity: {}, errors: {} },
     monitor: { ...s.monitor, activity: {}, errors: {} },
     overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
   }));
@@ -746,6 +776,12 @@ export async function setDefaultPermissionMode(mode: string | null) {
   setState({ defaultPermissionMode: mode });
 }
 
+/** The model or effort for every Claude Code process Vactory starts from now on; null: Claude Code's own setting. */
+export async function setClaudeChoice(key: 'model' | 'effort', value: string | null) {
+  await api('/preferences', { method: 'PUT', body: { [key]: value } });
+  setState(key === 'model' ? { claudeModel: value } : { claudeEffort: value });
+}
+
 export function setInspector(patch: Partial<Pick<AppState, 'inspectorOpen' | 'inspectorWidth' | 'inspectorTab'>>) {
   setState(patch);
   const persisted: Record<string, unknown> = {};
@@ -774,6 +810,9 @@ const seg = (v: string | null | undefined) => (v ? `/${encodeURIComponent(v)}` :
 
 /** The address of one of Work's index pages, or of one thing listed there: a link to it can also be opened in a new tab. */
 export const workHref = (s: AppState, list: Exclude<WorkList, 'sessions'>, id?: string | null) => `#work/${s.projectId}/${list}${seg(id)}`;
+
+/** The address of PRs' Open PRs tab, or of one pull request there. */
+export const openPrsHref = (s: AppState, number?: number | null) => `${workHref(s, 'monitor', OPEN_SEGMENT)}${number ? `/${number}` : ''}`;
 
 /** The address of a page of all the merged pull requests. */
 export const mergedHref = (s: AppState, page = 1) => `${workHref(s, 'monitor', MERGED_SEGMENT)}${page > 1 ? `/${page}` : ''}`;
@@ -805,7 +844,9 @@ export function writeHash() {
           ? `#work/${s.projectId}${seg(s.activeSessionId)}`
           : s.workList === 'monitor' && s.work.mergedPage
             ? mergedHref(s, s.work.mergedPage)
-            : workHref(s, s.workList, s.workList !== 'tickets' ? s.work.selected : s.tickets.drafts ? DRAFTS_SEGMENT : s.tickets.selected);
+            : s.workList === 'monitor' && s.work.prsTab === 'open'
+              ? openPrsHref(s, s.work.openNumber)
+              : workHref(s, s.workList, s.workList !== 'tickets' ? s.work.selected : s.tickets.drafts ? DRAFTS_SEGMENT : s.tickets.selected);
   if (hash === location.hash) return;
   if (stepped) history.replaceState(null, '', hash);
   else history.pushState(null, '', hash);
@@ -843,7 +884,7 @@ export function showList(list: WorkList | 'system' | 'skills' | 'improve') {
     setWorkspace(list);
   } else {
     setTickets({ selected: null, drafts: false });
-    setWork({ selected: null, showMerged: false, mergedPage: null });
+    setWork({ selected: null, showMerged: false, mergedPage: null, prsTab: 'mine', openNumber: null });
     setSidebar({ workList: list });
     setWorkspace('work');
   }
@@ -1234,7 +1275,7 @@ export function upsertWorkItem(item: WorkItem) {
 }
 
 export function selectWorkItem(id: string | null) {
-  setWork({ selected: id, mergedPage: null });
+  setWork({ selected: id, mergedPage: null, prsTab: 'mine', openNumber: null });
   writeHash();
 }
 
@@ -1425,6 +1466,48 @@ export async function reloadWorkItem(itemId: string) {
 /** Reads every open pull request of the project. */
 export function pollMonitor() {
   return Promise.all(state.work.items.filter((i) => i.phase === 'pr' && i.pr?.url).map((i) => loadMonitor(i.id)));
+}
+
+// ------------------------------------------------------------------ PRs › Open PRs (the repository's, whoever opened them)
+
+/** Shows one of PRs' tabs, on its list. */
+export function showPrsTab(tab: AppState['work']['prsTab']) {
+  setWork({ selected: null, mergedPage: null, prsTab: tab, openNumber: null });
+  writeHash();
+}
+
+function setOpenPrs(fn: (o: AppState['openPrs']) => Partial<AppState['openPrs']>) {
+  setState((s) => ({ openPrs: { ...s.openPrs, ...fn(s.openPrs) } }));
+}
+
+/** Lists the repository's open pull requests; what was listed before stays on screen meanwhile. */
+export async function loadOpenPrs(): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  // The groups come apart from the list: a list GitHub gave is shown even when the search for requests fails.
+  void api<NonNullable<AppState['openPrs']['groups']>>(`/projects/${projectId}/prs-groups`).then(
+    (groups) => void (state.projectId === projectId && setOpenPrs(() => ({ groups }))),
+    () => {},
+  );
+  try {
+    const list = await api<OpenPrList>(`/projects/${projectId}/prs`);
+    if (state.projectId === projectId) setOpenPrs(() => ({ list, error: null }));
+  } catch (err) {
+    if (state.projectId === projectId) setOpenPrs(() => ({ error: (err as Error).message }));
+  }
+}
+
+/** Reads one open pull request's comments (the server asks GitHub at most once a minute unless `refresh`). */
+export async function loadOpenPr(number: number, refresh = false): Promise<void> {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  try {
+    const r = await api<{ activity: PrRead }>(`/projects/${projectId}/prs/${number}${refresh ? '?refresh=1' : ''}`);
+    if (state.projectId === projectId) setOpenPrs((o) => ({ activity: { ...o.activity, [number]: r.activity }, errors: omit(o.errors, String(number)) }));
+  } catch (err) {
+    if (state.projectId === projectId) setOpenPrs((o) => ({ errors: { ...o.errors, [number]: (err as Error).message } }));
+    if (refresh) throw err;
+  }
 }
 
 const NONE: string[] = [];

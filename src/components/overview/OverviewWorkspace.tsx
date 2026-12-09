@@ -330,7 +330,7 @@ function ActivityCard({ feed, loading }: { feed: ActivityEntry[]; loading: boole
 
 // ------------------------------------------------------------------ the board
 
-const LIST_NAME: Record<WorkList, string> = { tickets: 'Tickets', sessions: 'Sessions', review: 'Review', monitor: 'Monitor' };
+const LIST_NAME: Record<WorkList, string> = { tickets: 'Tickets', sessions: 'Sessions', review: 'Review', monitor: 'PRs' };
 
 function LaneHead({ title, count, list }: { title: string; count: number | null; list: WorkList }) {
   return (

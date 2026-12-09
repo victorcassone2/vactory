@@ -88,6 +88,8 @@ One sentence each. Every one gets a test (§7), and each test is checked by brea
 |---|---|
 | M1 | Comments shown are what GitHub returned at the last read, with author, Bot flag, kind, location and resolved or outdated state; Vactory keeps only their ids and when it used them, never a copy. |
 | M2 | Vactory never writes to GitHub; its only outward write in Monitor is `git push origin <branch>` of the work's own branch, on the person's click, never with force. |
+
+M2 was changed on 2026-12-09 by the person's decision in `docs/plans/review-others-prs.md` §2: *Vactory's writes to GitHub are Create pull request (with its reviewers), Push, Mark ready for review, Merge and Submit review, each on the person's click.* Submit review is the only one that posts comments, and only the person's own (R1, R3).
 | M3 | A Monitor session works on the pull request's branch: in the work's worktree, or in the project's folder after Claude is asked to switch to that branch (K6); never on another checkout. |
 | M4 | A session receives only the comments the person selected, quoted with author and link and marked as review feedback from GitHub, after the person's own notes. |
 | M5 | Learning from comments records an Improve observation linked to the work and the comments, and its session sees the whole chain: ticket, refine sessions, work session, checks with verdicts, findings, and the selected comments. |

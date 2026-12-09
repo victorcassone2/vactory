@@ -29,7 +29,7 @@ export function SessionBar({ sessionId }: { sessionId: string }) {
   // Until Start Review (and once closed without it) the work is only here, in its sessions: the chip leads to its ticket, if it has one.
   const here = !!item && !inReview(item);
   const ticketKey = here ? item.ticket?.identifier : undefined;
-  const opens = here ? (ticketKey ? 'Open the ticket' : '') : `Open it in ${item?.phase === 'pr' ? 'Monitor' : 'Review'}`;
+  const opens = here ? (ticketKey ? 'Open the ticket' : '') : `Open it in ${item?.phase === 'pr' ? 'PRs' : 'Review'}`;
 
   if (!state || !project) return <div className="session-bar" />;
   const p = presentStatus(deriveStatus(state), attentionOf(state));

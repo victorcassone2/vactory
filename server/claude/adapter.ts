@@ -13,6 +13,14 @@ import type { SessionEvent } from '../../shared/session';
 export const ALLOWED_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk'] as const;
 export type PermissionMode = (typeof ALLOWED_PERMISSION_MODES)[number];
 
+/** Models Vactory may ask for, by Claude Code's aliases for the latest of each (--model; verified with 2.1.333). */
+export const MODEL_ALIASES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
+export type ModelAlias = (typeof MODEL_ALIASES)[number];
+
+/** Effort levels Claude Code takes (--effort). It ignores any other value with only a warning, so Vactory passes no other. */
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type Effort = (typeof EFFORTS)[number];
+
 /** Worktree names Vactory asks Claude Code for: they become a folder and part of a branch name. */
 export const WORKTREE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -23,6 +31,9 @@ export interface StartOptions {
   /** true: continue an existing Claude Code session (--resume). false: create it (--session-id). */
   resume: boolean;
   permissionMode?: PermissionMode;
+  /** Absent: Claude Code's own settings decide, as in a terminal. */
+  model?: ModelAlias;
+  effort?: Effort;
   /** Extra environment for the child (e.g. FACTORY_EVENTS_FILE). */
   env?: Record<string, string>;
   /** Do not save a transcript (used for short configuration reads). */

@@ -3118,7 +3118,7 @@ button.ov-pill:hover {
   background: var(--hover);
 }
 
-/* ------------------------------------------------------------ index pages: Tickets, Review, Monitor */
+/* ------------------------------------------------------------ index pages: Tickets, Review, PRs */
 
 .index .overview-inner {
   container: index / inline-size;
@@ -3293,6 +3293,11 @@ button.ov-pill:hover {
 .index-row .c-time {
   text-align: right;
 }
+.index-row > .c-author {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* In place of several columns: what work waits for, how it ended, or that it is not known */
 .review .c-outcome {
   grid-column: span 2;
@@ -3372,6 +3377,10 @@ button.ov-pill:hover {
 .index.monitor {
   --index-columns: 52px minmax(0, 1fr) 64px 130px 84px 96px 76px;
 }
+/* PRs › Open PRs: every open pull request in the repository */
+.index.open-prs {
+  --index-columns: 60px minmax(0, 1fr) 150px 130px 76px;
+}
 /* With less room, the columns that say least go first. */
 @container index (max-width: 940px) {
   .index-row > .c-labels,
@@ -3389,6 +3398,12 @@ button.ov-pill:hover {
   }
   .monitor .index-row {
     grid-template-columns: 52px minmax(0, 1fr) 124px 78px 80px;
+  }
+  .open-prs .c-time {
+    display: none;
+  }
+  .open-prs .index-row {
+    grid-template-columns: 60px minmax(0, 1fr) 120px 124px;
   }
 }
 
@@ -4071,7 +4086,7 @@ button.ov-pill:hover {
   gap: 5px;
 }
 
-/* the ticket of a piece of work, over Review or Monitor */
+/* the ticket of a piece of work, over Review or PRs */
 .sheet.ticket-popup {
   width: 760px;
   max-height: 90vh;
@@ -4162,7 +4177,7 @@ button.ov-pill:hover {
 .row-worktree svg {
   vertical-align: -1px;
 }
-/* All · Tickets · Review · Monitor · Improve, across the sidebar's width. */
+/* All · Tickets · Review · PRs · Improve, across the sidebar's width. */
 .mini-tabs.session-filter {
   margin: 0 0 10px;
 }
@@ -5286,4 +5301,153 @@ textarea.field.mono {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* ---------------------------------------------------------------- reviewing someone else's pull request (Open PRs) */
+.tabs.pr-tabs {
+  margin: 14px 0 12px;
+  max-width: 460px;
+}
+.pr-files .add,
+.pr-commits .add {
+  color: var(--green);
+}
+.pr-files .del {
+  color: var(--red);
+}
+.pr-file {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  margin: 8px 0;
+  overflow: hidden;
+}
+.pr-file-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px 0 0;
+  background: var(--fill-soft);
+}
+.pr-file-head .file-line {
+  flex: 1;
+  min-width: 0;
+}
+.pr-file > .draft-card,
+.pr-file > .draft-editor {
+  margin: 8px;
+}
+.diff-lines {
+  font: 11px/1.6 var(--mono);
+  overflow-x: auto;
+  border-top: 1px solid var(--line-soft);
+}
+.dl {
+  display: grid;
+  grid-template-columns: 3.4em 3.4em 1.6em 1fr;
+  align-items: start;
+}
+.dl .ln {
+  color: var(--faint);
+  text-align: right;
+  padding-right: 6px;
+  user-select: none;
+}
+.dl-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding-right: 8px;
+}
+.dl-add,
+.dl-add-space {
+  width: 1.4em;
+  height: 1.4em;
+  margin-top: 1px;
+}
+.dl-add {
+  border: 0;
+  border-radius: 4px;
+  padding: 0;
+  font: 600 11px/1 var(--mono);
+  color: #fff;
+  background: var(--blue);
+  opacity: 0;
+  cursor: pointer;
+  user-select: none;
+}
+.dl:hover .dl-add,
+.dl-add:focus-visible {
+  opacity: 1;
+}
+.dl.k-add {
+  background: var(--green-bg);
+}
+.dl.k-del {
+  background: var(--red-bg);
+}
+.dl.k-hunk,
+.dl.k-note {
+  color: var(--muted);
+  background: var(--fill-soft);
+}
+.dl.picked {
+  background: rgba(56, 120, 230, 0.16);
+}
+.dl-below {
+  padding: 6px 10px 8px 7.4em;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  font: 13px/1.5 var(--font);
+  background: var(--paper);
+}
+.dl-below > * + * {
+  margin-top: 6px;
+}
+.draft-card,
+.proposal-card {
+  border: 1px solid var(--amber-dot);
+  background: var(--amber-bg);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.proposal-card {
+  border-color: var(--line);
+  background: var(--fill-soft);
+  margin-top: 6px;
+}
+.draft-card .flex,
+.proposal-card .flex {
+  gap: 6px;
+}
+.draft-editor {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--paper);
+}
+.draft-editor .field {
+  margin-top: 4px;
+}
+.proposals {
+  margin-top: 6px;
+}
+.review-events {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+.review-events .check-line.disabled {
+  color: var(--faint);
+}
+.submit-review {
+  margin-top: 10px;
+  width: 100%;
+}
+.warn-notice {
+  border-left: 3px solid var(--amber-dot);
+  background: var(--amber-bg);
+  color: var(--ink);
+}
+.warn-notice p {
+  margin: 4px 0 0;
 }

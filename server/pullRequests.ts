@@ -2,15 +2,18 @@
  * Reads of the pull requests of work items. Every read of one goes through here, so that whichever
  * screen or action asks GitHub, what it says about the pull request's state is observed (M6).
  */
-import type { PrActivity, PrComment, WorkItem } from '../shared/work';
-import { badRequest, conflict } from './errors';
+import type { OpenPr, OpenPrList, PrActivity, PrRead, WorkItem } from '../shared/work';
+import { badRequest, conflict, notFound } from './errors';
 import type { GitHub, PrFacts } from './github';
-import { branchVsOrigin, PrActivityCache } from './monitor';
+import { branchVsOrigin, normalizeOpenPr, PrActivityCache } from './monitor';
 import { itemRoot } from './review';
 import type { Project } from './store';
 import { movePhase, type WorkStore } from './work';
 
 export type PullRequests = ReturnType<typeof pullRequests>;
+
+/** How many open pull requests Open PRs lists; GitHub's own list has the rest. */
+const OPEN_PRS = 100;
 
 export function pullRequests(work: WorkStore, github: GitHub) {
   const prs = new PrActivityCache(github);
@@ -58,5 +61,37 @@ export function pullRequests(work: WorkStore, github: GitHub) {
     return { ...read, comments: read.activity.comments.filter((c) => ids.includes(c.id)) };
   }
 
-  return { observePr, activityOf, chosenComments };
+  /** Each listed pull request's URL, by project and number: opening one then asks GitHub only about it. */
+  const urls = new Map<string, string>();
+  const key = (p: Project, number: number) => `${p.id}#${number}`;
+
+  /**
+   * The open pull requests of the project's repository, whoever opened them, as gh lists them in the
+   * project's folder (Observed, never stored). Listing moves no work (M6 is about reads of one pull request).
+   */
+  async function openPrs(p: Project): Promise<OpenPrList> {
+    const [r, you] = await Promise.all([github.openPrs(p.path, OPEN_PRS), github.login(p.path)]);
+    if (!r.ok) throw conflict(r.error);
+    const prs = r.prs.map((x) => normalizeOpenPr(x, you)).filter((x): x is OpenPr => !!x);
+    for (const x of prs) urls.set(key(p, x.number), x.url);
+    return { prs, more: r.more, readAt: new Date().toISOString() };
+  }
+
+  /**
+   * A pull request of the project's repository read for itself (Open PRs), at most a minute old unless
+   * `refresh`. When it is a piece of work's, a read that asked GitHub observes its state for that work (M6).
+   */
+  async function openPrRead(p: Project, number: number, refresh = false): Promise<PrRead> {
+    const url = urls.get(key(p, number)) ?? (await github.urlOf(p.path, number));
+    if (!url) throw notFound(`GitHub has no pull request #${number} in this project's repository, or gh cannot reach it.`);
+    urls.set(key(p, number), url);
+    const r = await prs.read(url, p.path, refresh).catch((err: Error) => {
+      throw conflict(`GitHub did not answer about this pull request: ${err.message}`);
+    });
+    const item = r.fresh ? (await work.list(p.id)).find((i) => i.pr?.url === url) : undefined;
+    if (item) await observePr(p.id, item, r.read.pr);
+    return r.read;
+  }
+
+  return { observePr, activityOf, chosenComments, openPrs, openPrRead };
 }

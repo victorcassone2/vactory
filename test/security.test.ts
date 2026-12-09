@@ -7,7 +7,7 @@ import WebSocket from 'ws';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { resolveInside, validateProjectDir } from '../server/paths';
-import { FAKE_CLAUDE, tempDir } from './helpers';
+import { FAKE_CLAUDE, launches, tempDir, waitFor } from './helpers';
 
 const PORT = 4399;
 let factory: Awaited<ReturnType<typeof createFactory>>;
@@ -112,6 +112,24 @@ describe('Vactory preferences', () => {
     expect((await call('/api/bootstrap', { headers: auth() })).body.preferences.defaultPermissionMode).toBe('auto');
     expect((await call('/api/preferences', { method: 'PUT', headers: auth(), body: { defaultPermissionMode: null } })).status).toBe(200);
     expect((await call('/api/bootstrap', { headers: auth() })).body.preferences.defaultPermissionMode).toBeNull();
+  });
+
+  it('accepts a model and an effort Claude Code knows, and every session then starts with them', async () => {
+    for (const bad of [{ model: 'gpt-5' }, { model: '--dangerously-skip-permissions' }, { effort: 'turbo' }, { effort: 'ultra' }]) expect((await call('/api/preferences', { method: 'PUT', headers: auth(), body: bad })).status).toBe(400);
+    expect((await call('/api/preferences', { method: 'PUT', headers: auth(), body: { model: 'sonnet', effort: 'xhigh' } })).status).toBe(200);
+    expect((await call('/api/bootstrap', { headers: auth() })).body.preferences).toMatchObject({ model: 'sonnet', effort: 'xhigh' });
+    process.env.FAKE_CLAUDE_LOG = join(dir, 'launches.jsonl');
+    try {
+      const created = await call(`/api/projects/${projectId}/sessions`, { method: 'POST', headers: auth() });
+      await call(`/api/sessions/${created.body.sessionId}/messages`, { method: 'POST', headers: auth(), body: { text: 'hello' } });
+      const launch = await waitFor(() => launches(process.env.FAKE_CLAUDE_LOG!).at(-1), 15_000, 'launch');
+      expect(launch.args.join(' ')).toContain('--model sonnet');
+      expect(launch.args.join(' ')).toContain('--effort xhigh');
+    } finally {
+      delete process.env.FAKE_CLAUDE_LOG;
+    }
+    expect((await call('/api/preferences', { method: 'PUT', headers: auth(), body: { model: null, effort: null } })).status).toBe(200);
+    expect((await call('/api/bootstrap', { headers: auth() })).body.preferences).toMatchObject({ model: null, effort: null });
   });
 });
 

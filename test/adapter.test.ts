@@ -5,7 +5,8 @@ import type { SessionEvent } from '../shared/session';
 import { normalizeUserContent } from '../server/claude/normalize';
 import { encodeProjectDir, listTranscripts } from '../server/claude/transcripts';
 import { buildArgs, childEnv, StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
-import type { ClaudeCodeProcess } from '../server/claude/adapter';
+import type { ClaudeCodeAdapter, ClaudeCodeProcess, StartOptions } from '../server/claude/adapter';
+import { withChosenModel } from '../server/app';
 import { FAKE_CLAUDE, launches, tempDir, waitFor } from './helpers';
 
 describe('buildArgs', () => {
@@ -15,6 +16,39 @@ describe('buildArgs', () => {
     expect(a.join(' ')).not.toMatch(/dangerously|bypassPermissions/);
     expect(buildArgs({ cwd: '/p', sessionId: 'id', resume: true })).toEqual(expect.arrayContaining(['--resume', 'id']));
     expect(() => buildArgs({ cwd: '/p', sessionId: 'id', resume: true, permissionMode: 'bypassPermissions' as never })).toThrow(/not allowed/);
+  });
+
+  it('passes a chosen model and effort, and nothing else: Claude Code ignores an unknown effort with only a warning', () => {
+    const a = buildArgs({ cwd: '/p', sessionId: 'id', resume: true, model: 'sonnet', effort: 'xhigh' });
+    expect(a.join(' ')).toContain('--model sonnet');
+    expect(a.join(' ')).toContain('--effort xhigh');
+    const none = buildArgs({ cwd: '/p', sessionId: 'id', resume: false });
+    expect(none).not.toContain('--model');
+    expect(none).not.toContain('--effort');
+    expect(() => buildArgs({ cwd: '/p', sessionId: 'id', resume: false, model: '--dangerously-skip-permissions' as never })).toThrow(/Model not allowed/);
+    expect(() => buildArgs({ cwd: '/p', sessionId: 'id', resume: false, effort: 'turbo' as never })).toThrow(/Effort not allowed/);
+  });
+});
+
+describe('withChosenModel', () => {
+  it('gives every start the chosen model and effort, as chosen at that start, unless the start names its own', () => {
+    const seen: StartOptions[] = [];
+    const base: ClaudeCodeAdapter = { name: 'x', start: (o) => (seen.push(o), {} as ClaudeCodeProcess) };
+    let prefs: { model?: 'opus' | 'haiku' | null; effort?: 'high' | null } = {};
+    const a = withChosenModel(base, () => prefs);
+    a.start({ cwd: '/p', sessionId: '1', resume: false }, () => {});
+    prefs = { model: 'opus', effort: 'high' };
+    a.start({ cwd: '/p', sessionId: '2', resume: true, ephemeral: true }, () => {});
+    a.start({ cwd: '/p', sessionId: '3', resume: false, model: 'haiku' }, () => {});
+    prefs = { model: null, effort: null };
+    a.start({ cwd: '/p', sessionId: '4', resume: false }, () => {});
+    expect(seen.map((o) => [o.sessionId, o.model, o.effort])).toEqual([
+      ['1', undefined, undefined],
+      ['2', 'opus', 'high'],
+      ['3', 'haiku', 'high'],
+      ['4', undefined, undefined],
+    ]);
+    expect(seen[1].ephemeral).toBe(true);
   });
 });
 

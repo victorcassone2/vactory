@@ -237,9 +237,9 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
         {item.waiting ? <WaitingCard key={item.waiting.since} item={item} /> : null}
         {item.phase === 'pr' ? (
           <p className="notice">
-            Its pull request is open. Review comments, Push and the Monitor sessions are in{' '}
+            Its pull request is open. Review comments, Push and the PR sessions are in{' '}
             <button className="link" onClick={() => openMonitor(item.id)}>
-              Monitor
+              PRs
             </button>
             .
           </p>

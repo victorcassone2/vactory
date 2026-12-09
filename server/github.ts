@@ -1,10 +1,11 @@
 /**
  * Vactory's only writes to git and GitHub: committing files, pushing a branch, creating a pull request,
- * asking people to review it, marking it ready for review and merging it, each on the person's click. Everything here runs with fixed
- * argument lists and no shell; text the person wrote reaches gh as one argument (the title) or on
- * standard input (the body) (I8). Nothing here force-pushes, resets, removes with --force, deletes a
- * branch (I6) or merges past GitHub's rules (B7), and nothing posts comments or reviews to a pull
- * request (M2): they are only read.
+ * asking people to review it, marking it ready for review, merging it, and submitting a review of someone
+ * else's pull request, each on the person's click. Everything here runs with fixed argument lists and no
+ * shell; text the person wrote reaches gh as one argument (the title) or on standard input (a pull
+ * request's body, a review) (I8). Nothing here force-pushes, resets, removes with --force, deletes a
+ * branch (I6) or merges past GitHub's rules (B7). Nothing replies to or resolves a comment; the one
+ * review Vactory posts is the person's, with exactly the drafts, text and decision they submit (R1).
  *
  * gh runs with the person's own login; Vactory keeps no GitHub token.
  */
@@ -57,23 +58,32 @@ export function prRef(url: string): { host: string; owner: string; repo: string;
 /**
  * A pull request's state, conversation comments, reviews and review threads (the first 100 of each,
  * and 50 comments per thread), and what GitHub says about merging it: mergeability, the checks on its
- * latest commit, and the methods the repository allows. Read-only. Verified with gh 2.15.0
+ * latest commit, and the methods the repository allows. Also whether the person has a review of their own
+ * pending on it (GitHub shows a pending review only to its author). Read-only. Verified with gh 2.15.0
  * (docs/plans/monitor-phase.md §3, docs/plans/board-and-merge.md §3).
  */
 export const PR_ACTIVITY_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod
     pullRequest(number: $number) {
-      number state isDraft url headRefName reviewDecision updatedAt mergeable mergeStateStatus headRefOid
+      number title author { login } authorAssociation state isDraft url headRefName baseRefName reviewDecision updatedAt mergeable mergeStateStatus headRefOid
+      pendingReviews: reviews(states: [PENDING], first: 1) { totalCount }
       commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename
         ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { workflowRun { event workflow { name } } } }
         ... on StatusContext { context state targetUrl createdAt } } } } } } }
       comments(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } createdAt url body } }
-      reviews(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } state submittedAt url body } }
-      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line originalLine
+      reviews(first: 100) { pageInfo { hasNextPage } nodes { id author { login __typename } state submittedAt url body commit { oid } } }
+      reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved isOutdated path line originalLine diffSide startLine startDiffSide
         comments(first: 50) { nodes { id author { login __typename } createdAt url body } } } }
     }
   }
+}`;
+
+/** The person's own last reviews of a pull request, with the commit each was about: whether a review whose answer was lost was posted. Read-only. */
+export const OWN_REVIEWS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $author: String!) {
+  repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
+    reviews(last: 20, author: $author) { nodes { url state submittedAt commit { oid } } }
+  } }
 }`;
 
 /** Who was asked to review the person's last 50 pull requests in a repository, and who reviewed them. Read-only. Verified with gh 2.15.0. */
@@ -83,6 +93,9 @@ export const REVIEWERS_QUERY = `query($q: String!) {
     timelineItems(first: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) { nodes { ... on ReviewRequestedEvent { requestedReviewer { ... on User { login } } } } }
   } } }
 }`;
+
+/** What the list of open pull requests shows of each (gh 2.15.0's `pr list --json` names). */
+const OPEN_PR_FIELDS = 'number,title,url,author,isDraft,headRefName,baseRefName,createdAt,reviewDecision';
 
 export class GitHub {
   private you: string | undefined;
@@ -109,6 +122,28 @@ export class GitHub {
     if (!prRef(url)) return null;
     const r = await gh(this.path, ['pr', 'view', url, '--json', 'url,number,state,isDraft'], cwd);
     return r.ok ? facts(r.stdout) : null;
+  }
+
+  /** The pull request with this number in the project's repository (the one gh picks there, as for `pr create`): its URL, or null. */
+  async urlOf(cwd: string, number: number): Promise<string | null> {
+    const r = await gh(this.path, ['pr', 'view', String(number), '--json', 'url,number,state,isDraft'], cwd);
+    const url = r.ok ? facts(r.stdout)?.url : undefined;
+    return url && prRef(url)?.number === number ? url : null;
+  }
+
+  /**
+   * The open pull requests of the project's repository, as `gh pr list` returns them (the most recently
+   * opened first): at most `limit`, and whether there are more. Read-only.
+   */
+  async openPrs(cwd: string, limit: number): Promise<{ ok: true; prs: Record<string, any>[]; more: boolean } | { ok: false; error: string }> {
+    const r = await gh(this.path, ['pr', 'list', '--state', 'open', '--limit', String(limit + 1), '--json', OPEN_PR_FIELDS], cwd);
+    try {
+      const prs = JSON.parse(r.stdout);
+      if (r.ok && Array.isArray(prs)) return { ok: true, prs: prs.slice(0, limit), more: prs.length > limit };
+    } catch {
+      /* reported below */
+    }
+    return { ok: false, error: r.stderr.trim().replace(/^gh: /, '').slice(-600) || 'GitHub did not list the pull requests. Is `gh` signed in?' };
   }
 
   /** gh pr create: the title is one argument, the body comes on standard input. Returns the URL. */
@@ -160,6 +195,79 @@ export class GitHub {
     return r.ok ? { ok: true } : { ok: false, error: r.stderr.trim().replace(/^gh: /, '').slice(-600) || 'GitHub did not say why.' };
   }
 
+  /**
+   * The open pull requests GitHub asks the person, or one of their teams, to review (S7): their numbers,
+   * at most `limit`; null when gh cannot say. Read-only.
+   */
+  async reviewRequested(cwd: string, limit: number): Promise<number[] | null> {
+    const r = await gh(this.path, ['pr', 'list', '--state', 'open', '--search', 'review-requested:@me', '--limit', String(limit), '--json', 'number'], cwd);
+    try {
+      const list = JSON.parse(r.stdout);
+      return r.ok && Array.isArray(list) ? list.map((x) => x?.number).filter((n): n is number => Number.isInteger(n)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A pull request's description, as its author wrote it. Read-only. */
+  async description(cwd: string, url: string): Promise<string | null> {
+    if (!prRef(url)) return null;
+    const r = await gh(this.path, ['pr', 'view', url, '--json', 'body'], cwd);
+    try {
+      const body = r.ok ? JSON.parse(r.stdout)?.body : null;
+      return typeof body === 'string' ? body : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The files of a pull request as GitHub's own diff has them, at its latest commit: each file's patch
+   * (absent for a binary file or one too large to show). Read-only; every page, one file per line.
+   */
+  async prFiles(cwd: string, url: string): Promise<{ ok: true; files: { path: string; patch?: string }[] } | { ok: false; error: string }> {
+    const ref = prRef(url);
+    if (!ref) return { ok: false, error: 'This is not a pull request URL Vactory can read.' };
+    const r = await gh(this.path, ['api', '--hostname', ref.host, `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/files?per_page=100`, '--paginate', '--jq', '.[] | {filename, patch}'], cwd);
+    if (!r.ok) return { ok: false, error: r.stderr.trim().replace(/^gh: /, '').slice(-600) || 'GitHub did not list the pull request’s files.' };
+    try {
+      const files = r.stdout.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)).map((f) => ({ path: String(f.filename), ...(typeof f.patch === 'string' ? { patch: f.patch } : {}) }));
+      return { ok: true, files };
+    } catch {
+      return { ok: false, error: 'GitHub’s list of the pull request’s files could not be read.' };
+    }
+  }
+
+  /**
+   * Submits a review of the pull request in one request (R1, R-D2): its commit, decision, text and the
+   * comments on lines, all on standard input; owner, repository and number come from the pull request's URL
+   * (I8). GitHub takes all of it or none. `unclear`: no answer from GitHub, so whether it was posted is not known.
+   */
+  async submitReview(cwd: string, url: string, review: { commit_id: string; event: string; body: string; comments: Record<string, unknown>[] }): Promise<{ ok: true; url?: string; id?: number } | { ok: false; error: string; unclear: boolean }> {
+    const ref = prRef(url);
+    if (!ref || !/^[0-9a-f]{40}$/.test(review.commit_id)) return { ok: false, error: 'This is not a pull request, or a commit, Vactory can review.', unclear: false };
+    const r = await gh(this.path, ['api', '--method', 'POST', '--hostname', ref.host, `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/reviews`, '--input', '-'], cwd, JSON.stringify(review));
+    if (r.ok) {
+      try {
+        const j = JSON.parse(r.stdout);
+        return { ok: true, ...(typeof j?.html_url === 'string' ? { url: j.html_url } : {}), ...(typeof j?.id === 'number' ? { id: j.id } : {}) };
+      } catch {
+        return { ok: true };
+      }
+    }
+    // gh prints GitHub's answer on standard output and "gh: … (HTTP 422)" on standard error.
+    const status = /\(HTTP (\d{3})\)/.exec(r.stderr)?.[1];
+    let said = '';
+    try {
+      const j = JSON.parse(r.stdout);
+      said = [j?.message, ...(Array.isArray(j?.errors) ? j.errors.map((e: any) => (typeof e === 'string' ? e : e?.message)) : [])].filter((x) => typeof x === 'string' && x).join(' ');
+    } catch {
+      /* no JSON */
+    }
+    const error = said || r.stderr.trim().replace(/^gh: /, '').slice(-600) || 'GitHub did not say why.';
+    return { ok: false, error, unclear: !status || status.startsWith('5') };
+  }
+
   /** git push -u origin <branch>. Never --force: a rejected push is reported, not overwritten. */
   async push(cwd: string, branch: string): Promise<GitRun> {
     return git(cwd, ['push', '-u', 'origin', safeRef(branch)], 120_000);
@@ -182,6 +290,21 @@ export class GitHub {
       /* reported below */
     }
     return { ok: false, error: r.stderr.trim().slice(-600) || 'GitHub did not answer about this pull request. Is `gh` signed in?' };
+  }
+
+  /** The person's own last 20 reviews of the pull request (submitted ones; GitHub's order); null when GitHub cannot say. */
+  async ownReviews(cwd: string, url: string): Promise<{ url: string; state: string; submittedAt: string; commit: string }[] | null> {
+    const ref = prRef(url);
+    const you = await this.login(cwd);
+    if (!ref || !you || !LOGIN.test(you)) return null;
+    const r = await gh(this.path, ['api', 'graphql', '--hostname', ref.host, '-f', `owner=${ref.owner}`, '-f', `repo=${ref.repo}`, '-F', `number=${ref.number}`, '-f', `author=${you}`, '-F', 'query=@-'], cwd, OWN_REVIEWS_QUERY);
+    try {
+      const nodes = r.ok ? JSON.parse(r.stdout)?.data?.repository?.pullRequest?.reviews?.nodes : null;
+      if (!Array.isArray(nodes)) return null;
+      return nodes.filter((n) => n && n.state !== 'PENDING').map((n) => ({ url: String(n.url ?? ''), state: String(n.state ?? ''), submittedAt: String(n.submittedAt ?? ''), commit: String(n.commit?.oid ?? '') }));
+    } catch {
+      return null;
+    }
   }
 
   /** The person's GitHub login (whose comments are theirs), once per process; null while gh cannot say. */

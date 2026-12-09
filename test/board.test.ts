@@ -175,7 +175,7 @@ describe('moving the ticket in Linear', () => {
 describe('what stands in the way of a merge (B-D9)', () => {
   const review = (author: string, state: string): PrComment => ({ id: `${author}${state}`, kind: 'review', author, bot: false, you: false, createdAt: '', url: '', body: '', review: { state: state as 'APPROVED' } });
   const activity = (over: { pr?: object; merge?: object; comments?: PrComment[]; unpushed?: number | null } = {}) =>
-    ({ pr: { number: 1, url: '', state: 'open', isDraft: false, ...over.pr }, merge: { head: 'a'.repeat(40), mergeable: 'yes', state: 'CLEAN', checks: [], checksTruncated: false, methods: ['merge'], ...over.merge }, comments: over.comments ?? [], unpushed: over.unpushed === undefined ? 0 : over.unpushed, truncated: false, readAt: '' }) as PrActivity;
+    ({ pr: { number: 1, url: '', title: '', author: '', branch: '', base: '', state: 'open', isDraft: false, ...over.pr }, merge: { head: 'a'.repeat(40), mergeable: 'yes', state: 'CLEAN', checks: [], checksTruncated: false, methods: ['merge'], ...over.merge }, comments: over.comments ?? [], unpushed: over.unpushed === undefined ? 0 : over.unpushed, truncated: false, readAt: '' }) as PrActivity;
   const calm = { uncommitted: 0, working: 0 };
   const code = (a: PrActivity) => mergeGate(a, calm).blocked?.code ?? null;
 

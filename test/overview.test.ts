@@ -36,7 +36,7 @@ function comment(id: string, author: string, minutesAgo: number, over: Partial<P
   return { id, kind: 'comment', author, bot: false, you: false, createdAt: ago(minutesAgo), url: `https://x/${id}`, body: 'text', ...over };
 }
 function prActivity(comments: PrComment[]): PrActivity {
-  return { pr: { number: 7, url: 'https://x/pull/7', state: 'open', isDraft: false }, merge: { head: '', mergeable: 'yes', state: 'CLEAN', checks: [], checksTruncated: false, methods: ['merge'] }, comments, truncated: false, unpushed: null, readAt: ago(0) };
+  return { pr: { number: 7, url: 'https://x/pull/7', title: '', author: '', branch: '', base: '', state: 'open', isDraft: false }, merge: { head: '', mergeable: 'yes', state: 'CLEAN', checks: [], checksTruncated: false, methods: ['merge'] }, comments, truncated: false, unpushed: null, readAt: ago(0) };
 }
 const ticket = (id: string, identifier: string): TicketSummary => ({
   id,

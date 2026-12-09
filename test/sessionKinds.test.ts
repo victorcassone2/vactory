@@ -463,7 +463,7 @@ describe('where a session was started (K7)', () => {
   it('the page opens on All, and offers the others', async () => {
     const { SESSION_FILTERS, getState } = await clientStore();
     expect(getState().sessionFilter).toBe('all');
-    expect(SESSION_FILTERS.map((f) => f.label)).toEqual(['All', 'Tickets', 'Review', 'Monitor', 'Improve']);
+    expect(SESSION_FILTERS.map((f) => f.label)).toEqual(['All', 'Tickets', 'Review', 'PRs', 'Improve']);
   });
 });
 

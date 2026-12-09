@@ -1,12 +1,12 @@
 /**
- * Monitor's comments as discussions, shown the way Mail shows a conversation: what it is about at the top,
+ * A pull request's comments (in PRs) as discussions, shown the way Mail shows a conversation: what it is about at the top,
  * with its link to GitHub, then each message with who wrote it and when. In a long discussion the first
  * and the latest message are in full and those between fold to one line, unless they are new. A whole card
  * folds to its top line and a preview; resolved discussions and bots' summaries start that way.
  */
 import { ChevronDown, ChevronRight, Ellipsis, Flag } from 'lucide-react';
 import { useState } from 'react';
-import type { CommentUse, PrComment, PrCommentReply, WorkItemListed } from '../../../shared/work';
+import type { CommentUse, PrComment, PrCommentReply } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
 import { goToObservation, goToSession, setAuthorHidden, toast } from '../../lib/store';
 import { CreatedTickets } from '../NewTicket';
@@ -32,7 +32,8 @@ function threadPlace(t: NonNullable<PrComment['thread']>) {
 /** A message on one line; a review without text by what it decided. */
 const excerpt = (m: Message) => plainLine(m.body) || (m.review ? REVIEW_STATE[m.review.state].label : '');
 
-export function Discussion({ c, item, isNew, checked, onCheck, startFolded = false }: { c: PrComment; item: WorkItemListed; isNew: (m: PrCommentReply) => boolean; checked: boolean; onCheck: (on: boolean) => void; startFolded?: boolean }) {
+/** `used`: where the work's comments went (none for a pull request that is not Vactory's work). Without `onCheck`, it cannot be chosen. */
+export function Discussion({ c, used = [], isNew, checked = false, onCheck, startFolded = false }: { c: PrComment; used?: CommentUse[]; isNew: (m: PrCommentReply) => boolean; checked?: boolean; onCheck?: (on: boolean) => void; startFolded?: boolean }) {
   const [folded, setFolded] = useState(startFolded);
   const [opened, setOpened] = useState<number[]>([]);
   const messages: Message[] = [c, ...(c.thread?.replies ?? [])];
@@ -40,11 +41,11 @@ export function Discussion({ c, item, isNew, checked, onCheck, startFolded = fal
   const fresh = messages.some(isNew);
   const review = c.review ? REVIEW_STATE[c.review.state] : undefined;
   // The latest use per session and purpose: where this comment went.
-  const uses = [...new Map((item.monitor?.used ?? []).filter((u) => u.commentId === c.id).map((u) => [`${u.purpose}:${u.sessionId}`, u] as const)).values()];
+  const uses = [...new Map(used.filter((u) => u.commentId === c.id).map((u) => [`${u.purpose}:${u.sessionId}`, u] as const)).values()];
   return (
     <article className={`discussion ${checked ? 'chosen' : ''}`} aria-label={c.thread ? `Discussion on ${threadPlace(c.thread)}` : `${review?.label ?? 'Comment'} by ${c.author}`}>
       <header className="discussion-head">
-        <input type="checkbox" checked={checked} onChange={(e) => onCheck(e.target.checked)} aria-label={`Choose the ${c.thread ? 'discussion' : 'comment'} from ${c.author}`} />
+        {onCheck ? <input type="checkbox" checked={checked} onChange={(e) => onCheck(e.target.checked)} aria-label={`Choose the ${c.thread ? 'discussion' : 'comment'} from ${c.author}`} /> : null}
         <button className="discussion-fold" aria-expanded={!folded} onClick={() => setFolded(!folded)} title={folded ? 'Show it' : 'Fold it'}>
           {folded ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
           {c.thread ? <code>{threadPlace(c.thread)}</code> : <span className={`discussion-kind ${review?.tone ?? ''}`}>{review?.label ?? 'Comment'}</span>}

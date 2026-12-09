@@ -22,13 +22,14 @@ import { KeychainSecret, type SecretStore } from './secrets';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
 import { createSkillsApi } from './skillsApi';
-import { Store } from './store';
+import { Store, type Preferences } from './store';
 import { createSystemApi, makeInvestigator, SystemService } from './systemApi';
 import { TicketStore } from './tickets';
 import { createTicketsApi } from './ticketsApi';
 import { WorkStore } from './work';
 import { workItemContext } from './review';
 import { createWorkApi, recordFolderBranches } from './workApi';
+import { createPrReviewApi, ReviewStore } from './prReviews';
 import { attachWebSocket } from './ws';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -72,6 +73,21 @@ export function claudeAuth(path = process.env.FACTORY_CLAUDE_PATH || 'claude'): 
   );
 }
 
+/**
+ * Every Claude Code process Vactory starts (a session, a draft, a configuration read) uses the model and
+ * effort the person chose in Vactory's settings, as they are at that start, unless the start names its own.
+ * Not chosen: no flag, so Claude Code's own settings decide.
+ */
+export function withChosenModel(adapter: ClaudeCodeAdapter, prefs: () => Pick<Preferences, 'model' | 'effort'>): ClaudeCodeAdapter {
+  return {
+    name: adapter.name,
+    start(options, onEvent) {
+      const { model, effort } = prefs();
+      return adapter.start({ ...options, model: options.model ?? model ?? undefined, effort: options.effort ?? effort ?? undefined }, onEvent);
+    },
+  };
+}
+
 export async function createFactory(o: FactoryOptions) {
   const token = randomBytes(32).toString('base64url');
   const nonce = randomBytes(16).toString('base64url');
@@ -80,13 +96,14 @@ export async function createFactory(o: FactoryOptions) {
   const improve = new ImproveStore(o.home);
   const tickets = new TicketStore(o.home);
   const work = new WorkStore(o.home, tickets);
+  const reviews = new ReviewStore(o.home);
   const linear = new LinearClient(o.linear?.secret ?? new KeychainSecret('Vactory Linear API key', 'linear'), o.linear?.fetch);
   linear.onRead = async (read) => {
     const titles = new Map(read.map((t) => [t.id, t.title]));
     await Promise.all(store.listProjects().flatMap((p) => [work.followTitles(p.id, titles), tickets.followTitles(p.id, titles)]));
   };
   const system = new SystemService();
-  const adapter = o.adapter ?? new StreamJsonAdapter();
+  const adapter = withChosenModel(o.adapter ?? new StreamJsonAdapter(), () => store.getPreferences());
   const manager: SessionManager = new SessionManager(adapter, {
     eventsDir: o.eventsDir,
     factoryHome: o.home,
@@ -134,8 +151,9 @@ export async function createFactory(o: FactoryOptions) {
     createSkillsApi({ store, manager, system, work, home: o.home }),
     createTicketsApi({ store, manager, linear, tickets, system, work }),
     createNewTicketsApi({ store, manager, linear, tickets, system, work, improve, prs, adapter }),
-    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge }),
-    createApi({ store, manager, improve, work, tickets, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
+    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge, reviews }),
+    createPrReviewApi({ store, manager, github, prs, work, reviews, system }),
+    createApi({ store, manager, improve, work, tickets, reviews, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
     (_req: express.Request, res: express.Response) => res.status(404).json({ error: 'This Vactory server does not know that request. If Vactory was updated, restart it.' }),

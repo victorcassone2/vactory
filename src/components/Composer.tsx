@@ -277,10 +277,12 @@ export function Composer({
           ) : null}
           {model ? shortModel(model) : 'Claude Code'}
           {tokens ? (
-            <span title={`${tokens.context.toLocaleString()} tokens in this conversation as of the latest reply${tokens.window ? `, of a ${tokens.window.toLocaleString()}-token context window` : ''}. Reported by Claude Code.`}>
+            <>
               {' · '}
-              {formatTokens(tokens.context)} tokens{tokens.window ? ` (${Math.max(1, Math.round((tokens.context / tokens.window) * 100))}% of ${formatTokens(tokens.window)})` : ''}
-            </span>
+              <span className={contextLevel(tokens)} title={`${tokens.context.toLocaleString()} tokens in this conversation as of the latest reply${tokens.window ? `, of a ${tokens.window.toLocaleString()}-token context window` : ''}. Reported by Claude Code. Amber from ${AMBER_AT}%, red from ${RED_AT}%.`}>
+                {formatTokens(tokens.context)} tokens{tokens.window ? ` (${Math.max(1, Math.round((tokens.context / tokens.window) * 100))}% of ${formatTokens(tokens.window)})` : ''}
+              </span>
+            </>
           ) : null}
           {' · '}
           {live ? 'local session' : 'starts when you send'}
@@ -289,6 +291,15 @@ export function Composer({
       </div>
     </div>
   );
+}
+
+/** How full the context window is: amber, then red, as the conversation nears the limit. Unknown window: no colour. */
+const AMBER_AT = 70;
+const RED_AT = 90;
+export function contextLevel({ context, window }: { context: number; window?: number }): 'fail' | 'warn' | undefined {
+  if (!window) return undefined;
+  const pct = Math.round((context / window) * 100); // as the footer shows it
+  return pct >= RED_AT ? 'fail' : pct >= AMBER_AT ? 'warn' : undefined;
 }
 
 function shortModel(model: string): string {

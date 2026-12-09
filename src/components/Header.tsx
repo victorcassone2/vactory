@@ -6,6 +6,7 @@ import {
   needsYou,
   removeProject,
   selectProject,
+  setClaudeChoice,
   setDefaultPermissionMode,
   setInspector,
   setLinearPref,
@@ -131,10 +132,32 @@ function ProjectDot({ projectId }: { projectId: string }) {
   return tone ? <i className={`status-dot ${tone}`} role="img" aria-label={tone === 'amber' ? 'A session needs you' : 'A run finished since you last looked'} /> : null;
 }
 
+/** Claude Code's aliases for the latest of each model, and its effort levels (--model, --effort). */
+const MODELS = [
+  { id: 'fable', label: 'Fable' },
+  { id: 'opus', label: 'Opus' },
+  { id: 'sonnet', label: 'Sonnet' },
+  { id: 'haiku', label: 'Haiku' },
+];
+const EFFORTS = [
+  { id: 'low', label: 'Low' },
+  { id: 'medium', label: 'Medium' },
+  { id: 'high', label: 'High' },
+  { id: 'xhigh', label: 'Extra high' },
+  { id: 'max', label: 'Max' },
+];
+
 /** Vactory's own settings. They never change Claude Code's settings or the terminal. */
 function SettingsSheet() {
   const open = useStore((s) => s.settingsOpen);
   const mode = useStore((s) => s.defaultPermissionMode);
+  const model = useStore((s) => s.claudeModel);
+  const effort = useStore((s) => s.claudeEffort);
+  const choose = (key: 'model' | 'effort', value: string) =>
+    void setClaudeChoice(key, value || null).then(
+      () => toast('Saved. Applies the next time Claude Code starts: a session whose process is running keeps what it has until it is stopped.'),
+      (err) => toast(err.message, 'error'),
+    );
   if (!open) return null;
   const close = () => setState({ settingsOpen: false });
   return (
@@ -165,6 +188,33 @@ function SettingsSheet() {
         <p className="sheet-hint">
           Used whenever Vactory starts or resumes Claude Code for a session, unless you pick a mode for that session in the composer. It applies only to Vactory: your Claude Code settings and terminal
           sessions are not changed. Bypassing permissions is never offered.
+        </p>
+        <label className="setting">
+          <span className="setting-label">Model</span>
+          <select className="field-select" value={model ?? ''} onChange={(e) => choose('model', e.target.value)}>
+            <option value="">Claude Code’s own setting</option>
+            {MODELS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="setting">
+          <span className="setting-label">Effort</span>
+          <select className="field-select" value={effort ?? ''} onChange={(e) => choose('effort', e.target.value)}>
+            <option value="">Claude Code’s own setting</option>
+            {EFFORTS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="sheet-hint">
+          For every Claude Code run Vactory starts: sessions, checks, and the drafts of titles, descriptions and commit messages. Each model is its latest version. A session whose Claude Code process is
+          running keeps its model and effort until the process stops (Stop Claude Code process in the session’s menu, or a restart of Vactory); its next message starts it with these. Your Claude Code settings
+          and terminal sessions are not changed.
         </p>
         <LinearSetting />
         <LinearConnectionSetting close={close} />

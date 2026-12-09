@@ -283,9 +283,9 @@ function OpenPullRequest({ item }: { item: WorkItemListed }) {
       {item.phase === 'review' && open ? (
         <>
           <button className="primary wide" style={{ marginTop: 10 }} onClick={() => void moveWork(item.id, 'pr').catch((e: Error) => toast(e.message, 'error'))}>
-            Back to Monitor
+            Back to PRs
           </button>
-          <p className="card-note">Its pull request is still open. Push new commits, and merge, in Monitor.</p>
+          <p className="card-note">Its pull request is still open. Push new commits, and merge, in PRs.</p>
         </>
       ) : null}
       {item.phase === 'review' && pr.state === 'closed' ? <p className="card-note">Closed without merging, so the work is not done. Create a new pull request below (one that was reopened is found), or close the work.</p> : null}

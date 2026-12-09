@@ -19,7 +19,7 @@ import { EvidenceLabel } from '../viz/Evidence';
 import { PullRequestCard } from './PullRequestCard';
 
 /** Suggested as checks until the person chooses. */
-const suggestCheck = (s: ChoosableSkill) => /\b(verify|verification|review|specs?|tests?|statechart|blast|interrogate|lint|pull requests?)\b/i.test(`${s.name} ${s.description}`);
+export const suggestCheck = (s: ChoosableSkill) => /\b(verify|verification|review|specs?|tests?|statechart|blast|interrogate|lint|pull requests?)\b/i.test(`${s.name} ${s.description}`);
 /** Suggested to reflect on finished work until the person chooses (by name). */
 const suggestImprove = (s: ChoosableSkill) => /^(reflect|correct|retro|maintain-verification)/i.test(s.name);
 

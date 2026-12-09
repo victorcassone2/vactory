@@ -3,12 +3,9 @@
  * Vactory keeps no copy: they are read again when needed (at most once a minute per piece of work),
  * and the work item records only which comment ids were used, where and when.
  */
-import { saysNothing, type MergeMethod, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type PrMerge } from '../shared/work';
+import { saysNothing, type MergeMethod, type OpenPr, type PrCheck, type PrComment, type PrCommentReply, type PrMerge, type PrRead } from '../shared/work';
 import { git, refExists, safeRef } from './git';
-import type { GitHub } from './github';
-
-/** What GitHub said, without the local count of unpushed commits. */
-export type PrRead = Omit<PrActivity, 'unpushed'>;
+import { prRef, type GitHub } from './github';
 
 const TTL = 60_000;
 const REVIEW_STATES = ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED', 'PENDING'] as const;
@@ -69,7 +66,8 @@ export function normalizeActivity(repository: Record<string, any>, you: string |
   // Reviews with no text stay: an approval shows as "Approved by …" (M-D2).
   for (const n of pr.reviews?.nodes ?? []) {
     const state = REVIEW_STATES.find((s) => s === n.state) ?? 'COMMENTED';
-    comments.push({ id: str(n.id), kind: 'review', ...entry({ ...n, createdAt: n.submittedAt }), review: { state } });
+    const commit = str(n.commit?.oid);
+    comments.push({ id: str(n.id), kind: 'review', ...entry({ ...n, createdAt: n.submittedAt }), review: { state, ...(commit ? { commit } : {}) } });
   }
   // A thread is one entry: its first comment is the entry, the rest are replies.
   for (const t of pr.reviewThreads?.nodes ?? []) {
@@ -77,7 +75,12 @@ export function normalizeActivity(repository: Record<string, any>, you: string |
     if (!first) continue;
     const line = typeof t.line === 'number' ? { line: t.line } : {};
     const originalLine = typeof t.originalLine === 'number' ? { originalLine: t.originalLine } : {};
-    comments.push({ id: str(t.id), kind: 'thread', ...entry(first), thread: { path: str(t.path), ...line, ...originalLine, resolved: t.isResolved === true, outdated: t.isOutdated === true, replies: replies.map(entry) } });
+    const side = (v: unknown): 'LEFT' | 'RIGHT' | undefined => (v === 'LEFT' || v === 'RIGHT' ? v : undefined);
+    const place = {
+      ...(side(t.diffSide) ? { side: side(t.diffSide) } : {}),
+      ...(typeof t.startLine === 'number' ? { startLine: t.startLine, ...(side(t.startDiffSide) ? { startSide: side(t.startDiffSide) } : {}) } : {}),
+    };
+    comments.push({ id: str(t.id), kind: 'thread', ...entry(first), thread: { path: str(t.path), ...line, ...originalLine, ...place, resolved: t.isResolved === true, outdated: t.isOutdated === true, replies: replies.map(entry) } });
   }
   // Entries with nothing to read are not shown, nor counted as new.
   const said = comments.filter((c) => !saysNothing(c));
@@ -87,14 +90,40 @@ export function normalizeActivity(repository: Record<string, any>, you: string |
     pr: {
       number: Number(pr.number),
       url: str(pr.url),
+      title: str(pr.title),
+      author: by(pr.author).author,
+      branch: str(pr.headRefName),
+      base: str(pr.baseRefName),
       state: state === 'merged' ? 'merged' : state === 'closed' ? 'closed' : 'open',
       isDraft: pr.isDraft === true,
       ...(pr.reviewDecision ? { reviewDecision: str(pr.reviewDecision) } : {}),
+      ...(pr.authorAssociation ? { authorAssociation: str(pr.authorAssociation) } : {}),
+      ...(pr.pendingReviews?.totalCount > 0 ? { pendingReview: true as const } : {}),
     },
     merge: mergeOf(repository),
     comments: said,
     truncated: [pr.comments, pr.reviews, pr.reviewThreads].some((c) => c?.pageInfo?.hasNextPage === true),
     readAt,
+  };
+}
+
+/** One entry of `gh pr list --json` as the Open PRs list shows it; null for what is not a pull request GitHub described. gh 2.15 names a bot by its app's name (newer versions as "app/<name>"). */
+export function normalizeOpenPr(raw: Record<string, any>, you: string | null): OpenPr | null {
+  const url = str(raw?.url);
+  const ref = prRef(url);
+  if (!ref || raw.number !== ref.number) return null;
+  const author = str(raw.author?.login).replace(/^app\//, '') || 'ghost';
+  return {
+    number: ref.number,
+    url,
+    title: str(raw.title),
+    author,
+    you: !!you && author.toLowerCase() === you.toLowerCase(),
+    isDraft: raw.isDraft === true,
+    branch: str(raw.headRefName),
+    base: str(raw.baseRefName),
+    createdAt: str(raw.createdAt),
+    ...(raw.reviewDecision ? { reviewDecision: str(raw.reviewDecision) } : {}),
   };
 }
 

@@ -19,6 +19,8 @@ import type { ActivityEntry, Command, Question, SessionEvent } from '../../share
 import {
   ALLOWED_PERMISSION_MODES,
   CONFIG_QUERIES,
+  EFFORTS,
+  MODEL_ALIASES,
   WORKTREE_NAME_RE,
   type ClaudeCodeAdapter,
   type ConfigQuery,
@@ -93,6 +95,14 @@ export function buildArgs(o: StartOptions): string[] {
       throw new Error(`Permission mode not allowed: ${o.permissionMode}`);
     }
     args.push('--permission-mode', o.permissionMode);
+  }
+  if (o.model) {
+    if (!(MODEL_ALIASES as readonly string[]).includes(o.model)) throw new Error(`Model not allowed: ${o.model}`);
+    args.push('--model', o.model);
+  }
+  if (o.effort) {
+    if (!(EFFORTS as readonly string[]).includes(o.effort)) throw new Error(`Effort not allowed: ${o.effort}`);
+    args.push('--effort', o.effort);
   }
   return args;
 }
