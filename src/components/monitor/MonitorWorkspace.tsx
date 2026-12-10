@@ -8,31 +8,38 @@
  * and Merge are its outward actions, each on the person's click. Open PRs lists every open pull request in
  * the repository, whoever opened it; one that is not Vactory's work opens read-only.
  */
-import { Flag, GitPullRequest, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
+import { Flag, GitMerge, GitPullRequest, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { canCommit, isBotSummary, isMerged, isNewComment, PHASE_LABEL, type CommentUse, type OpenPr, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { canCommit, isBotSummary, isMerged, isNewComment, newestFirst, PHASE_LABEL, reviewStatus, type CommentUse, type OpenPr, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
-import { addressComments, type AppState, hiddenAuthors, learnFromComments, loadMonitor, loadOpenPr, loadOpenPrs, loadWork, markMonitorSeen, newComments, openPrsHref, openReview, pollMonitor, mergedHref, setAuthorHidden, setShowMerged, showList, showPrsTab, toast, useStore } from '../../lib/store';
+import { addressComments, type AppState, hiddenAuthors, resolveThread, learnFromComments, loadMonitor, loadOpenPr, loadOpenPrs, loadWork, markMonitorSeen, newComments, openPrsHref, pollMonitor, mergedHref, setAuthorHidden, setShowMerged, showList, showPrsTab, toast, useStore } from '../../lib/store';
 import { SessionLine } from '../SessionLine';
 import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexMore, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
 import { UncommittedFiles } from '../review/UncommittedFiles';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
-import { EvidenceLabel } from '../viz/Evidence';
 import type { DraftComment, PrReview } from '../../../shared/prReview';
 import { Discussion } from './Discussion';
 import { MergeCard, MergedCard } from './MergeCard';
 import { FilesChanged, PrChecks, usePrReview, YourReview } from './ReviewOthers';
 
-/** A pull request's review decision, as GitHub reports it. */
-export const DECISION: Record<string, { label: string; tone: string }> = {
-  APPROVED: { label: 'Approved', tone: 'green' },
-  CHANGES_REQUESTED: { label: 'Changes requested', tone: 'red' },
-  REVIEW_REQUIRED: { label: 'Review required', tone: '' },
-};
+/** Where a pull request's review stands (shared/work.ts reviewStatus): approved by whom, changes requested by whom, or who it waits on. */
+export function ReviewState({ pr, tag = false }: { pr: Parameters<typeof reviewStatus>[0]; tag?: boolean }) {
+  const s = reviewStatus(pr);
+  if (!s) return null;
+  return tag ? (
+    <span className={`tag ${s.tone}`} title={s.title}>
+      {s.label}
+    </span>
+  ) : (
+    <span className={s.tone ? `ov-${s.tone}` : ''} title={s.title}>
+      {s.label}
+    </span>
+  );
+}
 export function MonitorWorkspace() {
   useClock();
   const items = useStore((s) => s.work.items);
@@ -223,8 +230,7 @@ function PrRow({ item, into = false }: { item: WorkItemListed; into?: boolean })
 
 function Decision({ pr }: { pr: PrActivity['pr'] }) {
   if (pr.isDraft) return <>Draft</>;
-  const d = pr.reviewDecision ? DECISION[pr.reviewDecision] : undefined;
-  return d ? <span className={d.tone ? `ov-${d.tone}` : ''}>{d.label}</span> : null;
+  return <ReviewState pr={pr} />;
 }
 
 /** The worst of the checks on the latest commit: what failed, else what still runs, else that they passed. */
@@ -287,7 +293,6 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
   const [refreshing, setRefreshing] = useState(false);
   const pr = item.pr!;
   const number = activity?.pr.number ?? pr.number;
-  const decision = activity?.pr.reviewDecision ? DECISION[activity.pr.reviewDecision] : undefined;
   const state = activity?.pr.state ?? pr.state ?? 'open';
 
   async function refresh() {
@@ -309,6 +314,9 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
           <span>
             {item.phase === 'pr' ? 'Pull request' : `${PHASE_LABEL[item.phase]} · pull request`} #{number}
           </span>
+          <span className="review-branches eyebrow-branches">
+            <code>{pr.branch}</code> → <code>{pr.base}</code>
+          </span>
           <span className="spacer" />
           <button className="icon-button" disabled={refreshing} title="Read the pull request from GitHub again" aria-label="Refresh" onClick={() => void refresh()}>
             <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
@@ -319,21 +327,11 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
           {item.ticket ? <TicketButton ticket={item.ticket} /> : null}
           <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
           <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : activity?.pr.isDraft ? 'Draft' : 'Open'}</span>
-          {decision ? <span className={`tag ${decision.tone}`}>{decision.label}</span> : null}
-          <span className="review-branches">
-            <code>{pr.branch}</code> → <code>{pr.base}</code>
-          </span>
+          {activity && state === 'open' && !activity.pr.isDraft ? <ReviewState pr={activity.pr} tag /> : null}
           <a className="link" href={pr.url} target="_blank" rel="noopener noreferrer">
             On GitHub ↗
           </a>
-          <button className="link" onClick={() => openReview(item.id)} title="The change, its checks and findings, in Review">
-            Change and checks
-          </button>
         </div>
-        <p className="small monitor-read">
-          <EvidenceLabel evidence="observed" source={{ kind: 'github' }} />
-          {activity ? ` · read ${relativeTime(Date.parse(activity.readAt)).toLowerCase()}` : ''} · no comments are posted from here
-        </p>
 
         {error ? <p className="form-error">{error}</p> : null}
         {!activity && !error ? <LoaderCircle size={16} className="spin" /> : null}
@@ -364,7 +362,7 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
           </div>
         ) : null}
 
-        {activity ? <PrComments comments={activity.comments} isNew={isNewMessage} used={item.monitor?.used} chosen={chosen} setChosen={setChosen} /> : null}
+        {activity ? <PrComments comments={activity.comments} isNew={isNewMessage} used={item.monitor?.used} chosen={chosen} setChosen={setChosen} onResolve={item.phase === 'pr' ? (c, resolved) => resolveThread(item.id, c.id, resolved) : undefined} /> : null}
       </article>
     </div>
   );
@@ -372,7 +370,7 @@ function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: {
 
 /** The comments shown, from authors not hidden: the discussion in its groups first, what bots say about the whole pull request last. */
 function commentGroups(comments: PrComment[], hidden: string[]) {
-  const shown = comments.filter((c) => !hidden.includes(c.author));
+  const shown = newestFirst(comments.filter((c) => !hidden.includes(c.author)));
   const said = shown.filter((c) => !isBotSummary(c));
   const unresolved = said.filter((c) => c.thread && !c.thread.resolved);
   const groups: { label: string; list: PrComment[]; folded?: true }[] = [
@@ -387,13 +385,13 @@ function commentGroups(comments: PrComment[], hidden: string[]) {
  * A pull request's comments as discussions, in their groups; bots' summaries folded; and whose are hidden. With
  * `setChosen` (the pull request of a piece of work), each can be chosen for Claude.
  */
-function PrComments({ comments, isNew, used, chosen = [], setChosen }: { comments: PrComment[]; isNew: (m: PrCommentReply) => boolean; used?: CommentUse[]; chosen?: string[]; setChosen?: (ids: string[]) => void }) {
+function PrComments({ comments, isNew, used, chosen = [], setChosen, onResolve }: { comments: PrComment[]; isNew: (m: PrCommentReply) => boolean; used?: CommentUse[]; chosen?: string[]; setChosen?: (ids: string[]) => void; onResolve?: (c: PrComment, resolved: boolean) => Promise<void> }) {
   const hidden = useStore(hiddenAuthors);
   const [summariesShown, setSummariesShown] = useState(false);
   const { shown, groups, summaries } = commentGroups(comments, hidden);
   const hiddenCounts = hidden.map((a) => [a, comments.filter((c) => c.author === a).length] as const).filter(([, n]) => n > 0);
   const card = (c: PrComment, folded = false) => (
-    <Discussion key={c.id} c={c} used={used} isNew={isNew} startFolded={folded} checked={chosen.includes(c.id)} onCheck={setChosen && ((on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id)))} />
+    <Discussion key={c.id} c={c} used={used} isNew={isNew} startFolded={folded} checked={chosen.includes(c.id)} onCheck={setChosen && ((on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id)))} onResolve={c.thread && onResolve ? (resolved) => onResolve(c, resolved) : undefined} />
   );
   return (
     <>
@@ -438,8 +436,6 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
   const [busy, setBusy] = useState<'address' | 'learn' | null>(null);
   const open = item.phase === 'pr';
   const [git, reloadGit] = useWorkGit(item);
-  const continues = open && !newSession && item.sessions.some((s) => s.role === 'monitor');
-  const where = item.checkout.kind === 'worktree' ? 'the work’s worktree' : `the project’s folder, asked first to switch to ${item.pr!.branch}`;
 
   async function act(kind: 'address' | 'learn') {
     setBusy(kind);
@@ -456,16 +452,22 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
   }
 
   return (
-    <aside className="inspector" aria-label="Act on the comments">
-      <div className="inspector-head">
-        <h2>{open ? 'Handle the comments' : 'Learn from the comments'}</h2>
-        <p className="small">{open ? 'Choose comments, add your context, and hand them to Claude. You answer the reviewers on GitHub.' : `The pull request is ${item.pr?.state ?? 'closed'}: its comments can still teach the system.`}</p>
-      </div>
+    <aside className="inspector" aria-label="The pull request">
       <div className="panel">
         {item.phase === 'done' && item.pr?.state === 'merged' ? <MergedCard item={item} /> : null}
+        {open && activity ? <MergeCard item={item} activity={activity} git={git} /> : null}
+        {open && !activity ? (
+          <section className="card">
+            <h3>Merge</h3>
+            <button className="primary wide" disabled>
+              <GitMerge size={13} /> Merge into {item.pr!.base}
+            </button>
+            <p className="small">Reading from GitHub…</p>
+          </section>
+        ) : null}
         <section className="card">
           <h3>{chosen.length ? `${chosen.length} comment${chosen.length === 1 ? '' : 's'} chosen` : 'No comments chosen'}</h3>
-          <textarea className="field" rows={4} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Your notes for Claude (optional). Start with /skill-name to use a skill." aria-label="Notes for Claude" />
+          <textarea className="field" rows={4} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes for Claude (optional)" aria-label="Notes for Claude" />
           {open && item.sessions.some((s) => s.role === 'monitor') ? (
             <label className="check-line">
               <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> In a new session
@@ -490,15 +492,8 @@ function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemLis
               </button>
             ) : null}
           </div>
-          {open ? (
-            <p className="card-note">
-              Address {continues ? 'continues this pull request’s PR session' : 'starts a PR session'} in {where}, with your notes first, then the comments quoted as review feedback. Claude commits what it changes; you push it here, below. Nothing is replied on GitHub.
-            </p>
-          ) : null}
-          <p className="card-note">Learn from these records an observation in Improve and asks Claude, in Plan mode, where earlier in the line each comment should have been caught.</p>
         </section>
         {open ? <PushCard item={item} activity={activity} git={git} reloadGit={reloadGit} /> : null}
-        {open && activity ? <MergeCard item={item} activity={activity} git={git} /> : null}
         <MonitorSessions item={item} />
       </div>
     </aside>
@@ -538,14 +533,10 @@ function PushCard({ item, activity, git, reloadGit }: { item: WorkItemListed; ac
       <h3>Push</h3>
       {unpushed ? (
         <p className="small">
-          {unpushed} commit{unpushed === 1 ? '' : 's'} on <code>{branch}</code> that origin does not have.
+          {unpushed} commit{unpushed === 1 ? '' : 's'} to push
         </p>
       ) : unpushed === 0 && !uncommitted.length ? (
-        <p className="small">
-          Nothing to push: origin has every commit on <code>{branch}</code>.
-        </p>
-      ) : unpushed === null ? (
-        <p className="small">Vactory cannot tell whether every commit here is on GitHub.</p>
+        <p className="small">Nothing to push</p>
       ) : null}
       {refused ? (
         <div className="pr-blocked push-refused">
@@ -555,12 +546,9 @@ function PushCard({ item, activity, git, reloadGit }: { item: WorkItemListed; ac
       {uncommitted.length ? <UncommittedFiles item={item} git={git!} reload={reloadGit} push={{ run: push, waiting, busy }} /> : null}
       {uncommitted.some(canCommit) ? null : (
         <>
-          <button className="primary wide" style={{ marginTop: 8 }} disabled={busy || !waiting} onClick={() => void push()}>
+          <button className="primary wide" style={{ marginTop: 8 }} disabled={busy || !waiting} onClick={() => void push()} title={`git push origin ${branch}, never with force`}>
             {busy ? <LoaderCircle size={13} className="spin" /> : <Upload size={13} />} Push
           </button>
-          <p className="card-note">
-            Runs <code>git push origin {branch}</code> with your git credentials, never with force. The pull request updates on GitHub.
-          </p>
         </>
       )}
     </section>
@@ -573,7 +561,7 @@ function MonitorSessions({ item }: { item: WorkItemListed }) {
   return (
     <section className="card">
       <h3>Sessions</h3>
-      {list.length === 0 ? <p className="small">None yet. Address starts a PR session; Learn from these starts an investigation.</p> : null}
+      {list.length === 0 ? <p className="small">None yet.</p> : null}
       {[...list].reverse().map((l) => (
         <SessionLine key={l.sessionId} sessionId={l.sessionId} label={l.role === 'monitor' ? 'PR' : 'Learn'} createdAt={l.createdAt} />
       ))}
@@ -682,7 +670,6 @@ function OpenPrsIndex() {
 
 function OpenPrRow({ pr }: { pr: OpenPr }) {
   const to = useStore((s) => openPrsHref(s, pr.number));
-  const d = pr.reviewDecision ? DECISION[pr.reviewDecision] : undefined;
   return (
     <IndexRow list="monitor" id={String(pr.number)} to={to} title={pr.title}>
       <span className="c-id">#{pr.number}</span>
@@ -690,7 +677,7 @@ function OpenPrRow({ pr }: { pr: OpenPr }) {
         <b>{pr.title || 'Untitled'}</b>
       </span>
       <span className="c-author">{pr.you ? 'You' : pr.author}</span>
-      <span className="c-review">{d ? <span className={d.tone ? `ov-${d.tone}` : ''}>{d.label}</span> : null}</span>
+      <span className="c-review">{pr.isDraft ? null : <ReviewState pr={pr} />}</span>
       <span className="c-time">{relativeTime(Date.parse(pr.createdAt))}</span>
     </IndexRow>
   );
@@ -767,7 +754,6 @@ function OpenPrScreen({ number, bar }: { number: number; bar: ReactNode }) {
   }
 
   const pr = read?.pr;
-  const decision = pr?.reviewDecision ? DECISION[pr.reviewDecision] : undefined;
   const state = pr?.state ?? 'open';
   const url = pr?.url ?? listed?.url;
   const author = pr?.author ?? listed?.author;
@@ -783,6 +769,11 @@ function OpenPrScreen({ number, bar }: { number: number; bar: ReactNode }) {
           <article className="system-inner review-view monitor-view">
             <div className="eyebrow muted ticket-eyebrow">
               <span>Pull request #{number}</span>
+              {branch ? (
+                <span className="review-branches eyebrow-branches">
+                  <code>{branch}</code> → <code>{base}</code>
+                </span>
+              ) : null}
               <span className="spacer" />
               <button className="icon-button" disabled={refreshing} title="Read the pull request from GitHub again" aria-label="Refresh" onClick={() => void refresh()}>
                 <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
@@ -791,23 +782,14 @@ function OpenPrScreen({ number, bar }: { number: number; bar: ReactNode }) {
             <h1 className="ticket-title">{pr?.title ?? listed?.title ?? `#${number}`}</h1>
             <div className="review-meta">
               <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : (pr?.isDraft ?? listed?.isDraft) ? 'Draft' : 'Open'}</span>
-              {decision ? <span className={`tag ${decision.tone}`}>{decision.label}</span> : null}
+              {pr && state === 'open' && !pr.isDraft ? <ReviewState pr={pr} tag /> : null}
               {author ? <span className="small">by {listed?.you ? 'you' : author}</span> : null}
-              {branch ? (
-                <span className="review-branches">
-                  <code>{branch}</code> → <code>{base}</code>
-                </span>
-              ) : null}
               {url ? (
                 <a className="link" href={url} target="_blank" rel="noopener noreferrer">
                   On GitHub ↗
                 </a>
               ) : null}
             </div>
-            <p className="small monitor-read">
-              <EvidenceLabel evidence="observed" source={{ kind: 'github' }} />
-              {read ? ` · read ${relativeTime(Date.parse(read.readAt)).toLowerCase()}` : ''} · not Vactory’s work: your review is posted only when you submit it
-            </p>
             {read?.pr.pendingReview ? <p className="notice">You have a review of this pull request pending on GitHub, started on the website. Submit or discard it there before you submit one from here.</p> : null}
             <div className="tabs pr-tabs" role="tablist" aria-label="The pull request">
               {(

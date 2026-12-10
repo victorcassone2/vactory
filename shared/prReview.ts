@@ -56,7 +56,9 @@ export interface PrReview {
   drafts: DraftComment[];
   summary: string;
   /** Proposals the person made a draft of or dismissed, so they are not offered again; `key` names one by its place and text. */
-  proposals: { checkId: string; key: string; outcome: 'drafted' | 'dismissed' }[];
+  proposals: { checkId: string; key: string; outcome: 'drafted' | 'dismissed' | 'posted' }[];
+  /** Single comments posted with Comment now (not part of a submitted review): the person's own text, where, and GitHub's link. */
+  posted?: (CommentPlace & { at: string; commit: string; body: string; url?: string; fromCheck?: string })[];
   submitted: ReviewSubmission[];
   createdAt: string;
   updatedAt: string;
@@ -82,6 +84,8 @@ export interface PrChanges {
 
 /** A proposal from a check, as the page shows it: where it is (R-D7) and what it says. */
 export interface Proposal extends CommentPlace {
+  /** The check's full explanation (e.g. Codex's), to read; `body` is the short comment to the author. */
+  details?: string;
   /** Its place and text, hashed: what the person's choice about it is recorded by. */
   key: string;
   severity: string;
@@ -205,18 +209,20 @@ export function parseReviewComments(text: string, rowsOf: (path: string) => Diff
     if (!body) continue;
     const clipped = body.length > MAX_PROPOSAL_TEXT ? `${body.slice(0, MAX_PROPOSAL_TEXT)}…` : body;
     const severity = typeof o.severity === 'string' ? o.severity.slice(0, 20) : '';
+    const more = typeof o.details === 'string' && o.details.trim() ? o.details.trim() : '';
+    const details = more ? { details: more.length > MAX_PROPOSAL_TEXT ? `${more.slice(0, MAX_PROPOSAL_TEXT)}…` : more } : {};
     const path = typeof o.path === 'string' ? o.path.replace(/^\.?\//, '') : '';
     const rows = path ? rowsOf(path) : undefined;
     if (!rows) {
-      out.push({ path: '', severity, body: path ? `${path}: ${clipped}` : clipped, on: 'review' });
+      out.push({ path: '', severity, body: path ? `${path}: ${clipped}` : clipped, ...details, on: 'review' });
       continue;
     }
     const place: CommentPlace = { path, line: int(o.line), side: side(o.side) ?? 'RIGHT' };
     const start = int(o.start_line ?? o.startLine);
     if (start !== undefined && start !== place.line) Object.assign(place, { startLine: start, startSide: side(o.start_side ?? o.startSide) ?? place.side });
-    if (place.line !== undefined && placeInDiff(rows, place)) out.push({ ...place, severity, body: clipped, on: 'line' });
-    else if (place.line !== undefined && placeInDiff(rows, { path, line: place.line, side: place.side })) out.push({ path, line: place.line, side: place.side, severity, body: clipped, on: 'line' });
-    else out.push({ path, severity, body: place.line !== undefined ? `(line ${place.line}) ${clipped}` : clipped, on: 'file' });
+    if (place.line !== undefined && placeInDiff(rows, place)) out.push({ ...place, severity, body: clipped, ...details, on: 'line' });
+    else if (place.line !== undefined && placeInDiff(rows, { path, line: place.line, side: place.side })) out.push({ path, line: place.line, side: place.side, severity, body: clipped, ...details, on: 'line' });
+    else out.push({ path, severity, body: place.line !== undefined ? `(line ${place.line}) ${clipped}` : clipped, ...details, on: 'file' });
   }
   return out;
 }

@@ -68,6 +68,8 @@ export const PR_ACTIVITY_QUERY = `query($owner: String!, $repo: String!, $number
     pullRequest(number: $number) {
       number title author { login } authorAssociation state isDraft url headRefName baseRefName reviewDecision updatedAt mergeable mergeStateStatus headRefOid
       pendingReviews: reviews(states: [PENDING], first: 1) { totalCount }
+      reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } ... on Bot { login } ... on Mannequin { login } } } }
+      latestOpinionatedReviews(first: 20, writersOnly: true) { nodes { state author { login } } }
       commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes { __typename
         ... on CheckRun { name status conclusion startedAt detailsUrl checkSuite { workflowRun { event workflow { name } } } }
         ... on StatusContext { context state targetUrl createdAt } } } } } } }
@@ -78,6 +80,10 @@ export const PR_ACTIVITY_QUERY = `query($owner: String!, $repo: String!, $number
     }
   }
 }`;
+
+/** Resolve or unresolve one review thread, on the person's click (the only change Vactory makes to someone's comment). */
+export const RESOLVE_THREAD = `mutation($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }`;
+export const UNRESOLVE_THREAD = `mutation($threadId: ID!) { unresolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }`;
 
 /** The person's own last reviews of a pull request, with the commit each was about: whether a review whose answer was lost was posted. Read-only. */
 export const OWN_REVIEWS_QUERY = `query($owner: String!, $repo: String!, $number: Int!, $author: String!) {
@@ -95,7 +101,7 @@ export const REVIEWERS_QUERY = `query($q: String!) {
 }`;
 
 /** What the list of open pull requests shows of each (gh 2.15.0's `pr list --json` names). */
-const OPEN_PR_FIELDS = 'number,title,url,author,isDraft,headRefName,baseRefName,createdAt,reviewDecision';
+const OPEN_PR_FIELDS = 'number,title,url,author,isDraft,headRefName,baseRefName,createdAt,reviewDecision,reviewRequests,latestReviews';
 
 export class GitHub {
   private you: string | undefined;
@@ -209,6 +215,30 @@ export class GitHub {
     }
   }
 
+  /**
+   * The person's own latest comments on lines of the repository's pull requests (not replies), newest first,
+   * as examples of how they write review comments: from the repository's latest 100 line comments, so
+   * possibly none. Read-only; [] when GitHub cannot say.
+   */
+  async myReviewComments(cwd: string, url: string, max: number): Promise<string[]> {
+    const ref = prRef(url);
+    const you = await this.login(cwd);
+    if (!ref || !you) return [];
+    const r = await gh(this.path, ['api', '--hostname', ref.host, `repos/${ref.owner}/${ref.repo}/pulls/comments?per_page=100&sort=created&direction=desc`, '--jq', '.[] | {login: .user.login, reply: .in_reply_to_id, body}'], cwd);
+    if (!r.ok) return [];
+    const out: string[] = [];
+    for (const line of r.stdout.split('\n')) {
+      try {
+        const c = line.trim() ? JSON.parse(line) : null;
+        if (c && c.login === you && !c.reply && typeof c.body === 'string' && c.body.trim()) out.push(c.body.trim());
+      } catch {
+        /* a line gh did not print as one object */
+      }
+      if (out.length >= max) break;
+    }
+    return out;
+  }
+
   /** A pull request's description, as its author wrote it. Read-only. */
   async description(cwd: string, url: string): Promise<string | null> {
     if (!prRef(url)) return null;
@@ -290,6 +320,53 @@ export class GitHub {
       /* reported below */
     }
     return { ok: false, error: r.stderr.trim().slice(-600) || 'GitHub did not answer about this pull request. Is `gh` signed in?' };
+  }
+
+  /**
+   * Posts one comment on a line (or a whole file) of the pull request, outside any review: GitHub's single
+   * review comment. The comment, its commit and place go on standard input; owner, repository and number
+   * come from the pull request's URL (I8). `unclear`: no answer from GitHub.
+   */
+  async postComment(cwd: string, url: string, comment: { commit_id: string; path: string; body: string; line?: number; side?: string; start_line?: number; start_side?: string; subject_type?: 'file' }): Promise<{ ok: true; url?: string } | { ok: false; error: string; unclear: boolean }> {
+    const ref = prRef(url);
+    if (!ref || !/^[0-9a-f]{40}$/.test(comment.commit_id)) return { ok: false, error: 'This is not a pull request, or a commit, Vactory can comment on.', unclear: false };
+    const r = await gh(this.path, ['api', '--method', 'POST', '--hostname', ref.host, `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/comments`, '--input', '-'], cwd, JSON.stringify(comment));
+    if (r.ok) {
+      try {
+        const j = JSON.parse(r.stdout);
+        return { ok: true, ...(typeof j?.html_url === 'string' ? { url: j.html_url } : {}) };
+      } catch {
+        return { ok: true };
+      }
+    }
+    const status = /\(HTTP (\d{3})\)/.exec(r.stderr)?.[1];
+    let said = '';
+    try {
+      const j = JSON.parse(r.stdout);
+      said = [j?.message, ...(Array.isArray(j?.errors) ? j.errors.map((e: any) => (typeof e === 'string' ? e : e?.message)) : [])].filter((x) => typeof x === 'string' && x).join(' ');
+    } catch {
+      /* no JSON */
+    }
+    return { ok: false, error: said || r.stderr.trim().replace(/^gh: /, '').slice(-600) || 'GitHub did not say why.', unclear: !status || status.startsWith('5') };
+  }
+
+  /**
+   * Resolves (or unresolves) one review thread of the pull request, by its GitHub id from the last read. The
+   * mutation is a constant on standard input; the only arguments are the host from the pull request's URL and
+   * the thread's id (I8). Whether it took is read from GitHub's answer.
+   */
+  async resolveThread(cwd: string, url: string, threadId: string, resolved: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
+    const ref = prRef(url);
+    if (!ref || !/^[A-Za-z0-9_=-]{1,200}$/.test(threadId)) return { ok: false, error: 'This is not a review thread Vactory can resolve.' };
+    const r = await gh(this.path, ['api', 'graphql', '--hostname', ref.host, '-f', `threadId=${threadId}`, '-F', 'query=@-'], cwd, resolved ? RESOLVE_THREAD : UNRESOLVE_THREAD);
+    try {
+      const data = JSON.parse(r.stdout)?.data;
+      const thread = (resolved ? data?.resolveReviewThread : data?.unresolveReviewThread)?.thread;
+      if (r.ok && thread?.isResolved === resolved) return { ok: true };
+    } catch {
+      /* reported below */
+    }
+    return { ok: false, error: r.stderr.trim().replace(/^gh: /, '').slice(-600) || 'GitHub did not say why.' };
   }
 
   /** The person's own last 20 reviews of the pull request (submitted ones; GitHub's order); null when GitHub cannot say. */

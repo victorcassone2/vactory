@@ -4,7 +4,7 @@
  * and the latest message are in full and those between fold to one line, unless they are new. A whole card
  * folds to its top line and a preview; resolved discussions and bots' summaries start that way.
  */
-import { ChevronDown, ChevronRight, Ellipsis, Flag } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Ellipsis, Flag, LoaderCircle } from 'lucide-react';
 import { useState } from 'react';
 import type { CommentUse, PrComment, PrCommentReply } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
@@ -33,8 +33,20 @@ function threadPlace(t: NonNullable<PrComment['thread']>) {
 const excerpt = (m: Message) => plainLine(m.body) || (m.review ? REVIEW_STATE[m.review.state].label : '');
 
 /** `used`: where the work's comments went (none for a pull request that is not Vactory's work). Without `onCheck`, it cannot be chosen. */
-export function Discussion({ c, used = [], isNew, checked = false, onCheck, startFolded = false }: { c: PrComment; used?: CommentUse[]; isNew: (m: PrCommentReply) => boolean; checked?: boolean; onCheck?: (on: boolean) => void; startFolded?: boolean }) {
+/** `onResolve`: a review thread of the person's own open pull request can be resolved, or reopened, on GitHub from here. */
+export function Discussion({ c, used = [], isNew, checked = false, onCheck, startFolded = false, onResolve }: { c: PrComment; used?: CommentUse[]; isNew: (m: PrCommentReply) => boolean; checked?: boolean; onCheck?: (on: boolean) => void; startFolded?: boolean; onResolve?: (resolved: boolean) => Promise<void> }) {
   const [folded, setFolded] = useState(startFolded);
+  const [resolving, setResolving] = useState(false);
+  async function resolve() {
+    setResolving(true);
+    try {
+      await onResolve!(!c.thread!.resolved);
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setResolving(false);
+    }
+  }
   const [opened, setOpened] = useState<number[]>([]);
   const messages: Message[] = [c, ...(c.thread?.replies ?? [])];
   const last = messages.length - 1;
@@ -56,6 +68,11 @@ export function Discussion({ c, used = [], isNew, checked = false, onCheck, star
         {fresh && folded ? <i className="status-dot blue" role="img" aria-label="New since you last looked" title="New since you last looked" /> : null}
         <span className="spacer" />
         {last ? <span className="discussion-count">{messages.length} comments</span> : null}
+        {onResolve && c.thread ? (
+          <button className="secondary bordered tiny discussion-resolve" disabled={resolving} onClick={() => void resolve()} title={c.thread.resolved ? 'Reopen this thread on GitHub' : 'Mark this thread resolved on GitHub'}>
+            {resolving ? <LoaderCircle size={11} className="spin" /> : c.thread.resolved ? null : <Check size={11} />} {c.thread.resolved ? 'Unresolve' : 'Resolve'}
+          </button>
+        ) : null}
         <a className="link discussion-github" href={c.url} target="_blank" rel="noopener noreferrer">
           On GitHub ↗
         </a>

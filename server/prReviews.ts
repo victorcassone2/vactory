@@ -373,8 +373,8 @@ export function createPrReviewApi({ store, manager, github, prs, work, reviews, 
       await keepReviewed(at.top, number, r.head);
       const checkout = await reviewWorktree(p, r);
       if (!r.checkout || r.checkout.path !== checkout.path) r = await reviews.change(p.id, number, (x) => void (x.checkout = checkout));
-      const [stat, log, description] = await Promise.all([diffStat(at.top, r.mergeBase, r.head), commits(at.top, r.mergeBase, r.head), github.description(p.path, r.pr.url)]);
-      const sessionId = await manager.startWith(p, prCheckPrompt(input.skill, { pr: r.pr, head: r.head, description, stat, commits: log }), undefined, [], { worktree: checkout.name });
+      const [stat, log, description, mine] = await Promise.all([diffStat(at.top, r.mergeBase, r.head), commits(at.top, r.mergeBase, r.head), github.description(p.path, r.pr.url), github.myReviewComments(p.path, r.pr.url, 8)]);
+      const sessionId = await manager.startWith(p, prCheckPrompt(input.skill, { pr: r.pr, head: r.head, mergeBase: r.mergeBase, description, stat, commits: log, myComments: mine }), undefined, [], { worktree: checkout.name });
       const checkId = randomUUID().slice(0, 8);
       const updated = await reviews.change(p.id, number, (x) => void x.checks.push({ id: checkId, skill: input.skill, sessionId, startedAt: new Date().toISOString(), code: { head: x.head, tree: '' } }));
       res.json({ review: updated, sessionId, checkId });
@@ -406,7 +406,7 @@ export function createPrReviewApi({ store, manager, github, prs, work, reviews, 
       const parsed = last.finished ? parseReviewComments(last.text, (path) => known.get(path)) : null;
       const handled = new Set(r.proposals.filter((x) => x.checkId === c.id).map((x) => x.key));
       const proposals = parsed?.map((x) => ({ ...x, key: proposalKey(x) })).filter((x) => !handled.has(x.key));
-      reports.push({ checkId: c.id, finished: last.finished, excerpt: clip(withoutProposals(last.text), 3000), proposals: proposals ?? null });
+      reports.push({ checkId: c.id, finished: last.finished, excerpt: clip(withoutProposals(last.text), 30_000), proposals: proposals ?? null });
     }
     res.json(reports);
   });
@@ -480,7 +480,61 @@ export function createPrReviewApi({ store, manager, github, prs, work, reviews, 
 
   // ---------------------------------------------------------------- Submit review (R1, R2)
 
+  /** One write to GitHub at a time per pull request (Submit review, Comment now): a double click posts once. */
   const submitting = new Set<string>();
+
+  /**
+   * Comment now: one comment, as the person edited it, on its line (or file) of the review's commit, posted to
+   * GitHub at once as a single review comment rather than with Submit review. The same checks as Submit: a
+   * fresh read, the pull request open, no pending review of the person's, the place in the review's diff and,
+   * when GitHub's latest commit is the review's, in GitHub's own diff.
+   */
+  api.post('/projects/:projectId/prs/:number/review/comment', async (req, res) => {
+    const p = project(req);
+    const number = numberOf(req);
+    const input = body(z.object({ head: HEAD, ...PLACE, body: BODY, proposal: z.object({ checkId: z.string().max(40), key: z.string().max(40) }).strict().optional() }).strict(), req);
+    const key = `${p.id}#${number}`;
+    if (submitting.has(key)) return refuse(res, 'busy', 'Something is being posted to this pull request. Wait a moment.');
+    submitting.add(key);
+    try {
+      const read = await prOf(p, number, true);
+      if (read.pr.state !== 'open') return refuse(res, 'closed', `The pull request is ${read.pr.state}.`);
+      if (read.pr.pendingReview) return refuse(res, 'pending', 'You have a review of this pull request pending on GitHub, started on the website. Submit or discard it there first.');
+      const at = await pinned(p, number, read);
+      if (at.head !== input.head) return refuse(res, 'moved', 'The change moved on since this page read it. Look at it again.');
+      const place: CommentPlace = { path: input.path, ...(input.line !== undefined ? { line: input.line, side: input.side ?? 'RIGHT' } : {}), ...(input.startLine !== undefined && input.line !== undefined ? { startLine: input.startLine, startSide: input.startSide ?? input.side ?? 'RIGHT' } : {}) };
+      const rows = await rowsOf(at.top, at.mergeBase, at.head, place.path);
+      if (!rows) throw badRequest(`${place.path} is not in this pull request’s change.`);
+      if (!placeInDiff(rows, place)) throw badRequest(`${placeLabel(place)} is not a line GitHub shows in this change, so it cannot take a comment.`);
+      if (place.line !== undefined && read.merge.head === at.head) {
+        const theirs = await github.prFiles(p.path, read.pr.url);
+        if (!theirs.ok) return refuse(res, 'files', `GitHub did not list the pull request’s files, so the line could not be checked: ${theirs.error}`);
+        const f = theirs.files.find((x) => x.path === place.path);
+        if (!f?.patch || !placeInDiff(diffRows(f.patch), place)) return refuse(res, 'lines', `GitHub’s diff does not have ${placeLabel(place)}, so it would refuse the comment.`);
+      }
+      const comment = {
+        commit_id: at.head,
+        path: place.path,
+        body: input.body,
+        ...(place.line !== undefined ? { line: place.line, side: place.side ?? 'RIGHT', ...(place.startLine !== undefined ? { start_line: place.startLine, start_side: place.startSide ?? place.side ?? 'RIGHT' } : {}) } : { subject_type: 'file' as const }),
+      };
+      const posted = await github.postComment(p.path, read.pr.url, comment);
+      if (!posted.ok) return refuse(res, posted.unclear ? 'unclear' : 'refused', posted.unclear ? `GitHub did not answer. Look at the pull request on GitHub before you try again: the comment may be there. (${posted.error})` : `GitHub refused the comment, so nothing was posted: ${posted.error}`);
+      const saved = await reviews.change(
+        p.id,
+        number,
+        (x) => {
+          x.posted = [...(x.posted ?? []), { ...place, at: new Date().toISOString(), commit: at.head, body: input.body, ...(posted.url ? { url: posted.url } : {}), ...(input.proposal ? { fromCheck: input.proposal.checkId } : {}) }];
+          if (input.proposal && x.checks.some((c) => c.id === input.proposal!.checkId) && !x.proposals.some((q) => q.checkId === input.proposal!.checkId && q.key === input.proposal!.key)) x.proposals.push({ checkId: input.proposal.checkId, key: input.proposal.key, outcome: 'posted' });
+        },
+        () => ({ pr: { number, url: read.pr.url, title: read.pr.title, author: read.pr.author, branch: read.pr.branch, base: read.pr.base }, head: at.head, mergeBase: at.mergeBase, checks: [], drafts: [], summary: '', proposals: [], submitted: [] }),
+      );
+      await prs.openPrRead(p, number, true).catch(() => {});
+      res.json({ review: saved, url: posted.url });
+    } finally {
+      submitting.delete(key);
+    }
+  });
 
   api.post('/projects/:projectId/prs/:number/review/submit', async (req, res) => {
     const p = project(req);

@@ -473,7 +473,6 @@ function TicketPanel({ ticket }: { ticket: TicketDetail }) {
     <aside className="inspector" aria-label="Prepare the work">
       <div className="inspector-head">
         <h2>Prepare the work</h2>
-        <p className="small">Hone the ticket, then hand it to Claude Code.</p>
       </div>
       <div className="panel">
         <RefineCard ticket={ticket} />
@@ -493,11 +492,9 @@ function RefineCard({ ticket }: { ticket: TicketDetail }) {
   return (
     <SkillButtons
       title="Refine with a skill"
-      intro="Each starts its own session, in Plan mode, with this ticket. Claude reviews it and proposes changes; nothing changes until you say so."
       skills={skills}
       pref={pref}
       suggest={suggestRefine}
-      suggestNote="Suggested because they mention tickets, specs or Linear."
       emptyHint="that review or improve tickets."
       onChoose={(names) => setSkillPref('ticketSkills', names)}
       run={(skill) => refineTicket(ticket.identifier, skill)}
@@ -533,7 +530,7 @@ function TicketSessions({ ticket }: { ticket: TicketDetail }) {
     <section className="card">
       <h3>Sessions</h3>
       {source ? <CameFrom source={source} /> : null}
-      {links.length === 0 ? <p className="small">None yet in this project. Refining and starting work each create one, linked here.</p> : null}
+      {links.length === 0 ? <p className="small">None yet.</p> : null}
       {links.map((l) => (
         <SessionLine key={l.sessionId} sessionId={l.sessionId} label={`${l.purpose === 'refine' ? 'Refine' : ROLE_LABEL[l.purpose]}${l.skill ? ` · /${l.skill}` : ''}`} createdAt={l.createdAt} />
       ))}

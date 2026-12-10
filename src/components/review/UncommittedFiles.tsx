@@ -7,7 +7,7 @@
 import { GitCommitHorizontal, LoaderCircle, Sparkles, TriangleAlert, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { isWorking } from '../../../shared/session';
-import { canCommit, checkIsStale, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { canCommit, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { ApiError } from '../../lib/api';
 import { useAutoGrow } from '../../lib/autoGrow';
 import { commitWork, draftCommit, toast, useStore } from '../../lib/store';
@@ -121,11 +121,7 @@ export function UncommittedFiles({ item, git, reload, push }: { item: WorkItemLi
               {busy === 'draft' ? <LoaderCircle size={11} className="spin" /> : <Sparkles size={11} />} {busy === 'draft' ? 'Drafting…' : 'Draft message'}
             </button>
           </div>
-          <p className="card-note">
-            To <code>{git.branch}</code>, with your git name and commit hooks{push ? ', then git push, never with force' : ''}. {push ? 'Files you untick stay uncommitted.' : 'Nothing is pushed.'}
-            {item.checks.some((c) => !checkIsStale(c, git)) ? ' Checks you already ran will say the code changed since.' : ''}
-            {working ? ' A session is still working here and may change these files again.' : ''}
-          </p>
+          {working ? <p className="card-note">A session is still working here and may change these files again.</p> : null}
         </form>
       ) : null}
     </div>

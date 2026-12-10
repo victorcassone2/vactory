@@ -203,6 +203,7 @@ export interface PrActivity {
     state: 'open' | 'merged' | 'closed';
     isDraft: boolean;
     reviewDecision?: string;
+    reviewers?: PrReviewers;
     /** GitHub's word for the author's standing in the repository, e.g. FIRST_TIME_CONTRIBUTOR. */
     authorAssociation?: string;
     /** The person has a review of their own pending on GitHub (started on the website, not submitted). */
@@ -234,6 +235,7 @@ export interface OpenPr {
   base: string;
   createdAt: string;
   reviewDecision?: string;
+  reviewers?: PrReviewers;
 }
 
 /** GET /projects/:id/prs: the open pull requests, the most recently opened first. */
@@ -267,6 +269,42 @@ export interface PrMerge {
   checksTruncated: boolean;
   /** The methods the repository allows; the person's default first. */
   methods: MergeMethod[];
+}
+
+/**
+ * Who the review is with, as GitHub has it: those asked to review who have not since (a team by its name),
+ * and each reviewer's latest approval or request for changes.
+ */
+export interface PrReviewers {
+  requested: string[];
+  approved: string[];
+  changes: string[];
+}
+
+/** "alice", "alice and bob", "alice, bob and 2 more". */
+function names(list: string[]): string {
+  if (list.length <= 2) return list.join(' and ');
+  return `${list.slice(0, 2).join(', ')} and ${list.length - 2} more`;
+}
+
+/**
+ * Where the review stands, to read at a glance: approved (by whom), changes requested (by whom), or what it
+ * waits on. GitHub's decision says whether the base branch's rules are met; the reviewers say who. null:
+ * nothing to say (no review required, nobody asked, no decision).
+ */
+export function reviewStatus(pr: { isDraft?: boolean; reviewDecision?: string; reviewers?: PrReviewers }): { label: string; tone: '' | 'green' | 'red' | 'amber'; title: string } | null {
+  const r = pr.reviewers ?? { requested: [], approved: [], changes: [] };
+  const d = pr.reviewDecision ?? '';
+  const asked = r.requested.length ? `Asked to review: ${r.requested.join(', ')}.` : 'Nobody is asked to review it.';
+  const approvals = r.approved.length ? ` Approved by ${r.approved.join(', ')}.` : '';
+  if (r.changes.length) return { label: `Changes requested by ${names(r.changes)}`, tone: 'red', title: `${r.changes.join(', ')} asked for changes.${approvals} ${asked}` };
+  if (d === 'CHANGES_REQUESTED') return { label: 'Changes requested', tone: 'red', title: 'A reviewer asked for changes.' };
+  if (d === 'APPROVED') return { label: r.approved.length ? `Approved by ${names(r.approved)}` : 'Approved', tone: 'green', title: `The approvals the base branch requires are there.${approvals}` };
+  const rules = d === 'REVIEW_REQUIRED';
+  if (r.requested.length) return { label: `${r.approved.length && rules ? 'Approved, still waiting on' : 'Waiting on'} ${names(r.requested)}`, tone: 'amber', title: `${asked}${approvals}${rules ? ' The base branch requires an approval to merge.' : ''}` };
+  if (rules) return r.approved.length ? { label: 'Needs another approval', tone: 'amber', title: `${approvals.trim()} The base branch’s rules require more, and nobody else is asked.` } : { label: 'Needs a reviewer', tone: 'amber', title: 'The base branch requires an approval, and nobody is asked to review it.' };
+  if (r.approved.length) return { label: `Approved by ${names(r.approved)}`, tone: 'green', title: `No approval is required.${approvals}` };
+  return null;
 }
 
 /** Reviewers whose latest decision asks for changes. GitHub's reviewDecision is empty where no review is required, so reviews are read one by one. */
@@ -321,6 +359,16 @@ export function saysNothing(c: Pick<PrComment, 'kind' | 'body' | 'review'>): boo
 
 /** What a bot posts about the whole pull request rather than in answer to something: walkthroughs, review summaries, a copy of the ticket. Its own decision is not one. */
 export const isBotSummary = (c: Pick<PrComment, 'kind' | 'bot' | 'review'>) => c.bot && c.kind !== 'thread' && (!c.review || c.review.state === 'COMMENTED');
+
+/** When a discussion last had a message: its own, or its latest reply. */
+export const lastActivity = (c: Pick<PrComment, 'createdAt' | 'thread'>): number => Math.max(...[c, ...(c.thread?.replies ?? [])].map((m) => Date.parse(m.createdAt) || 0));
+
+/**
+ * How a pull request's page lists discussions: the one with the latest message first (a new reply brings
+ * its discussion up). Messages inside a discussion keep their order, and what is sent to Claude keeps
+ * GitHub's (oldest first).
+ */
+export const newestFirst = <T extends Pick<PrComment, 'createdAt' | 'thread'>>(list: T[]): T[] => [...list].sort((a, b) => lastActivity(b) - lastActivity(a));
 
 /** New since the person last looked (`seenAt`; never looked: everything is new): written, or replied to, by someone else since then. */
 export function isNewComment(c: PrComment, seenAt: string | undefined): boolean {

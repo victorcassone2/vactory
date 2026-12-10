@@ -335,7 +335,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const head = itemHead(item);
     const mb = git.baseRef ? await mergeBase(root, git.baseRef, head) : null;
     const [stat, log] = mb ? await Promise.all([diffStat(root, mb, head), commits(root, mb, head)]) : ['', []];
-    const ctx: CheckContext = { base: git.baseRef ?? 'unknown', branch: git.branch ?? 'unknown', stat, commits: log };
+    const ctx: CheckContext = { base: git.baseRef ?? 'unknown', branch: git.branch ?? 'unknown', ...(mb ? { mergeBase: mb } : {}), stat, commits: log };
     return { root, git, ctx };
   }
 
@@ -709,6 +709,22 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const number = Number(req.params.number);
     if (!/^[1-9]\d{0,9}$/.test(String(req.params.number))) throw badRequest('Not a pull request number.');
     res.json({ activity: await prs.openPrRead(project(req), number, req.query.refresh === '1') });
+  });
+
+  /**
+   * Resolve (or unresolve) a review thread of the work's pull request, on the person's click: one thread GitHub
+   * returned at the last read. The pull request is then read again, so the page shows what GitHub has.
+   */
+  api.post('/projects/:projectId/work/:item/monitor/threads/:thread', async (req, res) => {
+    const p = project(req);
+    const { resolved } = body(z.object({ resolved: z.boolean() }).strict(), req);
+    const threadId = String(req.params.thread);
+    const item = await work.get(p.id, itemParam(req));
+    const { comments } = await chosenComments(p, item, [threadId]);
+    if (comments[0]?.kind !== 'thread') throw badRequest('That is not a review thread.');
+    const r = await github.resolveThread((await itemRoot(p, item)) ?? p.path, item.pr!.url!, threadId, resolved);
+    if (!r.ok) throw conflict(`GitHub did not ${resolved ? 'resolve' : 'reopen'} the thread: ${r.error}`);
+    res.json(await activityOf(p, item, true));
   });
 
   /** The person opened the pull request's screen in PRs: comments until now are no longer new. */

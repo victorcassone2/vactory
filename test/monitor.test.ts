@@ -1,7 +1,7 @@
 /**
  * Monitor, the phase after the pull request (docs/plans/monitor-phase.md).
  * M1: comments shown are what GitHub returned; Vactory keeps only their ids and when it used them.
- * M2: Vactory never writes to GitHub; its only outward write is `git push origin <branch>`, on a click, never with force.
+ * M2: Vactory's only writes in Monitor are `git push origin <branch>` (never with force) and resolving a thread, each on a click.
  * M3: a Monitor session works on the pull request's branch: its worktree, or the project's folder after switching (K6).
  * M4: a session receives only the comments the person selected, quoted as review feedback, after their notes.
  * M5: Learn records an Improve observation linked to the work and the comments, and its session sees the whole chain.
@@ -16,7 +16,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { isNewComment, type OpenPr, type PrActivity, type PrComment, type PrRead, type WorkItem } from '../shared/work';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
-import { PR_ACTIVITY_QUERY } from '../server/github';
+import { PR_ACTIVITY_QUERY, RESOLVE_THREAD, UNRESOLVE_THREAD } from '../server/github';
 import { normalizeOpenPr } from '../server/monitor';
 import { MemorySecret } from '../server/secrets';
 import { fakeLinear, GOOD_KEY, issue } from './fake-linear';
@@ -186,6 +186,7 @@ afterAll(async () => {
   // M2, over everything this file ran: gh only read the pull request (and created it, in set-up), with
   // the fixed query on stdin and nothing from a comment in its arguments; git never forced anything.
   const allowed = ['auth status', 'pr view', 'pr list', 'pr create', 'api graphql', 'api user'];
+  const resolving = (g: { args: string[]; stdin: string }) => g.stdin === RESOLVE_THREAD || g.stdin === UNRESOLVE_THREAD;
   const calls = ghLog();
   expect(calls.some((g) => g.args[1] === 'graphql')).toBe(true);
   for (const g of calls) {
@@ -193,12 +194,14 @@ afterAll(async () => {
     const line = g.args.join(' ');
     for (const t of Object.values(TEXT)) expect(line).not.toContain(t.split('\n')[0]);
     expect(line).not.toMatch(/(^| )-[fF] body=|--force/);
-    if (g.args[1] === 'graphql') {
+    // The one write besides pushing (and creating the pull request in set-up): resolving a thread, by its id only.
+    if (g.args[1] === 'graphql' && resolving(g)) expect(g.args).toEqual(['api', 'graphql', '--hostname', 'github.com', '-f', expect.stringMatching(/^threadId=PRRT_\w+$/), '-F', 'query=@-']);
+    else if (g.args[1] === 'graphql') {
       expect(g.args).toEqual(['api', 'graphql', '--hostname', 'github.com', '-f', 'owner=acme', '-f', 'repo=shop', '-F', expect.stringMatching(/^number=\d+$/), '-F', 'query=@-']);
       expect(g.stdin).toBe(PR_ACTIVITY_QUERY);
     }
     if (g.args[1] === 'user') expect(g.args).toEqual(['api', 'user', '--jq', '.login']);
-    if (g.args[1] === 'list') expect(g.args).toEqual(['pr', 'list', '--state', 'open', '--limit', '101', '--json', 'number,title,url,author,isDraft,headRefName,baseRefName,createdAt,reviewDecision']);
+    if (g.args[1] === 'list') expect(g.args).toEqual(['pr', 'list', '--state', 'open', '--limit', '101', '--json', 'number,title,url,author,isDraft,headRefName,baseRefName,createdAt,reviewDecision,reviewRequests,latestReviews']);
   }
   for (const a of gitLog()) expect(a).not.toMatch(/(^|\s)(--force\S*|-f)(\s|$)/);
 });
@@ -213,7 +216,7 @@ describe('reading the pull request (M1, M6)', () => {
     const r = await monitor(p.id);
     expect(r.status).toBe(200);
     const a: PrActivity = r.body.activity;
-    expect(a.pr).toEqual({ number: p.number, url: p.url, title: 'ENG-1', author: ME, branch: p.branch, base: 'staging', state: 'open', isDraft: false });
+    expect(a.pr).toEqual({ number: p.number, url: p.url, title: 'ENG-1', author: ME, branch: p.branch, base: 'staging', state: 'open', isDraft: false, reviewers: { requested: [], approved: ['carol'], changes: ['bob'] } });
     expect(a.truncated).toBe(false);
     expect(a.unpushed).toBe(0);
     expect(a.comments.map((c) => c.id)).toEqual(['PRRT_done', 'IC_human', 'IC_linear', 'PRR_changes', 'PRR_ok', 'PRRT_open']);
@@ -572,6 +575,27 @@ describe('the prompt quotes', () => {
   });
 });
 
+describe('resolving a review thread, on the person’s click', () => {
+  it('resolves and reopens one thread GitHub returned, then reads the pull request again; anything else is refused', async () => {
+    const p = await inMonitor(8);
+    // GitHub's thread ids are unique; the seed reuses them across pull requests.
+    const s = ghState();
+    for (const t of s.prs.find((x: any) => x.url === p.url).activity.reviewThreads) t.id = `${t.id}8`;
+    setGh(s);
+    await monitor(p.id, true);
+    const resolve = (id: string, resolved: boolean) => call(`/projects/${projectId}/work/${p.id}/monitor/threads/${id}`, { method: 'POST', body: { resolved } });
+    const done = await resolve('PRRT_open8', true);
+    expect(done.status).toBe(200);
+    expect(ghState().prs.find((x: any) => x.url === p.url).activity.reviewThreads.find((t: any) => t.id === 'PRRT_open8').isResolved).toBe(true);
+    expect(done.body.activity.comments.find((c: PrComment) => c.id === 'PRRT_open8').thread.resolved).toBe(true); // read again, not assumed
+    const again = await resolve('PRRT_open8', false);
+    expect(again.body.activity.comments.find((c: PrComment) => c.id === 'PRRT_open8').thread.resolved).toBe(false);
+    expect((await resolve('IC_human', true)).status).toBe(400); // a conversation comment
+    expect((await resolve('PRRT_nope', true)).status).toBe(400); // not in the last read
+    expect((await call(`/projects/${projectId}/work/${p.id}/monitor/threads/PRRT_open8`, { method: 'POST', body: {} })).status).toBe(400);
+  });
+});
+
 describe('PRs › Open PRs: every open pull request in the repository, read-only', () => {
   const openPrs = () => call(`/projects/${projectId}/prs`);
   const openPr = (n: number | string, refresh = false) => call(`/projects/${projectId}/prs/${n}${refresh ? '?refresh=1' : ''}`);
@@ -592,7 +616,7 @@ describe('PRs › Open PRs: every open pull request in the repository, read-only
     expect(r.status).toBe(200);
     expect(r.body.more).toBe(false);
     const listed = r.body.prs as OpenPr[];
-    expect(listed[0]).toEqual({ number: other.number, url: other.url, title: 'Spike: cache the cart', author: 'dana', you: false, isDraft: true, branch: 'dana/spike', base: 'staging', createdAt: '2026-01-03T09:00:00Z' });
+    expect(listed[0]).toEqual({ number: other.number, url: other.url, title: 'Spike: cache the cart', author: 'dana', you: false, isDraft: true, branch: 'dana/spike', base: 'staging', createdAt: '2026-01-03T09:00:00Z', reviewers: { requested: [], approved: [], changes: [] } });
     expect(listed.find((x) => x.number === mine.number)).toMatchObject({ url: mine.url, author: ME, you: true, isDraft: false, branch: mine.branch });
     const open = ghState().prs.filter((x: any) => x.state === 'OPEN').map((x: any) => x.number);
     expect(listed.map((x) => x.number).sort()).toEqual(open.sort());
@@ -608,7 +632,7 @@ describe('PRs › Open PRs: every open pull request in the repository, read-only
     const r = await openPr(other.number);
     expect(r.status).toBe(200);
     const a: PrRead = r.body.activity;
-    expect(a.pr).toEqual({ number: other.number, url: other.url, title: 'Spike: cache the cart', author: 'dana', branch: 'dana/spike', base: 'staging', state: 'open', isDraft: false });
+    expect(a.pr).toEqual({ number: other.number, url: other.url, title: 'Spike: cache the cart', author: 'dana', branch: 'dana/spike', base: 'staging', state: 'open', isDraft: false, reviewers: { requested: [], approved: ['carol'], changes: ['bob'] } });
     expect(a.comments.map((c) => c.id)).toEqual(['PRRT_done', 'IC_human', 'IC_linear', 'PRR_changes', 'PRR_ok', 'PRRT_open']);
     expect('unpushed' in a).toBe(false);
     expect(graphql()).toBe(before + 1); // listed, so its URL is known: no `pr view` first

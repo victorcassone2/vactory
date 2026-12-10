@@ -32,7 +32,7 @@ export function SkillButtons({
   pref: string[] | null;
   suggest: (s: ChoosableSkill) => boolean;
   /** Why the suggested ones are suggested. */
-  suggestNote: string;
+  suggestNote?: string;
   /** What the skills are for, after "Choose the skills". */
   emptyHint: string;
   onChoose: (names: string[]) => Promise<void>;
@@ -81,7 +81,7 @@ export function SkillButtons({
           {emptyHint}
         </p>
       ) : null}
-      {!pref && chosen.length && !choosing ? <p className="card-note">{suggestNote}</p> : null}
+      {suggestNote && !pref && chosen.length && !choosing ? <p className="card-note">{suggestNote}</p> : null}
       {choosing ? <SkillChooser skills={skills} chosen={chosen.map((s) => s.name)} onChange={onChoose} /> : null}
       {children}
     </section>

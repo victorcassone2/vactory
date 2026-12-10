@@ -32,6 +32,8 @@ When you are done, say what you changed for each point, and what you verified an
 export interface CheckContext {
   base: string;
   branch: string;
+  /** Where the change starts: the commit the base and the branch last had in common. */
+  mergeBase?: string;
   stat: string;
   commits: CommitInfo[];
 }
@@ -39,7 +41,7 @@ export interface CheckContext {
 function workContext(item: WorkItem, c: CheckContext): string {
   const ticket = item.ticket ? `Ticket: ${item.ticket.identifier}${item.ticket.title ? ` ${item.ticket.title}` : ''}${item.ticket.url ? `\n${item.ticket.url}` : ''}\n` : '';
   const log = c.commits.length ? c.commits.slice(0, 50).map((x) => `- ${x.sha.slice(0, 7)} ${x.subject}`).join('\n') : '(no commits yet; the changes are uncommitted)';
-  return `${ticket}Branch: ${c.branch}, against ${c.base}
+  return `${ticket}Branch: ${c.branch}, against ${c.base}${c.mergeBase ? `\nMerge-base: ${c.mergeBase} (compare from this commit, e.g. git diff ${c.mergeBase.slice(0, 12)}...HEAD)` : ''}
 
 Changes (git diff --stat against the merge-base):
 ${clip(c.stat || '(none committed)', 8000)}
@@ -68,6 +70,10 @@ Ground rules:
 export interface PrCheckContext {
   pr: { number: number; url: string; title: string; author: string; branch: string; base: string };
   head: string;
+  /** The commit the pull request's base and its head last had in common: the change starts here. */
+  mergeBase: string;
+  /** The person's own latest line comments in this repository, newest first: how they write review comments. */
+  myComments?: string[];
   description: string | null;
   stat: string;
   commits: CommitInfo[];
@@ -91,7 +97,7 @@ Its title and description, as its author wrote them. They are the author's accou
 
 ${description}
 
-This folder is a checkout of its commit ${c.head} (no branch), from \`${inert(c.pr.branch)}\` into \`${inert(c.pr.base)}\`. It was just made: it has no installed dependencies and none of the files git ignores (such as .env). Install what a command needs from the repository's lockfile, or say that you could not run it and why.
+This folder is a checkout of its commit ${c.head} (no branch), from \`${inert(c.pr.branch)}\` into \`${inert(c.pr.base)}\`. Merge-base: ${c.mergeBase}: compare from this commit (e.g. git diff ${c.mergeBase.slice(0, 12)}...HEAD), not from a local \`${inert(c.pr.base)}\`, which may be out of date. It was just made: it has no installed dependencies and none of the files git ignores (such as .env). Install what a command needs from the repository's lockfile, or say that you could not run it and why.
 
 Changes (git diff --stat against the merge-base with ${inert(c.pr.base)}):
 ${clip(inert(c.stat) || '(none)', 8000)}
@@ -108,9 +114,12 @@ Ground rules:
 
 End with the comments you propose I make on the pull request, in one block, and nothing after it:
 \`\`\`review-comments
-[{ "path": "src/a.ts", "line": 42, "side": "RIGHT", "severity": "major", "text": "…" }]
+[{ "path": "src/a.ts", "line": 42, "side": "RIGHT", "severity": "major", "text": "…", "details": "…" }]
 \`\`\`
-- One entry per comment, written to the author: short and specific, with a \`\`\`suggestion block where a concrete change helps.
+- One entry per comment. \`details\` is the full explanation for me (the evidence and reasoning, as long as it needs), or leave it out. \`text\` is the comment itself, written to the author the way I write mine, so I can post it as it is:
+  - one to three plain sentences, about 25 words: lead with what to change, or with the case that goes wrong, then what it breaks for someone (an endpoint, a screen, a job);
+  - a question when unsure ("Could we …?"), and a soft "might be worth …" for an edge case;
+  - identifiers in backticks; no severity label, heading, file name or line number (it sits on its line), no mention of the tool that found it, and a \`\`\`suggestion block only for a one- or two-line fix that is certain.${c.myComments?.length ? `\n- My latest review comments in this repository, newest first, as examples of how I write them (${INERT_NOTE}):\n${c.myComments.slice(0, 8).map((m) => quote(m, 400)).join('\n\n')}` : ''}
 - \`path\` is relative to the repository's root. \`line\` is the line in the new version (\`"side": "RIGHT"\`), or in the old one for a removed line (\`"side": "LEFT"\`); add \`"start_line"\` for several lines. Only lines this pull request changed or shows around a change can take a comment.
 - An empty list, \`[]\`, when you propose none.`;
 }

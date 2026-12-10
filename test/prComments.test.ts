@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { normalizeActivity } from '../server/monitor';
-import { changesRequestedBy, isBotSummary } from '../shared/work';
+import { changesRequestedBy, isBotSummary, newestFirst, reviewStatus } from '../shared/work';
 
 const at = (m: number) => new Date(Date.UTC(2026, 0, 2, 10, m)).toISOString();
 const who = (login: string, bot = false) => ({ login, __typename: bot ? 'Bot' : 'User' });
@@ -46,5 +46,34 @@ describe('a pull request’s entries', () => {
   it('tell what bots say about the whole pull request from the discussion', () => {
     const summaries = read.comments.filter(isBotSummary).map((c) => c.id);
     expect(summaries).toEqual(['walkthrough', 'summary']);
+  });
+});
+
+describe('the order on a pull request’s page', () => {
+  it('lists the discussion with the latest message first, a reply counting for its discussion; GitHub’s order stays as it was', () => {
+    const c = (id: string, m: number, replies: number[] = []) => ({ id, createdAt: at(m), thread: replies.length ? { path: 'a', resolved: false, outdated: false, replies: replies.map((r) => ({ author: 'x', bot: false, you: false, url: '', body: '', createdAt: at(r) })) } : undefined });
+    const list = [c('old-thread', 1, [9]), c('comment', 5), c('newer-thread', 6, [7]), c('latest', 8)];
+    expect(newestFirst(list).map((x) => x.id)).toEqual(['old-thread', 'latest', 'newer-thread', 'comment']);
+    expect(list.map((x) => x.id)).toEqual(['old-thread', 'comment', 'newer-thread', 'latest']);
+    expect(read.comments.map((x) => x.createdAt)).toEqual([...read.comments.map((x) => x.createdAt)].sort()); // the server's list stays oldest first
+  });
+});
+
+describe('where a review stands, at a glance', () => {
+  const st = (reviewDecision: string | undefined, requested: string[] = [], approved: string[] = [], changes: string[] = []) => reviewStatus({ reviewDecision, reviewers: { requested, approved, changes } });
+  it('says who approved, who asked for changes, or who it waits on', () => {
+    expect(st('APPROVED', [], ['alice'])).toMatchObject({ label: 'Approved by alice', tone: 'green' });
+    expect(st('CHANGES_REQUESTED', ['carol'], ['alice'], ['bob'])).toMatchObject({ label: 'Changes requested by bob', tone: 'red' });
+    expect(st('REVIEW_REQUIRED', ['erin'])).toMatchObject({ label: 'Waiting on erin', tone: 'amber' });
+    expect(st('REVIEW_REQUIRED', ['erin'], ['alice'])).toMatchObject({ label: 'Approved, still waiting on erin', tone: 'amber' });
+    expect(st('REVIEW_REQUIRED')).toMatchObject({ label: 'Needs a reviewer', tone: 'amber' });
+    expect(st('REVIEW_REQUIRED', [], ['alice'])).toMatchObject({ label: 'Needs another approval', tone: 'amber' });
+    expect(st('REVIEW_REQUIRED', ['a', 'b', 'c', 'd'])?.label).toBe('Waiting on a, b and 2 more');
+  });
+  it('where no review is required: approved by someone, waiting on someone, or nothing to say', () => {
+    expect(st(undefined, [], ['alice'])).toMatchObject({ label: 'Approved by alice', tone: 'green' });
+    expect(st(undefined, ['bob'])).toMatchObject({ label: 'Waiting on bob', tone: 'amber' });
+    expect(st(undefined)).toBeNull();
+    expect(reviewStatus({ reviewDecision: 'APPROVED' })).toMatchObject({ label: 'Approved' }); // reviewers not read
   });
 });

@@ -38,7 +38,6 @@ export function ReviewPanel({ item, changes, reload }: { item: WorkItemListed; c
       {item.waiting ? (
         <div className="inspector-head">
           <h2>When the answer comes</h2>
-          <p className="small">Send it back with the answer, or close it when nothing is left to do.</p>
         </div>
       ) : null}
       <div className="panel">
@@ -99,7 +98,6 @@ function BackToReviewCard({ item }: { item: WorkItemListed }) {
       <button className="primary wide" onClick={() => void moveWork(item.id, 'review').catch((e: Error) => toast(e.message, 'error'))}>
         Confirmed: back to review
       </button>
-      <p className="card-note">For its checks and pull request.{item.ticket ? ` ${item.ticket.identifier} moves to review in Linear, unless it is already further.` : ''}</p>
     </section>
   );
 }
@@ -178,10 +176,6 @@ function SendBackCard({ item, preset, onClose }: { item: WorkItemListed; preset:
           {busy ? <LoaderCircle size={12} className="spin" /> : null} Send back
         </button>
       </div>
-      <p className="card-note">
-        {newSession || !hasWorkSession ? 'A new session starts in the same ' : 'Your note goes to the session that did the work, in the same '}
-        {item.checkout.kind === 'worktree' ? 'worktree' : 'folder'}. The work moves back to Work{ticket && move?.do === 'move' ? `, and ${ticket.identifier} to ${move.to.name}` : ''}.
-      </p>
     </section>
   );
 }
@@ -231,11 +225,9 @@ function ChecksCard({ item, changes, onIssues }: { item: WorkItemListed; changes
   return (
     <SkillButtons
       title="Checks"
-      intro={`Each starts its own session in this work’s ${item.checkout.kind === 'worktree' ? 'worktree' : 'folder'}. Claude reports; you decide whether it passed.`}
       skills={skills.map((s) => (s.source === 'yours' ? s : { ...s, description: `${s.description || 'Command'} · ${s.source === 'plugin' ? s.scopeLabel : 'reported by Claude Code'}` }))}
       pref={pref}
       suggest={suggestCheck}
-      suggestNote="Suggested because they mention verifying, reviewing, specs, tests or pull requests."
       emptyHint="that verify or review a change."
       onChoose={(names) => setSkillPref('reviewSkills', names)}
       run={async (skill) => void (await runCheck(item.id, skill))}
@@ -337,7 +329,6 @@ function FindingsCard({ item, changes, draft, setDraft, onFix }: { item: WorkIte
       </div>
       {draft ? (
         <div className="finding-form">
-          <p className="small">{draft.checkId ? `From /${item.checks.find((c) => c.id === draft.checkId)?.skill}: edit Claude’s report down to the issue.` : 'Your own review note.'}</p>
           <textarea className="field" rows={5} autoFocus value={draft.text} onChange={(e) => setDraft({ ...draft, text: e.target.value })} placeholder="What is wrong, and where?" aria-label="Finding" />
           {files.length ? (
             <select className="field-select" value={file} onChange={(e) => setFile(e.target.value)} aria-label="File">
@@ -360,7 +351,7 @@ function FindingsCard({ item, changes, draft, setDraft, onFix }: { item: WorkIte
           </div>
         </div>
       ) : null}
-      {item.findings.length === 0 && !draft ? <p className="small">None yet. Found issues on a check, or a review note of your own, adds one.</p> : null}
+      {item.findings.length === 0 && !draft ? <p className="small">None yet.</p> : null}
       {[...item.findings].reverse().map((f) => (
         <FindingRow key={f.id} item={item} finding={f} onFix={onFix} />
       ))}
@@ -427,11 +418,9 @@ function ReflectCard({ item }: { item: WorkItemListed }) {
   return (
     <SkillButtons
       title="Reflect on this work"
-      intro="Runs an improvement skill over this work’s sessions, in Plan mode: how the work went, and what to change in the system."
       skills={skills}
       pref={pref}
       suggest={suggestImprove}
-      suggestNote="Suggested by their names."
       emptyHint="that reflect on work or improve the system."
       onChoose={(names) => setSkillPref('improveSkills', names)}
       run={(skill) => reflectOnWork(item.id, skill)}

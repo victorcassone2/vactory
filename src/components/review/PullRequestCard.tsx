@@ -7,10 +7,8 @@ import { useEffect, useState } from 'react';
 import type { BoardResult } from '../../../shared/board';
 import type { WorkChanges, WorkItem, WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
-import { relativeTime } from '../../lib/format';
 import { followToMonitor, moveWork, reportBoard, toast, upsertWorkItem, useStore } from '../../lib/store';
 import { Markdown } from '../Markdown';
-import { EvidenceLabel } from '../viz/Evidence';
 import { ReviewersField } from './ReviewersField';
 import { COMMIT_MESSAGE } from './UncommittedFiles';
 
@@ -134,7 +132,6 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
   if (!defaults.exists) return null;
   // What it stopped on is done once the change has no uncommitted files.
   const committed = blocked?.code === 'uncommitted' && changes?.git.uncommitted.length === 0;
-  const renaming = !!defaults.branch && branch.trim() !== defaults.branch;
   return (
     <section className="card">
       <div className="card-head">
@@ -146,18 +143,19 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
       <label className="field-label" htmlFor="pr-branch">
         Branch
       </label>
-      <input id="pr-branch" className="field mono" value={branch} disabled={defaults.upstream} onChange={(e) => setBranch(e.target.value)} spellCheck={false} />
-      {defaults.upstream ? (
-        <p className="card-note">Already on the remote, so it keeps its name.</p>
-      ) : renaming ? (
-        <p className="card-note">
-          Renames <code>{defaults.branch}</code>, which was never pushed{item.ticket?.branchName === branch.trim() ? '; Linear links a pull request to the ticket by this name' : ''}.
-        </p>
-      ) : null}
+      <input
+        id="pr-branch"
+        className="field mono"
+        value={branch}
+        disabled={defaults.upstream}
+        onChange={(e) => setBranch(e.target.value)}
+        spellCheck={false}
+        title={defaults.upstream ? 'Already on GitHub, so it keeps its name' : 'A new name renames the branch when you create the pull request (same worktree and commits). Keep the ticket’s id in it so Linear links the pull request to the ticket.'}
+      />
       <label className="field-label" htmlFor="pr-base">
         Into
       </label>
-      <select id="pr-base" className="field-select" value={base} onChange={(e) => setBase(e.target.value)}>
+      <select id="pr-base" className="field-select full" value={base} onChange={(e) => setBase(e.target.value)}>
         {(defaults.bases?.length ? defaults.bases : [base]).map((b) => (
           <option key={b} value={b}>
             {b}
@@ -198,9 +196,6 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
       <button className="primary wide" style={{ marginTop: 10 }} disabled={creating || !draft.title.trim() || !branch.trim() || !base || !!reviewer.trim()} onClick={() => void createPr()}>
         {creating ? <LoaderCircle size={14} className="spin" /> : <GitPullRequestArrow size={13} />} Create pull request
       </button>
-      <p className="card-note">
-        {renaming ? 'Renames the branch, then ' : ''}pushes <code>{branch.trim() || '…'}</code> to origin (never with force) and creates the pull request with your GitHub CLI login{draft.reviewers?.length ? `, then asks ${draft.reviewers.join(', ')} to review it` : ''}.
-      </p>
     </section>
   );
 }
@@ -273,10 +268,6 @@ function OpenPullRequest({ item }: { item: WorkItemListed }) {
       <p className="small">
         <span className={`tag ${pr.state === 'merged' ? 'green' : pr.state === 'closed' ? 'red' : ''}`}>{pr.state === 'merged' ? 'Merged' : pr.state === 'closed' ? 'Closed' : pr.draft ? 'Draft' : 'Open'}</span> <code>{pr.branch}</code> → <code>{pr.base}</code>
       </p>
-      <p className="small">
-        <EvidenceLabel evidence="observed" source={{ kind: 'github' }} />
-        {pr.readAt ? ` · read ${relativeTime(Date.parse(pr.readAt)).toLowerCase()}` : ''}
-      </p>
       <a className="secondary bordered tiny pr-link" href={pr.url} target="_blank" rel="noopener noreferrer">
         <ExternalLink size={12} /> Open on GitHub
       </a>
@@ -285,10 +276,9 @@ function OpenPullRequest({ item }: { item: WorkItemListed }) {
           <button className="primary wide" style={{ marginTop: 10 }} onClick={() => void moveWork(item.id, 'pr').catch((e: Error) => toast(e.message, 'error'))}>
             Back to PRs
           </button>
-          <p className="card-note">Its pull request is still open. Push new commits, and merge, in PRs.</p>
         </>
       ) : null}
-      {item.phase === 'review' && pr.state === 'closed' ? <p className="card-note">Closed without merging, so the work is not done. Create a new pull request below (one that was reopened is found), or close the work.</p> : null}
+      {item.phase === 'review' && pr.state === 'closed' ? <p className="card-note">Closed without merging.</p> : null}
     </section>
   );
 }

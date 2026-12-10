@@ -6,7 +6,7 @@
 import { Check, Circle, GitMerge, LoaderCircle, Minus, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { isWorking } from '../../../shared/session';
-import { mergeGate, type MergeMethod, type PrActivity, type PrCheck, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { mergeGate, reviewStatus, type MergeMethod, type PrActivity, type PrCheck, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { ApiError } from '../../lib/api';
 import { loadMonitor, loadTeamStates, markReady, mergePullRequest, readTicket, reloadWorkItem, toast, useStore } from '../../lib/store';
 import { StatusMenu } from '../TicketStatus';
@@ -56,6 +56,9 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
   const problems = [...new Set([...gate.problems, ...(refused?.problems ?? [])])];
   const how = method && merge.methods.includes(method) ? method : merge.methods[0];
   const target = states?.find((s) => s.id === to);
+  // Branch rules that wait on a review say whose.
+  const review = reviewStatus(pr);
+  const why = gate.blocked?.code === 'rules' && review && review.tone !== 'green' ? `${review.label}: the base branch requires an approved review.` : gate.blocked?.error;
 
   useEffect(() => {
     if (ticket) void loadTeamStates(ticket.team.key);
@@ -97,7 +100,6 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
           <Circle size={10} /> No checks on its latest commit.
         </p>
       )}
-      {gate.blocked ? <p className="merge-blocked">{gate.blocked.error}</p> : null}
       {gate.blocked?.code === 'draft' ? (
         <button className="secondary bordered wide" disabled={!!busy} onClick={() => void ready()} title="gh pr ready: its reviewers are asked on GitHub">
           {busy === 'ready' ? <LoaderCircle size={12} className="spin" /> : null} Mark ready for review
@@ -111,7 +113,14 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
         </ul>
       ) : null}
       {refused && !asking ? <p className="form-error">{refused.error}</p> : null}
-      {gate.blocked ? null : (
+      {gate.blocked ? (
+        <>
+          <button className="primary wide" style={{ marginTop: 10 }} disabled title={why}>
+            <GitMerge size={13} /> Merge into {item.pr!.base}
+          </button>
+          <p className="merge-blocked">{why}</p>
+        </>
+      ) : (
         <>
           {merge.methods.length > 1 ? (
             <>
@@ -178,7 +187,6 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
           )}
         </>
       )}
-      <p className="card-note">With your GitHub CLI login, only if this is still the latest commit and GitHub’s rules allow it. No branch is deleted.</p>
     </section>
   );
 }

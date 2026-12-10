@@ -351,7 +351,7 @@ function PrCheckRow({ rv, check, report, onSummary }: { rv: PrReviewState; check
       {report?.finished && report.proposals === null ? <p className="small">No proposals: the reply has no valid review-comments block.</p> : null}
       {!stale && report?.proposals?.length ? (
         <div className="proposals">
-          <p className="small">{plural(report.proposals.length, 'proposed comment')}. Nothing is posted unless you make it a draft.</p>
+          <p className="small">{plural(report.proposals.length, 'proposed comment')}</p>
           {report.proposals.map((x) => (
             <ProposalCard key={x.key} rv={rv} checkId={check.id} proposal={x} onSummary={onSummary} />
           ))}
@@ -361,41 +361,74 @@ function PrCheckRow({ rv, check, report, onSummary }: { rv: PrReviewState; check
   );
 }
 
+/**
+ * One proposed comment: where it goes, the short comment in a box to edit, the check's full explanation under
+ * Details, and what to do with it: Comment now posts it on its line at once (GitHub's single comment), Add to
+ * review keeps it as a draft for Submit review, Dismiss drops it. Nothing is posted without a click.
+ */
 function ProposalCard({ rv, checkId, proposal: x, onSummary }: { rv: PrReviewState; checkId: string; proposal: Proposal; onSummary: (text: string) => void }) {
-  const [drafting, setDrafting] = useState(false);
+  const [text, setText] = useState(x.body);
+  const [details, setDetails] = useState(false);
+  const [busy, setBusy] = useState<'post' | 'draft' | 'dismiss' | null>(null);
+  const where = x.on === 'review' ? 'For your review’s text (its file is not in the change)' : x.on === 'file' ? `${x.path} (the whole file; its line is not in the diff)` : placeLabel(x);
+  const place: CommentPlace = x.on === 'line' ? { path: x.path, line: x.line, side: x.side, startLine: x.startLine, startSide: x.startSide } : { path: x.path };
   const mark = async (outcome: 'drafted' | 'dismissed') => rv.setReview(await api<PrReview>(`${rv.base}/review/proposals`, { method: 'POST', body: { checkId, key: x.key, outcome } }));
-  const where = x.on === 'review' ? 'For the review’s text (its file is not in the change)' : x.on === 'file' ? `On ${x.path} (its line is not in the diff)` : placeLabel(x);
-  if (drafting)
-    return (
-      <DraftEditor
-        initial={x.body}
-        place={`From the check · ${where}`}
-        saveLabel={x.on === 'review' ? 'Add to your text' : 'Save draft'}
-        onCancel={() => setDrafting(false)}
-        onSave={async (body) => {
-          if (x.on === 'review') {
-            onSummary(body);
-            await mark('drafted');
-          } else await addDraft(rv, { path: x.path, line: x.line, side: x.side, startLine: x.startLine, startSide: x.startSide }, body, { checkId, key: x.key });
-          setDrafting(false);
-        }}
-      />
-    );
+  async function act(kind: 'post' | 'draft' | 'dismiss') {
+    setBusy(kind);
+    try {
+      if (kind === 'dismiss') await mark('dismissed');
+      else if (x.on === 'review') {
+        onSummary(text.trim());
+        await mark('drafted');
+      } else if (kind === 'draft') await addDraft(rv, place, text.trim(), { checkId, key: x.key });
+      else {
+        const r = await api<{ review: PrReview; url?: string }>(`${rv.base}/review/comment`, { method: 'POST', body: { head: rv.changes!.head, ...place, body: text.trim(), proposal: { checkId, key: x.key } } });
+        rv.setReview(r.review);
+        toast(`Commented on ${placeLabel(place)}`, 'info', r.url ? { label: 'Open', run: () => window.open(r.url, '_blank', 'noopener') } : undefined);
+      }
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  }
   return (
     <div className="proposal-card">
       <div className="flex">
-        {x.severity ? <span className={`tag ${/blocker|major/i.test(x.severity) ? 'red' : ''}`}>{x.severity}</span> : null}
-        <span className="small">{where}</span>
-      </div>
-      <Markdown text={x.body} />
-      <div className="flex comment-actions">
+        {x.severity ? <span className={`tag ${/blocker|major|p0|p1/i.test(x.severity) ? 'red' : ''}`}>{x.severity}</span> : null}
+        <code className="proposal-where">{where}</code>
         <span className="spacer" />
-        <button className="secondary tiny" onClick={() => void mark('dismissed').catch((e: Error) => toast(e.message, 'error'))}>
+        {x.details ? (
+          <button className="link" onClick={() => setDetails(!details)} aria-expanded={details}>
+            {details ? 'Hide details' : 'Details'}
+          </button>
+        ) : null}
+      </div>
+      {details && x.details ? (
+        <div className="proposal-details">
+          <Markdown text={x.details} />
+        </div>
+      ) : null}
+      <textarea className="field" rows={3} value={text} onChange={(e) => setText(e.target.value)} aria-label={`Comment on ${where}`} />
+      <div className="flex comment-actions">
+        <button className="secondary tiny" disabled={!!busy} onClick={() => void act('dismiss')}>
           Dismiss
         </button>
-        <button className="secondary bordered tiny" onClick={() => setDrafting(true)}>
-          {x.on === 'review' ? 'Add to your text' : 'Add as draft'}
-        </button>
+        <span className="spacer" />
+        {x.on === 'review' ? (
+          <button className="secondary bordered tiny" disabled={!!busy || !text.trim()} onClick={() => void act('draft')}>
+            Add to your text
+          </button>
+        ) : (
+          <>
+            <button className="secondary bordered tiny" disabled={!!busy || !text.trim()} onClick={() => void act('draft')} title="A draft, sent with your other drafts by Submit review">
+              {busy === 'draft' ? <LoaderCircle size={11} className="spin" /> : null} Add to review
+            </button>
+            <button className="primary tiny" disabled={!!busy || !text.trim()} onClick={() => void act('post')} title={`Posts this comment on ${placeLabel(place)} on GitHub now`}>
+              {busy === 'post' ? <LoaderCircle size={11} className="spin" /> : null} Comment now
+            </button>
+          </>
+        )}
       </div>
     </div>
   );
@@ -568,22 +601,24 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
               <p className="notice">The pull request is {read?.pr.state}: GitHub takes no review of it.</p>
             )}
 
-            {r?.submitted.length ? (
+            {r?.submitted.length || r?.posted?.length ? (
               <section className="card">
                 <h3>Submitted from here</h3>
-                {[...r.submitted].reverse().map((x) => (
-                  <div key={x.at} className="flex small">
-                    <span>
-                      {EVENT_LABEL[x.event]} · {plural(x.comments, 'comment')} · on {short(x.commit)} · {relativeTime(Date.parse(x.at)).toLowerCase()}
-                    </span>
-                    <span className="spacer" />
-                    {x.url ? (
-                      <a className="link" href={x.url} target="_blank" rel="noopener noreferrer" aria-label="On GitHub">
-                        <ExternalLink size={11} />
-                      </a>
-                    ) : null}
-                  </div>
-                ))}
+                {[...r.submitted.map((x) => ({ at: x.at, url: x.url, label: `${EVENT_LABEL[x.event]} · ${plural(x.comments, 'comment')} · on ${short(x.commit)}` })), ...(r.posted ?? []).map((x) => ({ at: x.at, url: x.url, label: `Comment · ${placeLabel(x)}` }))]
+                  .sort((a, b) => b.at.localeCompare(a.at))
+                  .map((x) => (
+                    <div key={x.at} className="flex small">
+                      <span>
+                        {x.label} · {relativeTime(Date.parse(x.at)).toLowerCase()}
+                      </span>
+                      <span className="spacer" />
+                      {x.url ? (
+                        <a className="link" href={x.url} target="_blank" rel="noopener noreferrer" aria-label="On GitHub">
+                          <ExternalLink size={11} />
+                        </a>
+                      ) : null}
+                    </div>
+                  ))}
               </section>
             ) : null}
 

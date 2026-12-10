@@ -2456,6 +2456,14 @@ button.file-line:hover:not(:disabled) .p {
   font-size: 13px;
   min-width: 210px;
 }
+/* A long option (a branch name) never pushes a dropdown past its panel. */
+.panel .field-select {
+  max-width: 100%;
+}
+.field-select.full {
+  width: 100%;
+  min-width: 0;
+}
 
 .sheet-backdrop {
   position: fixed;
@@ -4486,9 +4494,6 @@ textarea.field.mono {
 }
 
 /* Monitor */
-.monitor-read {
-  margin: -8px 0 14px;
-}
 .monitor-toolbar {
   position: sticky;
   top: 0;
@@ -5450,4 +5455,33 @@ textarea.field.mono {
 }
 .warn-notice p {
   margin: 4px 0 0;
+}
+
+/* The branch and its base, next to "Pull request #n" (PRs). */
+.eyebrow-branches {
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.eyebrow-branches code {
+  font-size: 11px;
+}
+
+/* A check's proposed comment: where, the comment to edit, the full explanation on demand. */
+.proposal-card .field {
+  margin-top: 6px;
+}
+.proposal-where {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.proposal-details {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-2);
 }

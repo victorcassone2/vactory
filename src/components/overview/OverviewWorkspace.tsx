@@ -53,7 +53,7 @@ import {
   useStore,
   type WorkList,
 } from '../../lib/store';
-import { DECISION } from '../monitor/MonitorWorkspace';
+import { ReviewState } from '../monitor/MonitorWorkspace';
 
 /** Cards per lane before "N more". */
 const PER_LANE = 6;
@@ -457,12 +457,15 @@ function PrCard({ item }: { item: WorkItemListed }) {
   const a = useStore((s) => s.monitor.activity[item.id]);
   const error = useStore((s) => s.monitor.errors[item.id]);
   const fresh = useStore((s) => prNews([item], s.monitor.activity, hiddenAuthors(s))[0]?.count ?? 0);
-  const decision = a?.pr.reviewDecision ? DECISION[a.pr.reviewDecision] : undefined;
   return (
     <Card ticket={item.pr?.number ? `#${item.pr.number}${item.ticket ? ` · ${item.ticket.identifier}` : ''}` : item.ticket?.identifier} title={item.title} onClick={() => openMonitor(item.id)}>
       {!a ? <span className="ov-fact muted">{error ? 'Could not read it from GitHub' : 'Reading from GitHub…'}</span> : null}
       {a?.pr.isDraft ? <span className="ov-fact muted">Draft</span> : null}
-      {decision ? <span className={`ov-fact ${decision.tone ? `ov-${decision.tone}` : 'muted'}`}>{decision.label}</span> : null}
+      {a && !a.pr.isDraft ? (
+        <span className="ov-fact">
+          <ReviewState pr={a.pr} />
+        </span>
+      ) : null}
       {fresh ? (
         <span className="ov-fact ov-blue">
           {fresh} new comment{fresh === 1 ? '' : 's'}

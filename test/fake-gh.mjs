@@ -36,6 +36,9 @@ const fail = (msg, code = 1) => {
   process.exit(code);
 };
 const fields = (pr, list) => Object.fromEntries(list.split(',').map((f) => [f, pr[f]]));
+// Who the review is with: those asked (`requested`), and each author's latest review (an approval or a request for changes counts).
+const latestBy = (pr) => [...new Map((pr.activity?.reviews ?? []).map((r) => [r.author?.login, r])).values()];
+const opinionated = (pr) => [...new Map((pr.activity?.reviews ?? []).filter((r) => r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED').map((r) => [r.author?.login, r])).values()];
 
 if (args[0] === 'auth' && args[1] === 'status') {
   if (!state.auth) fail('You are not logged into any GitHub hosts. Run gh auth login to authenticate.');
@@ -59,7 +62,7 @@ if (args[0] === 'pr' && args[1] === 'list') {
   if (search !== undefined && search !== 'review-requested:@me') fail('fake gh: unexpected search');
   const me = state.login ?? 'octo-me';
   const list = state.prs.filter((p) => p.state === 'OPEN' && (!search || (p.requested ?? []).includes(me))).reverse().slice(0, Number(flag('--limit') ?? 30));
-  const out = `${JSON.stringify(list.map((p) => fields({ ...p, author: { login: p.author ?? state.login ?? 'octo-me' }, createdAt: p.createdAt ?? '2026-01-02T10:00:00Z' }, flag('--json'))))}\n`;
+  const out = `${JSON.stringify(list.map((p) => fields({ ...p, author: { login: p.author ?? state.login ?? 'octo-me' }, createdAt: p.createdAt ?? '2026-01-02T10:00:00Z', reviewRequests: (p.requested ?? []).map((login) => ({ __typename: 'User', login })), latestReviews: latestBy(p).map((r) => ({ author: { login: r.author?.login }, state: r.state })) }, flag('--json'))))}\n`;
   // A long list is more than a pipe holds: exit only once it is written, as gh does.
   await new Promise((done) => process.stdout.write(out, done));
   process.exit(0);
@@ -176,11 +179,40 @@ function inPatch(patch, line, side) {
   return false;
 }
 
+if (args[0] === 'api' && args[1] === '--hostname' && args[3] === 'repos/acme/shop/pulls/comments?per_page=100&sort=created&direction=desc') {
+  // The repository's latest line comments ($FAKE_GH_STATE's `lineComments`: { login, reply, body }), newest first.
+  if (args.join(' ') !== `api --hostname github.com ${args[3]} --jq .[] | {login: .user.login, reply: .in_reply_to_id, body}`) fail('fake gh: unexpected arguments');
+  for (const c of state.lineComments ?? []) process.stdout.write(`${JSON.stringify({ login: c.login, reply: c.reply ?? null, body: c.body })}\n`);
+  process.exit(0);
+}
+
 if (args[0] === 'api' && args[1] === '--hostname' && /^repos\/acme\/shop\/pulls\/\d+\/files\?per_page=100$/.test(args[3] ?? '')) {
   if (args.join(' ') !== `api --hostname github.com ${args[3]} --paginate --jq .[] | {filename, patch}`) fail('fake gh: unexpected arguments');
   const pr = state.prs.find((p) => `repos/acme/shop/pulls/${p.number}/files?per_page=100` === args[3]);
   if (!pr) fail('gh: Not Found (HTTP 404)');
   for (const f of prPatches(pr)) process.stdout.write(`${JSON.stringify({ filename: f.filename, patch: f.patch ?? null })}\n`);
+  process.exit(0);
+}
+
+if (args[0] === 'api' && /^repos\/acme\/shop\/pulls\/\d+\/comments$/.test(args.at(-3) ?? '')) {
+  // A single review comment, outside any review: on a line of GitHub's diff, or on a whole file (subject_type file).
+  if (args.join(' ') !== `api --method POST --hostname github.com ${args.at(-3)} --input -`) fail('fake gh: unexpected arguments');
+  const pr = state.prs.find((p) => `repos/acme/shop/pulls/${p.number}/comments` === args.at(-3));
+  if (!pr) fail('gh: Not Found (HTTP 404)');
+  const c = JSON.parse(stdin);
+  const unprocessable = (message) => {
+    process.stdout.write(`${JSON.stringify({ message: 'Unprocessable Entity', errors: [message] })}\n`);
+    fail('gh: Unprocessable Entity (HTTP 422)');
+  };
+  if (pr.comment === 'down') fail('error connecting to api.github.com');
+  if (!/^[0-9a-f]{40}$/.test(c.commit_id ?? '') || !c.body || !c.path) unprocessable('commit_id, body and path are required');
+  const f = prPatches(pr).find((x) => x.filename === c.path);
+  if (!f) unprocessable('Path could not be resolved');
+  if (c.subject_type !== 'file' && (!inPatch(f.patch, c.line, c.side ?? 'RIGHT') || (c.start_line !== undefined && !inPatch(f.patch, c.start_line, c.start_side ?? c.side ?? 'RIGHT')))) unprocessable('Line could not be resolved');
+  const id = 7000 + (pr.singleComments ?? []).length;
+  pr.singleComments = [...(pr.singleComments ?? []), c];
+  save(state);
+  process.stdout.write(`${JSON.stringify({ id, html_url: `${pr.url}#discussion_r${id}` })}\n`);
   process.exit(0);
 }
 
@@ -239,6 +271,16 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     process.stdout.write(`${JSON.stringify({ data: { search: { nodes } } })}\n`);
     process.exit(0);
   }
+  if (vars.query === '@-' && /\b(un)?resolveReviewThread\b/.test(stdin)) {
+    // Resolve or unresolve one review thread, by its id, in whichever pull request has it.
+    const resolve = !stdin.includes('unresolveReviewThread');
+    const t = state.prs.flatMap((p) => p.activity?.reviewThreads ?? []).find((x) => x.id === vars.threadId);
+    if (!t) fail('gh: Could not resolve to a node with the global id');
+    t.isResolved = resolve;
+    save(state);
+    process.stdout.write(`${JSON.stringify({ data: { [resolve ? 'resolveReviewThread' : 'unresolveReviewThread']: { thread: { id: t.id, isResolved: t.isResolved } } } })}\n`);
+    process.exit(0);
+  }
   if (vars.query === '@-' && stdin.includes('$author: String!')) {
     // The person's own last reviews of a pull request.
     const pr = state.prs.find((p) => p.number === vars.number && p.url.includes(`/${vars.owner}/${vars.repo}/pull/`));
@@ -264,7 +306,7 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     commits: { nodes: [{ commit: { statusCheckRollup: m.checks ? { contexts: { pageInfo: { hasNextPage: false }, nodes: m.checks } } : null } }] },
   };
   const allowed = { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, viewerDefaultMergeMethod: 'SQUASH', ...state.repository };
-  process.stdout.write(`${JSON.stringify({ data: { repository: { ...allowed, pullRequest: { number, title, author: { login: pr.author ?? state.login ?? 'octo-me', __typename: 'User' }, ...(pr.association ? { authorAssociation: pr.association } : {}), pendingReviews: { totalCount: pr.pending ? 1 : 0 }, state: st, isDraft, url, headRefName, baseRefName, reviewDecision: reviewDecision || null, updatedAt: new Date().toISOString(), ...merging, comments: list('comments'), reviews: list('reviews'), reviewThreads: list('reviewThreads') } } } })}\n`);
+  process.stdout.write(`${JSON.stringify({ data: { repository: { ...allowed, pullRequest: { number, title, author: { login: pr.author ?? state.login ?? 'octo-me', __typename: 'User' }, ...(pr.association ? { authorAssociation: pr.association } : {}), pendingReviews: { totalCount: pr.pending ? 1 : 0 }, reviewRequests: { nodes: (pr.requested ?? []).map((login) => ({ requestedReviewer: { __typename: 'User', login } })) }, latestOpinionatedReviews: { nodes: opinionated(pr).map((r) => ({ state: r.state, author: { login: r.author?.login } })) }, state: st, isDraft, url, headRefName, baseRefName, reviewDecision: reviewDecision || null, updatedAt: new Date().toISOString(), ...merging, comments: list('comments'), reviews: list('reviews'), reviewThreads: list('reviewThreads') } } } })}\n`);
   process.exit(0);
 }
 

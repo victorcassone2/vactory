@@ -19,6 +19,8 @@ import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { originRepo } from '../server/prReviews';
 import { OTHERS_PR } from '../server/review';
+import { checkPrompt } from '../server/reviewPrompts';
+import type { WorkItem } from '../shared/work';
 import { MemorySecret } from '../server/secrets';
 import { fakeLinear, GOOD_KEY } from './fake-linear';
 import { apiClient, FAKE_CLAUDE, git, gitRepo, launches, tempDir, waitFor } from './helpers';
@@ -45,7 +47,8 @@ const patchPr = (n: number, over: object) => {
   Object.assign(s.prs.find((p: any) => p.number === n), over);
   setGh(s);
 };
-const posts = () => ghLog().filter((l) => l.args.at(-3)?.endsWith('/reviews'));
+/** Every write to GitHub: reviews (Submit review) and single comments (Comment now). */
+const posts = () => ghLog().filter((l) => /\/(reviews|comments)$/.test(l.args.at(-3) ?? ''));
 const turn = (sessionId: string) => waitFor(() => factory.manager.get(sessionId).state.lastTurn, TURN, 'turn');
 const heads = () => git(root, 'for-each-ref', '--format=%(refname)', 'refs/heads');
 const vactoryRefs = () => git(root, 'for-each-ref', '--format=%(refname)', 'refs/vactory').split('\n').filter(Boolean);
@@ -133,8 +136,10 @@ afterAll(async () => {
   const allowed = ['auth status', 'pr view', 'pr list', 'api graphql', 'api user', 'api --hostname', 'api --method'];
   for (const g of ghLog()) {
     expect(allowed).toContain(g.args.slice(0, 2).join(' '));
-    if (g.args[1] === '--method') expect(g.args).toEqual(['api', '--method', 'POST', '--hostname', 'github.com', expect.stringMatching(/^repos\/acme\/shop\/pulls\/\d+\/reviews$/), '--input', '-']);
-    if (g.args[1] === '--hostname') expect(g.args).toEqual(['api', '--hostname', 'github.com', expect.stringMatching(/^repos\/acme\/shop\/pulls\/\d+\/files\?per_page=100$/), '--paginate', '--jq', '.[] | {filename, patch}']);
+    if (g.args[1] === '--method') expect(g.args).toEqual(['api', '--method', 'POST', '--hostname', 'github.com', expect.stringMatching(/^repos\/acme\/shop\/pulls\/\d+\/(reviews|comments)$/), '--input', '-']);
+    if (g.args[1] === '--hostname' && g.args[3]?.includes('/comments?'))
+      expect(g.args).toEqual(['api', '--hostname', 'github.com', 'repos/acme/shop/pulls/comments?per_page=100&sort=created&direction=desc', '--jq', '.[] | {login: .user.login, reply: .in_reply_to_id, body}']);
+    else if (g.args[1] === '--hostname') expect(g.args).toEqual(['api', '--hostname', 'github.com', expect.stringMatching(/^repos\/acme\/shop\/pulls\/\d+\/files\?per_page=100$/), '--paginate', '--jq', '.[] | {filename, patch}']);
     const line = g.args.join(' ');
     for (const t of [DESCRIPTION, HER_COMMENT, 'Empty query']) expect(line).not.toContain(t);
   }
@@ -354,8 +359,16 @@ describe('checks, proposals and the lifecycle (R3–R8)', () => {
 
   it('R3, R6, R7: a check is its own session, in a worktree with no branch at the review’s commit, told not to write to GitHub', async () => {
     const branchesBefore = heads();
+    const s = ghState();
+    s.lineComments = [
+      { login: 'alice', body: 'Someone else’s comment.' },
+      { login: ME, body: 'Scope the check to this season so retries elsewhere can’t delay it.' },
+      { login: ME, reply: 12, body: 'A reply of mine, not an example.' },
+      { login: ME, body: 'Could we keep @secret.txt out of this?' },
+    ];
+    setGh(s);
     process.env.FAKE_CLAUDE_REVIEW = JSON.stringify([
-      { path: 'app.ts', line: 15, side: 'RIGHT', severity: 'major', text: 'Empty query is not handled here.' },
+      { path: 'app.ts', line: 15, side: 'RIGHT', severity: 'major', text: 'Empty query is not handled here.', details: 'The whole story, as the check found it.' },
       { path: 'app.ts', line: 2, severity: 'minor', text: 'Not a line of the change.' },
       { path: 'gone.ts', line: 1, severity: 'minor', text: 'A file the change does not have.' },
     ]);
@@ -376,6 +389,12 @@ describe('checks, proposals and the lifecycle (R3–R8)', () => {
     expect(prompt.text).toContain('Do not write to GitHub in any way');
     expect(prompt.text).toContain('\\@secret.txt'); // the author's description, inert
     expect(prompt.text).toContain('no installed dependencies');
+    // How I write review comments: my latest line comments here, not replies, not others’, quoted inert.
+    expect(prompt.text).toContain('Scope the check to this season so retries elsewhere can’t delay it.');
+    expect(prompt.text).toContain('Could we keep \\@secret.txt out of this?');
+    expect(prompt.text).not.toContain('Someone else’s comment.');
+    expect(prompt.text).not.toContain('A reply of mine');
+    expect(prompt.text).toContain(`Merge-base: ${(await review(1))!.mergeBase}`); // the exact commit to compare from, not a local staging
     // A second check reuses the worktree.
     const again = await call(`/projects/${projectId}/prs/1/review/checks`, { method: 'POST', body: { skill: 'run-specs', head } });
     expect(again.status).toBe(200);
@@ -388,6 +407,7 @@ describe('checks, proposals and the lifecycle (R3–R8)', () => {
     const mine = reports.find((x) => x.checkId === check.checkId)!;
     expect(mine.excerpt).toContain('major: something to look at');
     expect(mine.excerpt).not.toContain('review-comments');
+    expect(mine.proposals![0].details).toBe('The whole story, as the check found it.');
     expect(mine.proposals!.map((p) => [p.on, p.path, p.line])).toEqual([
       ['line', 'app.ts', 15],
       ['file', 'app.ts', undefined],
@@ -478,6 +498,48 @@ describe('checks, proposals and the lifecycle (R3–R8)', () => {
       expect(r.status).toBe(409);
       expect(r.body.error).toContain('PRs › Mine');
     }
+  });
+});
+
+describe('Comment now: one comment, posted at once (outside Submit review)', () => {
+  it('posts exactly the edited text on its line of the review’s commit, records it, and stops offering the proposal', async () => {
+    git(theirs, 'checkout', '-q', '-b', 'dana/pr-6', 'origin/staging');
+    pushTheirs(6, 'dana/pr-6', { 'src/six.ts': 'export const a = 1;\nexport const b = 2;\n' }, 'Six');
+    git(theirs, 'checkout', '-q', 'dana/pr-1');
+    addPr(6);
+    const head = (await changes(6)).body.head as string;
+    process.env.FAKE_CLAUDE_REVIEW = JSON.stringify([{ path: 'src/six.ts', line: 2, severity: 'P1', text: 'Short version.', details: 'Long version.' }]);
+    const c = await call(`/projects/${projectId}/prs/6/review/checks`, { method: 'POST', body: { skill: 'run-specs', head } });
+    await turn(c.body.sessionId);
+    const [p] = ((await call(`/projects/${projectId}/prs/6/review/checks`)).body as PrCheckReport[])[0].proposals!;
+    expect(p).toMatchObject({ body: 'Short version.', details: 'Long version.', on: 'line', line: 2 });
+    const comment = (b: object) => call(`/projects/${projectId}/prs/6/review/comment`, { method: 'POST', body: { head, ...b } });
+    const before = posts().length;
+    expect((await comment({ path: 'src/six.ts', line: 9, body: 'x' })).status).toBe(400); // not in the diff
+    expect((await comment({ path: 'src/six.ts', line: 2, body: 'x', head: 'f'.repeat(40) })).body.code).toBe('moved');
+    patchPr(6, { pending: true });
+    expect((await comment({ path: 'src/six.ts', line: 2, body: 'x' })).body.code).toBe('pending');
+    patchPr(6, { pending: false });
+    expect(posts().length).toBe(before);
+    const ok = await comment({ path: 'src/six.ts', line: 2, side: 'RIGHT', body: 'Short version, edited.', proposal: { checkId: c.body.checkId, key: p.key } });
+    expect(ok.status).toBe(200);
+    expect(posts().length).toBe(before + 1);
+    expect(JSON.parse(posts().at(-1)!.stdin)).toEqual({ commit_id: head, path: 'src/six.ts', body: 'Short version, edited.', line: 2, side: 'RIGHT' });
+    expect(ok.body.url).toBe('https://github.com/acme/shop/pull/6#discussion_r7000');
+    expect(ok.body.review.posted).toEqual([expect.objectContaining({ path: 'src/six.ts', line: 2, body: 'Short version, edited.', commit: head, fromCheck: c.body.checkId })]);
+    expect(ok.body.review.drafts).toEqual([]); // not a draft, and Submit review will not send it again
+    expect(((await call(`/projects/${projectId}/prs/6/review/checks`)).body as PrCheckReport[])[0].proposals).toEqual([]);
+    const file = await comment({ path: 'src/six.ts', body: 'On the whole file.' });
+    expect(file.status).toBe(200);
+    expect(JSON.parse(posts().at(-1)!.stdin)).toEqual({ commit_id: head, path: 'src/six.ts', body: 'On the whole file.', subject_type: 'file' });
+  });
+});
+
+describe('what a check is told to compare from', () => {
+  it('names the merge-base commit, for your own work in Review as for someone else’s pull request', () => {
+    const own = checkPrompt('codex-review', { title: 'x', checkout: { kind: 'main' } } as WorkItem, { base: 'origin/staging', branch: 'feature', mergeBase: 'a'.repeat(40), stat: '', commits: [] });
+    expect(own).toContain(`Merge-base: ${'a'.repeat(40)}`);
+    expect(checkPrompt('x', { title: 'x', checkout: { kind: 'main' } } as WorkItem, { base: 'origin/staging', branch: 'feature', stat: '', commits: [] })).not.toContain('Merge-base');
   });
 });
 

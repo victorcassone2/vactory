@@ -29,13 +29,7 @@ function lastChoice(): { skill?: string; mode?: string } {
 export function StartWork({ ticket }: { ticket: TicketDetail }) {
   const skills = useStore((s) => s.tickets.skills);
   const factoryDefault = useStore((s) => s.defaultPermissionMode);
-  const project = useStore((s) => s.projects.find((p) => p.id === s.projectId));
   const worktrees = useStore((s) => s.worktrees);
-  // In the project's folder the work goes on its own branch: the one its open work already has, else Linear's name for it.
-  const folderBranch = useStore((s) => {
-    const open = s.work.items.find((i) => i.phase !== 'done' && i.checkout.kind === 'main' && i.ticket?.id === ticket.id);
-    return (open?.checkout.kind === 'main' && open.checkout.branch) || ticket.branchName;
-  });
   const saved = drafts.get(ticket.id);
   const [notes, setNotes] = useState(saved?.notes ?? '');
   const pending = usePendingFiles(saved?.files ?? []);
@@ -84,7 +78,6 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
   }, [images]);
 
   const skillValue = skills.some((s) => s.name === skill) ? skill : '';
-  const fromTicket = pending.files.filter((f) => f.source).length;
   const inWorktree = !!worktrees?.available && !mainCheckout;
   const defaultMode = factoryDefault ? MODES.find((m) => m.id === factoryDefault)?.label ?? factoryDefault : 'Claude Code’s setting';
 
@@ -132,7 +125,7 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
         rows={4}
         value={notes}
         onChange={(e) => setNotes(e.target.value)}
-        placeholder="Anything Claude should know before it starts: decisions, constraints, where to look…"
+        placeholder="Notes for Claude (optional)"
         aria-label="Notes for Claude"
         onPaste={(e) => {
           const files = [...e.clipboardData.files];
@@ -151,10 +144,9 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
         }}
       />
       <div className="flex">
-        <button className="secondary bordered tiny" onClick={() => picker.current?.click()}>
+        <button className="secondary bordered tiny" onClick={() => picker.current?.click()} title="Images, PDFs or text files; you can also drop or paste them">
           <Paperclip size={12} /> Attach
         </button>
-        <span className="small">Images, PDFs or text files; drop or paste them too.</span>
         <input
           ref={picker}
           type="file"
@@ -200,12 +192,6 @@ export function StartWork({ ticket }: { ticket: TicketDetail }) {
       <button className="primary wide" disabled={busy || pending.reading > 0 || fetching > 0} onClick={() => void start()}>
         {busy ? <LoaderCircle size={14} className="spin" /> : <Play size={13} fill="currentColor" />} Start work
       </button>
-      <p className="card-note">
-        Starts a new session {inWorktree ? <>in its own worktree, from <code>{worktrees?.base ?? 'the base branch'}</code>,</> : <>in {project?.name ?? 'this project'}’s folder{worktrees?.available ? <>, asking Claude to put the work on {folderBranch ? <>the branch <code>{folderBranch}</code></> : 'a branch of its own'} first,</> : null}</>} with a link to the ticket, which Claude reads in Linear
-        {notes.trim() ? ', your notes' : ''}
-        {pending.files.length ? ` and ${pending.files.length} file${pending.files.length > 1 ? 's' : ''}${fromTicket ? ` (${fromTicket} from the ticket)` : ''}` : ''}. The session stays linked to {ticket.identifier}
-        {move?.do === 'move' || (move?.do === 'ask' && moveTicketBack) ? `, which moves from ${ticket.state.name} to ${move.to.name} in Linear` : ''}.
-      </p>
     </div>
   );
 }

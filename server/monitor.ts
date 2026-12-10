@@ -3,7 +3,7 @@
  * Vactory keeps no copy: they are read again when needed (at most once a minute per piece of work),
  * and the work item records only which comment ids were used, where and when.
  */
-import { saysNothing, type MergeMethod, type OpenPr, type PrCheck, type PrComment, type PrCommentReply, type PrMerge, type PrRead } from '../shared/work';
+import { saysNothing, type MergeMethod, type OpenPr, type PrCheck, type PrComment, type PrCommentReply, type PrMerge, type PrRead, type PrReviewers } from '../shared/work';
 import { git, refExists, safeRef } from './git';
 import { prRef, type GitHub } from './github';
 
@@ -53,6 +53,15 @@ function mergeOf(repository: Record<string, any>): PrMerge {
   };
 }
 
+/** A requested reviewer as GitHub names it: a person or bot by login, a team by its name. */
+const reviewerName = (r: any) => str(r?.login) || str(r?.name) || str(r?.slug);
+
+/** Who the review is with (GraphQL's reviewRequests and latest opinionated reviews, or gh pr list's reviewRequests and latestReviews). */
+function reviewersOf(requests: any[], latest: { state: unknown; author: { login?: unknown } | null }[]): PrReviewers {
+  const by = (state: string) => [...new Set(latest.filter((x) => x?.state === state).map((x) => str(x.author?.login)).filter(Boolean))];
+  return { requested: [...new Set(requests.map(reviewerName).filter(Boolean))], approved: by('APPROVED'), changes: by('CHANGES_REQUESTED') };
+}
+
 /** gh's JSON for one pull request (and its repository's merge settings), as Vactory shows it. A deleted account is GitHub's "ghost". */
 export function normalizeActivity(repository: Record<string, any>, you: string | null, readAt: string): PrRead {
   const pr = repository.pullRequest as Record<string, any>;
@@ -97,6 +106,7 @@ export function normalizeActivity(repository: Record<string, any>, you: string |
       state: state === 'merged' ? 'merged' : state === 'closed' ? 'closed' : 'open',
       isDraft: pr.isDraft === true,
       ...(pr.reviewDecision ? { reviewDecision: str(pr.reviewDecision) } : {}),
+      ...(pr.reviewRequests || pr.latestOpinionatedReviews ? { reviewers: reviewersOf((pr.reviewRequests?.nodes ?? []).map((n: any) => n?.requestedReviewer), pr.latestOpinionatedReviews?.nodes ?? []) } : {}),
       ...(pr.authorAssociation ? { authorAssociation: str(pr.authorAssociation) } : {}),
       ...(pr.pendingReviews?.totalCount > 0 ? { pendingReview: true as const } : {}),
     },
@@ -124,6 +134,7 @@ export function normalizeOpenPr(raw: Record<string, any>, you: string | null): O
     base: str(raw.baseRefName),
     createdAt: str(raw.createdAt),
     ...(raw.reviewDecision ? { reviewDecision: str(raw.reviewDecision) } : {}),
+    ...(Array.isArray(raw.reviewRequests) || Array.isArray(raw.latestReviews) ? { reviewers: reviewersOf(Array.isArray(raw.reviewRequests) ? raw.reviewRequests : [], Array.isArray(raw.latestReviews) ? raw.latestReviews : []) } : {}),
   };
 }
 

@@ -1441,6 +1441,13 @@ export async function loadMonitor(itemId: string, refresh = false): Promise<void
   }
 }
 
+/** Resolves (or reopens) one review thread on GitHub; the pull request is read again. */
+export async function resolveThread(itemId: string, threadId: string, resolved: boolean) {
+  const r = await workAction<{ activity: PrActivity; item: WorkItem }>(itemId, `monitor/threads/${encodeURIComponent(threadId)}`, { resolved });
+  setMonitor((m) => ({ activity: { ...m.activity, [itemId]: r.activity } }));
+  upsertWorkItem(r.item);
+}
+
 /** A draft becomes ready for review on GitHub. */
 export async function markReady(itemId: string) {
   const r = await workAction<{ activity: PrActivity; item: WorkItem }>(itemId, 'pr/ready');
