@@ -12,7 +12,7 @@ import { api } from '../lib/api';
 import { closeWork, loadTeamStates, removeWorktree, reopenWork, toast, useStore } from '../lib/store';
 import { useWorkTicket } from './TicketStatus';
 
-/** Work that can be closed: in Work or Review. In Monitor, GitHub decides. */
+/** Work that can be closed: in Work or Review. In PRs, GitHub decides. */
 export const canClose = (item: WorkItemListed) => item.phase === 'work' || item.phase === 'review';
 export const canReopen = closedByYou;
 export const canRemoveWorktree = (item: WorkItemListed) => item.phase === 'done' && item.checkout.kind === 'worktree' && item.checkoutExists;

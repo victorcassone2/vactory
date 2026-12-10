@@ -1,7 +1,7 @@
 /**
- * Uncommitted files, in Review at the top of the change and in Monitor on the Push card: not in the pull
+ * Uncommitted files, in Review at the top of the change and in PRs on the Push card: not in the pull
  * request until they are committed. The person commits the ones they tick, as they are shown here (the
- * server refuses if anything changed since); in Monitor the same click pushes. Claude can draft the
+ * server refuses if anything changed since); in PRs the same click pushes. Claude can draft the
  * message, like the person's own last ones, without a session.
  */
 import { GitCommitHorizontal, LoaderCircle, Sparkles, TriangleAlert, Upload } from 'lucide-react';
@@ -18,7 +18,7 @@ export const COMMIT_MESSAGE = 'commit-message';
 
 const files = (n: number) => `${n} file${n === 1 ? '' : 's'}`;
 
-/** Pushing, in Monitor: `run` reports what went wrong itself. `waiting`: there is something to push without a commit. */
+/** Pushing, in PRs: `run` reports what went wrong itself. `waiting`: there is something to push without a commit. */
 interface Push {
   run: () => Promise<void>;
   waiting: boolean;
@@ -35,11 +35,11 @@ export function UncommittedFiles({ item, git, reload, push }: { item: WorkItemLi
   const [busy, setBusy] = useState<'commit' | 'draft' | null>(null);
   const [refused, setRefused] = useState<{ error: string; output?: string } | null>(null);
   const working = useStore((s) => item.sessions.some((x) => x.role !== 'improve' && s.statuses[x.sessionId] && (isWorking(s.statuses[x.sessionId].status) || s.statuses[x.sessionId].background)));
-  // With the pull request open, the person commits where they push: in Monitor.
+  // With the pull request open, the person commits where they push: in PRs.
   const here = item.phase === 'review' || !!push;
   const able = git.uncommitted.filter(canCommit).map((f) => f.path);
   const chosen = able.filter((p) => !left.includes(p));
-  /** Monitor, with every file unticked: the commits that are there can still be pushed. */
+  /** PRs, with every file unticked: the commits that are there can still be pushed. */
   const pushOnly = !!push && !chosen.length;
 
   async function commit() {

@@ -3,17 +3,18 @@
  * the review's commit, read with local git (Files changed); the person's checks, run in a checkout of that
  * commit (Checks); and Your review: drafts, the text and the decision, posted only by Submit review (R1).
  */
-import { ExternalLink, LoaderCircle, MessageSquarePlus, Pencil, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { ExternalLink, FoldVertical, LoaderCircle, MessageSquarePlus, Pencil, UnfoldVertical, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { EVENT_LABEL, placeLabel, prCheckIsStale, type CommentPlace, type DiffRow, type DraftComment, type PrChanges, type PrCheckReport, type PrReview, type Proposal, type ReviewEvent } from '../../../shared/prReview';
 import type { PrComment, PrRead } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
-import { goToSession, loadOpenPr, loadOpenPrs, loadReviewSkills, setSkillPref, toast, useStore } from '../../lib/store';
+import { loadOpenPr, loadOpenPrs, loadReviewSkills, openSessionTab, sessionHref, setSkillPref, toast, useStore } from '../../lib/store';
 import { DiffLines, LETTER, rangePlace, rowPlace } from '../DiffView';
 import { Markdown } from '../Markdown';
-import { suggestCheck } from '../review/ReviewPanel';
-import { useSessionStatus } from '../SessionLine';
+import { StatusDot } from '../StatusDot';
+import { CheckRunDetail, checkRunLabel, ReportText, useCheckReports } from '../review/CheckRun';
+import { suggestCheck } from '../review/ReviewChecks';
 import { SkillButtons } from '../SkillChooser';
 import { EvidenceLabel } from '../viz/Evidence';
 import { Discussion } from './Discussion';
@@ -181,7 +182,11 @@ function PrFile({ rv, file, open, toggle, threads }: { rv: PrReviewState; file: 
   const [diff, setDiff] = useState<{ diff: string; truncated: boolean } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ row: number | null; place: CommentPlace; range: [number, number] | null } | null>(null);
+  const [whole, setWhole] = useState(false);
   const head = rv.changes!.head;
+  // A deleted file has no new version to show more of.
+  const expandable = file.status !== 'deleted';
+  const loadFile = useCallback(async () => (await api<{ lines: string[] }>(`${rv.base}/file?path=${encodeURIComponent(file.path)}&head=${head}`)).lines, [rv.base, file.path, head]);
   const drafts = (rv.review?.drafts ?? []).filter((d) => d.path === file.path);
   useEffect(() => {
     if (!open) return;
@@ -232,6 +237,20 @@ function PrFile({ rv, file, open, toggle, threads }: { rv: PrReviewState; file: 
           ) : null}
           {drafts.length ? <span className="tag amber">{plural(drafts.length, 'draft')}</span> : null}
         </button>
+        {expandable ? (
+          <button
+            className="icon-button"
+            title={whole ? 'Show only the changes' : 'Show the whole file'}
+            aria-label={whole ? `Show only the changes in ${file.path}` : `Show the whole of ${file.path}`}
+            aria-pressed={whole}
+            onClick={() => {
+              setWhole(!whole);
+              if (!open) toggle();
+            }}
+          >
+            {whole ? <FoldVertical size={13} /> : <UnfoldVertical size={13} />}
+          </button>
+        ) : null}
         <button className="icon-button" title="Comment on the whole file" aria-label={`Comment on ${file.path}`} onClick={() => setEditing({ row: null, place: { path: file.path }, range: null })}>
           <MessageSquarePlus size={13} />
         </button>
@@ -249,6 +268,7 @@ function PrFile({ rv, file, open, toggle, threads }: { rv: PrReviewState; file: 
           <DiffLines
             diff={diff.diff}
             truncated={diff.truncated}
+            {...(expandable ? { loadFile, whole } : {})}
             picked={editing?.range ?? null}
             below={below}
             onPick={(from, to, rows) => {
@@ -272,22 +292,18 @@ export function PrChecks({ rv, onSummary }: { rv: PrReviewState; onSummary: (tex
   const skills = useStore((s) => s.reviewSkillList);
   const pref = useStore((s) => s.reviewSkills);
   const checks = rv.review?.checks ?? [];
-  const [reports, setReports] = useState<Record<string, PrCheckReport>>({});
-  const turns = useStore((s) => checks.map((c) => s.statuses[c.sessionId]?.turnEndedAt ?? '').join('|'));
   const handled = (rv.review?.proposals ?? []).length;
+  const reports = useCheckReports<PrCheckReport>(`${rv.base}/review/checks`, checks, handled);
   useEffect(() => {
     void loadReviewSkills();
   }, [projectId]);
-  useEffect(() => {
-    if (!checks.length) return;
-    let alive = true;
-    void api<PrCheckReport[]>(`${rv.base}/review/checks`).then((list) => alive && setReports(Object.fromEntries(list.map((r) => [r.checkId, r]))), () => {});
-    return () => {
-      alive = false;
-    };
-  }, [rv.base, checks.length, turns, handled]);
   const c = rv.changes;
   if (!c) return rv.error ? <p className="form-error">{rv.error}</p> : <LoaderCircle size={16} className="spin" />;
+  const run = async (skill: string) => {
+    const r = await api<{ review: PrReview; sessionId: string }>(`${rv.base}/review/checks`, { method: 'POST', body: { skill, head: c.head } });
+    rv.setReview(r.review);
+    toast(`/${skill} is checking the pull request in its own session.`, 'info', { label: 'Open', run: () => openSessionTab(r.sessionId) });
+  };
   return (
     <>
       {c.warnings.length ? (
@@ -307,44 +323,39 @@ export function PrChecks({ rv, onSummary }: { rv: PrReviewState; onSummary: (tex
         suggestNote="Suggested because they mention verifying, reviewing, specs, tests or pull requests."
         emptyHint="that verify or review a change."
         onChoose={(names) => setSkillPref('reviewSkills', names)}
-        run={async (skill) => {
-          const r = await api<{ review: PrReview; sessionId: string }>(`${rv.base}/review/checks`, { method: 'POST', body: { skill, head: c.head } });
-          rv.setReview(r.review);
-          toast(`/${skill} is checking the pull request in its own session.`, 'info', { label: 'Open', run: () => void goToSession(r.sessionId) });
-        }}
+        run={run}
       >
         {[...checks].reverse().map((x) => (
-          <PrCheckRow key={x.id} rv={rv} check={x} report={reports[x.id]} onSummary={onSummary} />
+          <PrCheckRow key={x.id} rv={rv} check={x} report={reports[x.id]} onSummary={onSummary} again={() => run(x.skill)} />
         ))}
       </SkillButtons>
     </>
   );
 }
 
-function PrCheckRow({ rv, check, report, onSummary }: { rv: PrReviewState; check: PrReview['checks'][number]; report?: PrCheckReport; onSummary: (text: string) => void }) {
-  const p = useSessionStatus(check.sessionId);
-  const [expanded, setExpanded] = useState(false);
+function PrCheckRow({ rv, check, report, onSummary, again }: { rv: PrReviewState; check: PrReview['checks'][number]; report?: PrCheckReport; onSummary: (text: string) => void; again: () => Promise<void> }) {
+  const p = checkRunLabel(report?.run);
+  const href = useStore((s) => sessionHref(s, check.sessionId));
   const stale = !!rv.review && prCheckIsStale(check, rv.review);
   return (
     <div className="check-row">
       <div className="flex">
-        <i className={`status-dot ${p.tone}`} />
+        <StatusDot tone={p.tone} />
         <b>/{check.skill}</b>
         <span className="small">
-          {p.label === 'Idle' ? '' : `${p.label} · `}
-          {relativeTime(Date.parse(check.startedAt)).toLowerCase()} · on {short(check.code.head)}
+          {p.label ? `${p.label} · ` : ''}
+          started {relativeTime(Date.parse(check.startedAt)).toLowerCase()} · on {short(check.code.head)}
         </span>
         <span className="spacer" />
-        <button className="link" onClick={() => void goToSession(check.sessionId)}>
+        <a className="link" href={href} target="_blank" rel="noopener">
           Open ↗
-        </button>
+        </a>
       </div>
       {stale ? <p className="check-stale">Your review moved to another commit since this check</p> : null}
-      {report?.excerpt ? (
+      {report ? <CheckRunDetail run={report.run} excerpt={report.excerpt} sessionId={check.sessionId} stale={stale} again={again} /> : null}
+      {report?.finished && report.excerpt ? (
         <>
-          <div className={`check-report ${expanded ? '' : 'clamped'}`} onClick={() => setExpanded(true)} title={expanded ? undefined : 'Show all'}>
-            <Markdown text={report.excerpt} />
-          </div>
+          <ReportText text={report.excerpt} />
           <EvidenceLabel evidence="agent-reported" />
         </>
       ) : null}
@@ -458,27 +469,36 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
   async function saveSummary() {
     if (!c || summary === saved) return;
     try {
-      const x = await api<PrReview | null>(`${rv.base}/review/summary`, { method: 'PUT', body: { head: c.head, summary } });
+      const x = await api<PrReview | null>(`${rv.base}/review/summary`, { method: 'PUT', body: { head: c.head, summary, submitted: r?.submitted.length ?? 0 } });
       if (x) rv.setReview(x);
     } catch (err) {
       toast((err as Error).message, 'error');
     }
   }
 
-  async function submit(confirmNewer = false) {
+  async function submit(confirmNewer = false, onHead?: string) {
     if (!c) return;
     setBusy('submit');
     setProblem(null);
     try {
-      const x = await api<{ review: PrReview; submission: { url?: string } }>(`${rv.base}/review/submit`, { method: 'POST', body: { event, summary, head: c.head, drafts: drafts.map((d) => ({ id: d.id, updatedAt: d.updatedAt })), confirmNewer } });
+      const x = await api<{ review: PrReview; submission: { url?: string } }>(`${rv.base}/review/submit`, { method: 'POST', body: { event, summary, head: onHead ?? c.head, drafts: drafts.map((d) => ({ id: d.id, updatedAt: d.updatedAt })), confirmNewer } });
+      // Ready for the next review: no text, Comment, the editor (sent drafts are gone from the review itself).
       setAsk(null);
       setSummary('');
+      setEvent('COMMENT');
+      setPreview(false);
       rv.setReview(x.review);
       toast(`${EVENT_LABEL[event] === 'Comment' ? 'Review' : EVENT_LABEL[event]} submitted on GitHub`, 'info', x.submission.url ? { label: 'Open', run: () => window.open(x.submission.url, '_blank', 'noopener') } : undefined);
       void loadOpenPr(number, true).catch(() => {});
       void loadOpenPrs();
     } catch (err) {
       const code = err instanceof ApiError ? err.data?.code : undefined;
+      // The author pushed while you reviewed. With no line drafts nothing belongs to the old commit: move, then submit.
+      if (code === 'newer' && !drafts.length) {
+        setBusy(null);
+        const head = await update(true);
+        if (head) return void (await submit(false, head));
+      }
       if (code === 'newer') setAsk({ kind: 'newer', text: (err as Error).message });
       else setProblem((err as Error).message);
       if (code === 'drafts' || code === 'moved') void rv.load();
@@ -487,17 +507,29 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
     }
   }
 
-  async function update() {
+  /** Update to latest. `quiet`: done without asking (no drafts), so a refusal only leaves the banner. The new commit, or null. */
+  async function update(quiet = false): Promise<string | null> {
     setBusy('update');
     try {
-      await api(`${rv.base}/review/update`, { method: 'POST' });
+      const x = await api<PrReview>(`${rv.base}/review/update`, { method: 'POST' });
+      setAsk(null); // a "newer commit" question was about the commit just left
       await rv.load(true);
+      return x.head;
     } catch (err) {
-      toast((err as Error).message, 'error');
+      if (!quiet) toast((err as Error).message, 'error');
+      return null;
     } finally {
       setBusy(null);
     }
   }
+
+  // With no line drafts, nothing ties the review to its commit: it follows the pull request's latest, once per new commit.
+  const followed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!c || c.head === c.latest || drafts.length || !open || busy || followed.current === c.latest) return;
+    followed.current = c.latest;
+    void update(true);
+  }, [c?.head, c?.latest, drafts.length, open, busy]);
 
   async function done(confirm = false) {
     setBusy('done');
@@ -536,7 +568,7 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
               ) : (
                 <>
                   <p className="small">{c.newer === null ? 'The author rewrote the pull request since.' : `${plural(c.newer, 'newer commit')} on GitHub.`}</p>
-                  <button className="secondary bordered tiny" disabled={!!drafts.length || busy === 'update' || !open} title={drafts.length ? 'Submit or delete your drafts first: their lines belong to this commit' : 'Review the latest commit instead'} onClick={() => void update()}>
+                  <button className="secondary bordered tiny" disabled={!!drafts.length || busy === 'update' || !open} title={drafts.length ? 'Your drafts’ lines belong to this commit: submit or delete them first. Without drafts, the review follows the latest commit by itself.' : 'Review the latest commit instead'} onClick={() => void update()}>
                     {busy === 'update' ? <LoaderCircle size={11} className="spin" /> : null} Update to latest
                   </button>
                 </>
@@ -585,7 +617,10 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
                       <button className="secondary tiny" onClick={() => setAsk(null)}>
                         Cancel
                       </button>
-                      <button className="primary tiny" disabled={busy === 'submit'} onClick={() => void submit(true)}>
+                      <button className="secondary tiny" disabled={!!drafts.length || busy !== null} title={drafts.length ? 'Submit or delete your drafts first: their lines belong to this commit' : 'Review the latest commit instead, then submit'} onClick={() => void update()}>
+                        {busy === 'update' ? <LoaderCircle size={11} className="spin" /> : null} Update to latest
+                      </button>
+                      <button className="primary tiny" disabled={busy !== null} onClick={() => void submit(true)}>
                         Submit anyway
                       </button>
                     </div>

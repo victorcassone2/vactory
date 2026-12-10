@@ -7,12 +7,24 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
+import { ENV_NAME_RE, REGION_RE, SLUG_RE } from '../shared/monitor';
 import { ALLOWED_PERMISSION_MODES, EFFORTS, MODEL_ALIASES } from './claude/adapter';
 import { notFound } from './errors';
 import { validateProjectDir } from './paths';
 
 export const Project = z.object({ id: z.string(), name: z.string(), path: z.string(), addedAt: z.string() });
 export type Project = z.infer<typeof Project>;
+
+/** Where Monitor reads Sentry for one Vactory project (docs/plans/monitor.md, S-D3). */
+export const SentrySettingsSchema = z
+  .object({
+    org: z.string().regex(SLUG_RE, 'Invalid organization'),
+    region: z.string().regex(REGION_RE, 'The region must be a sentry.io address'),
+    projects: z.array(z.object({ id: z.string().regex(/^\d{1,20}$/, 'Invalid project id'), slug: z.string().regex(SLUG_RE, 'Invalid project') }).strict()).min(1, 'Choose a Sentry project').max(5),
+    environments: z.object({ staging: z.array(z.string().regex(ENV_NAME_RE, 'Invalid environment')).max(10), production: z.array(z.string().regex(ENV_NAME_RE, 'Invalid environment')).max(10) }).strict(),
+  })
+  .strict()
+  .refine((s) => s.environments.staging.length + s.environments.production.length > 0, 'Choose an environment for Staging or Production');
 
 /** Skill names a card offers as buttons (a preference). Absent: suggested from the skills' descriptions. */
 const SkillList = z.array(z.string().regex(/^[\w:.-]{1,100}$/)).max(50).optional();
@@ -52,8 +64,10 @@ export const Preferences = z
     reviewSkills: SkillList,
     /** Skills offered to reflect on finished work (improve the system). Absent: suggested. */
     improveSkills: SkillList,
-    /** Monitor: GitHub authors whose comments are hidden, per project id (M-D4). Absent: none. */
-    monitorHiddenAuthors: z.record(z.string().max(100), z.array(z.string().min(1).max(100)).max(200)).optional(),
+    /** PRs: GitHub authors whose comments are hidden, per project id (M-D4). Absent: none. */
+    prHiddenAuthors: z.record(z.string().max(100), z.array(z.string().min(1).max(100)).max(200)).optional(),
+    /** Monitor's sources, per project id (docs/plans/monitor.md). */
+    monitor: z.record(z.string().max(100), z.object({ sentry: SentrySettingsSchema.optional() }).strict()).optional(),
   })
   .strict();
 export type Preferences = z.infer<typeof Preferences>;

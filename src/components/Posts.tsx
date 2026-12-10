@@ -1,6 +1,6 @@
 /**
  * A conversation's messages, the way Vactory shows them everywhere: who wrote each and when, with an
- * avatar, the text as Markdown folded when long, or the whole message on one line. Monitor's pull request
+ * avatar, the text as Markdown folded when long, or the whole message on one line. PRs' pull request
  * discussions and a ticket's comments are both made of these.
  */
 import { Bot } from 'lucide-react';

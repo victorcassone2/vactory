@@ -174,7 +174,7 @@ describe('kinds (K1)', () => {
     // Start work and refining are both on the ticket.
     expect(ids(await list('&startedIn=tickets')).sort()).toEqual([s.work, s.refine].sort());
     expect(ids(await list('&startedIn=review')).sort()).toEqual([s.check, s.both].sort());
-    expect(ids(await list('&startedIn=monitor'))).toEqual([]);
+    expect(ids(await list('&startedIn=prs'))).toEqual([]);
     expect(ids(await list('&startedIn=improve'))).toEqual([s.improve]);
     // A terminal session and New session are only in All.
     expect(ids(await list()).sort()).toEqual([s.work, s.refine, s.check, s.both, s.improve, s.terminal, s.folder].sort());
@@ -188,7 +188,7 @@ describe('needs you (K2)', () => {
     s.waiting = w.sessionId;
     await waitFor(() => factory.manager.get(w.sessionId).state.items.some((i) => i.kind === 'permission' && i.status === 'pending'), TURN, 'permission');
     for (const q of ['', '&startedIn=tickets']) expect((await list(q)).sessions.find((x) => x.sessionId === w.sessionId)).toMatchObject({ kind: 'work', attention: 'decision' });
-    for (const q of ['review', 'monitor', 'improve']) expect(ids(await list(`&startedIn=${q}`))).not.toContain(w.sessionId);
+    for (const q of ['review', 'prs', 'improve']) expect(ids(await list(`&startedIn=${q}`))).not.toContain(w.sessionId);
     const perm = factory.manager.get(w.sessionId).state.items.find((i) => i.kind === 'permission')!;
     await call(`/sessions/${w.sessionId}/decisions/request:${perm.id}`, { method: 'POST', body: { selected: ['allow'] } });
     await turn(w.sessionId);
@@ -389,7 +389,7 @@ describe('paging (K3)', () => {
     await factory.close();
     await start();
     const { needsYou, getState } = await clientStore();
-    for (const tab of ['', 'tickets', 'review', 'monitor', 'improve']) {
+    for (const tab of ['', 'tickets', 'review', 'prs', 'improve']) {
       const page = (await call(`/projects/${projectId}/sessions?limit=500${tab ? `&startedIn=${tab}` : ''}`)).body;
       expect(page.waiting).toEqual([s.refine]);
       const row = page.sessions.find((x: any) => x.sessionId === s.refine);
@@ -463,7 +463,7 @@ describe('where a session was started (K7)', () => {
   it('the page opens on All, and offers the others', async () => {
     const { SESSION_FILTERS, getState } = await clientStore();
     expect(getState().sessionFilter).toBe('all');
-    expect(SESSION_FILTERS.map((f) => f.label)).toEqual(['All', 'Tickets', 'Review', 'PRs', 'Improve']);
+    expect(SESSION_FILTERS.map((f) => f.label)).toEqual(['All', 'Tickets', 'Review', 'PRs', 'Monitor', 'Improve']);
   });
 });
 

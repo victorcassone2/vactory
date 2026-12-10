@@ -303,6 +303,7 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     mergeable: m.mergeable ?? 'MERGEABLE',
     mergeStateStatus: m.state ?? 'CLEAN',
     headRefOid: remoteHead(pr),
+    mergeCommit: pr.mergeCommit ? { oid: pr.mergeCommit } : null,
     commits: { nodes: [{ commit: { statusCheckRollup: m.checks ? { contexts: { pageInfo: { hasNextPage: false }, nodes: m.checks } } : null } }] },
   };
   const allowed = { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, viewerDefaultMergeMethod: 'SQUASH', ...state.repository };

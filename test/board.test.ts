@@ -10,7 +10,7 @@ import { groupTickets, type TicketState, type TicketSummary } from '../shared/ti
 import { mergeGate, type PrActivity, type PrComment } from '../shared/work';
 import { AfterMerge, followWork } from '../server/board';
 import { LinearClient } from '../server/linearClient';
-import { normalizeActivity } from '../server/monitor';
+import { normalizeActivity } from '../server/prActivity';
 import { MemorySecret } from '../server/secrets';
 import { TicketStore } from '../server/tickets';
 import { WorkStore } from '../server/work';
@@ -40,14 +40,19 @@ describe('how a ticket follows the work (B2)', () => {
     expect(to(boardMove('reviewing', stateOf('Done'), states))).toBe('leave');
   });
 
-  it('finds statuses by name: Ready for Review before In Review, and says when a team has none', () => {
+  it('finds statuses by name: In Review, even where the team has Ready for Review (B-D12), and says when a team has none', () => {
     const ready = { id: 'ready', name: 'Ready For Review', type: 'started', color: '' };
-    const devops = [...states, ready];
-    expect(targetState(devops, 'reviewing')).toBe(ready);
-    // Either name is being reviewed, so a ticket in the other one is not moved, and both can be sent back.
+    const at = states.findIndex((s) => s.name === 'In Review');
+    const devops = [...states.slice(0, at), ready, ...states.slice(at)];
+    expect(targetState(devops, 'reviewing')).toBe(STATES['In Review']);
+    // Ready for Review, set by hand, is on the way to In Review; where a board has it after In Review, that would be backward.
+    expect(to(boardMove('reviewing', ready, devops))).toBe('move In Review');
+    expect(boardMove('reviewing', ready, [...states, ready])).toEqual({ do: 'leave', reason: 'it is in Ready For Review' });
     expect(to(boardMove('reviewing', stateOf('In Review'), devops))).toBe('nothing');
+    // Both are being reviewed, so both can be sent back.
     expect([ready, stateOf('In Review')].map((s) => to(boardMove('working', s, devops, { sendingBack: true })))).toEqual(['move In Progress', 'move In Progress']);
     expect(boardMove('working', stateOf('Todo'), [stateOf('Todo')])).toMatchObject({ do: 'leave', reason: expect.stringContaining('In Progress') });
+    expect(boardMove('reviewing', stateOf('Todo'), [stateOf('Todo'), ready])).toEqual({ do: 'leave', reason: 'its team has no “In Review” status' });
   });
 });
 

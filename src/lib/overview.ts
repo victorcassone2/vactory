@@ -111,7 +111,7 @@ export function prNews(items: WorkItemListed[], activity: Record<string, PrActiv
   const out: PrNews[] = [];
   for (const item of items) {
     if (item.phase !== 'pr') continue;
-    const fresh = (activity[item.id]?.comments ?? []).filter((c) => !hidden.includes(c.author) && isNewComment(c, item.monitor?.seenAt));
+    const fresh = (activity[item.id]?.comments ?? []).filter((c) => !hidden.includes(c.author) && isNewComment(c, item.prComments?.seenAt));
     if (!fresh.length) continue;
     const times = fresh.flatMap((c) => [c, ...(c.thread?.replies ?? [])]).filter((c) => !c.you).map((c) => Date.parse(c.createdAt));
     out.push({ item, count: fresh.length, at: Math.max(...times) });
@@ -133,7 +133,7 @@ export function board(items: WorkItemListed[], tickets: TicketSummary[] | null, 
     // In Review, but waiting for someone's confirmation rather than for the person.
     waiting: of('review').filter((i) => i.waiting),
     prs: of('pr'),
-    // As Monitor lists them.
+    // As PRs lists them.
     mergedThisWeek: of('done').filter((i) => isMerged(i) && now - lastMove(i) < 7 * DAY),
   };
 }
@@ -235,7 +235,7 @@ export function activity(input: { items: WorkItemListed[]; prActivity: Record<st
       }
       if (c.kind === 'review') continue; // an empty review state (dismissed, pending) says nothing new
       const g = byAuthor.get(c.author) ?? { count: 0, at: 0, fresh: false };
-      byAuthor.set(c.author, { count: g.count + 1, at: Math.max(g.at, at), fresh: g.fresh || (i.phase === 'pr' && isNewComment(c, i.monitor?.seenAt)) });
+      byAuthor.set(c.author, { count: g.count + 1, at: Math.max(g.at, at), fresh: g.fresh || (i.phase === 'pr' && isNewComment(c, i.prComments?.seenAt)) });
     }
     for (const [author, g] of byAuthor) {
       add({ key: `${i.id}:comments:${author}`, at: g.at, type: 'comments', title: `${author} commented on ${prName(i, a)}`, detail: `${g.count} comment${g.count === 1 ? '' : 's'} · ${name}`, tone: g.fresh ? 'blue' : undefined, target: work });

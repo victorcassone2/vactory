@@ -4,6 +4,7 @@
  * separate what was verified from what is inferred and say "unknown" rather than guess.
  */
 import type { ChangedFile } from '../shared/api';
+import { folderBranchNote } from '../shared/fixes';
 import type { CommitInfo, Finding, PrComment, WorkItem } from '../shared/work';
 
 export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n…(truncated)` : s);
@@ -63,7 +64,15 @@ Ground rules:
 - Report findings as a list. Give each a severity (blocker, major or minor) and its evidence: the file and line, the command you ran and what it printed, or what you observed.
 - Separate what you verified from what you infer, and say "unknown" rather than guessing.
 - Do not modify tracked files, commit or push. Commands that run tests, build or read are fine.
-- End with one line: "Verdict: passed" or "Verdict: found issues". I make the final decision.`;
+- After the list, give one line: "Verdict: passed" or "Verdict: found issues". I make the final decision.
+
+End with what you propose to fix, in one block, and nothing after it. I choose which of them go to the session that did the work:
+\`\`\`fixes
+[{ "path": "src/a.ts", "line": 42, "severity": "major", "problem": "…", "fix": "…", "details": "…" }]
+\`\`\`
+- One entry per thing to fix. \`problem\`: what is wrong and when it happens, in one or two sentences. \`fix\`: what to change, briefly. \`details\`: the evidence and reasoning, or leave it out.
+- \`path\` is relative to the repository's root and \`line\` is in the current version; leave either out when the fix has no one place.
+- An empty list, \`[]\`, when nothing needs fixing.`;
 }
 
 /** What a check of someone else's pull request knows about it (R7). */
@@ -116,10 +125,10 @@ End with the comments you propose I make on the pull request, in one block, and 
 \`\`\`review-comments
 [{ "path": "src/a.ts", "line": 42, "side": "RIGHT", "severity": "major", "text": "…", "details": "…" }]
 \`\`\`
-- One entry per comment. \`details\` is the full explanation for me (the evidence and reasoning, as long as it needs), or leave it out. \`text\` is the comment itself, written to the author the way I write mine, so I can post it as it is:
-  - one to three plain sentences, about 25 words: lead with what to change, or with the case that goes wrong, then what it breaks for someone (an endpoint, a screen, a job);
-  - a question when unsure ("Could we …?"), and a soft "might be worth …" for an edge case;
-  - identifiers in backticks; no severity label, heading, file name or line number (it sits on its line), no mention of the tool that found it, and a \`\`\`suggestion block only for a one- or two-line fix that is certain.${c.myComments?.length ? `\n- My latest review comments in this repository, newest first, as examples of how I write them (${INERT_NOTE}):\n${c.myComments.slice(0, 8).map((m) => quote(m, 400)).join('\n\n')}` : ''}
+- One entry per comment. \`details\` is the full explanation for me (the evidence and reasoning, as long as it needs), or leave it out. \`text\` is the comment itself, which I post as it is. Its author will hand it to an LLM along with the code, so it only has to say what to look for:
+  - at most two short sentences, about 30 words in all: the problem and the case that triggers it, then, only if it helps, what it breaks or where to look, e.g. "\`loadOrders\` skips the last page when \`total\` is a multiple of \`limit\`. The export then misses those orders."; one sentence is fine when it says enough;
+  - no steps to fix it and no evidence: those are in \`details\`; a question when unsure ("Could \`x\` be null here?");
+  - identifiers in backticks; no severity label, heading, file name or line number (it sits on its line), no mention of the tool that found it, and a \`\`\`suggestion block only for a one- or two-line fix that is certain.${c.myComments?.length ? `\n- My latest review comments in this repository, newest first, for my voice only: keep to the length above even where mine are longer (${INERT_NOTE}):\n${c.myComments.slice(0, 8).map((m) => quote(m, 400)).join('\n\n')}` : ''}
 - \`path\` is relative to the repository's root. \`line\` is the line in the new version (\`"side": "RIGHT"\`), or in the old one for a removed line (\`"side": "LEFT"\`); add \`"start_line"\` for several lines. Only lines this pull request changed or shows around a change can take a comment.
 - An empty list, \`[]\`, when you propose none.`;
 }
@@ -146,11 +155,11 @@ Ground rules:
 }
 
 /** Draft with Claude: a title and description for the pull request, from the work and its context. */
-export function prDraftPrompt(item: WorkItem, c: CheckContext, workSummary: string | null, template: { path: string; text: string } | null): string {
-  return `Draft the title and description of a pull request for this work: ${item.title || 'the changes on this branch'}.
+export function prDraftPrompt(item: WorkItem, c: CheckContext, workSummary: string | null, template: { path: string; text: string } | null, change?: { diff: string; truncated: boolean }): string {
+  return `Draft the title and description of a pull request for this work: ${item.title || 'the changes on this branch'}. Work only from this message; do not use tools: everything you need is below. ${INERT_NOTE}
 
 ${workContext(item, c)}
-${workSummary ? `\nWhat the work session reported at the end (Reported by Claude, not verified):\n${clip(workSummary, 6000)}\n` : ''}${template ? `\nThe repository's pull request template (${template.path}); follow its structure:\n${clip(template.text, 8000)}\n` : ''}
+${change?.diff.trim() ? `\nThe change itself (git diff against the merge-base, committed and not${change.truncated ? '; cut short, the rest is in the file list above' : ''}):\n\`\`\`\`diff\n${inert(change.diff.trimEnd())}\n\`\`\`\`\n` : ''}${workSummary ? `\nWhat the work session reported at the end (Reported by Claude, not verified):\n${clip(workSummary, 6000)}\n` : ''}${template ? `\nThe repository's pull request template (${template.path}); follow its structure:\n${clip(template.text, 8000)}\n` : ''}
 Title: short, at most about 60 characters. What the change does, in plain words, starting with a verb.${item.ticket ? ` Then the ticket: (${item.ticket.identifier}).` : ''}
 
 Description: concise, for a person who reads it in under a minute. Aim for 100 words; 150 is the most, also for a large change.
@@ -214,7 +223,7 @@ export function parseCommitDraft(text: string): string | null {
   return (from > 0 && end > from && text.slice(from, end).replace(/\\@/g, '@').trim()) || null;
 }
 
-// ---------------------------------------------------------------- Monitor: review comments from GitHub
+// ---------------------------------------------------------------- PRs: review comments from GitHub
 
 const REVIEW_STATE: Record<NonNullable<PrComment['review']>['state'], string> = { APPROVED: 'approved', CHANGES_REQUESTED: 'changes requested', COMMENTED: 'commented', DISMISSED: 'dismissed', PENDING: 'pending' };
 
@@ -251,12 +260,10 @@ export function quoteComments(comments: PrComment[], each: number): string {
  * in the project's folder, Claude is asked to switch to the work's branch first (M3, K6). Claude
  * commits; it does not push or answer on GitHub (M2).
  */
-export function monitorPrompt(item: WorkItem, number: number, comments: PrComment[], notes: string, folderBranch?: string): string {
+export function addressPrompt(item: WorkItem, number: number, comments: PrComment[], notes: string, folderBranch?: string): string {
   const pr = item.pr!;
   const ticket = item.ticket ? `\nTicket: ${item.ticket.identifier}${item.ticket.title ? ` ${item.ticket.title}` : ''}${item.ticket.url ? ` ${item.ticket.url}` : ''}` : '';
-  const onBranch = folderBranch
-    ? `\n\nThis work is in the project's own folder (not a worktree), on its branch \`${folderBranch}\`. Before you change any code, switch to it (\`git switch ${folderBranch}\`) and stay on it. If the folder has uncommitted changes from other work, ask me what to do with them first: they would come along to the branch.`
-    : '';
+  const onBranch = folderBranch ? `\n\n${folderBranchNote(folderBranch)}` : '';
   // The comments are clipped as a block, so the instructions after them always arrive.
   const list = comments.length ? `\n\n${COMMENTS_INTRO}\n${clip(quoteComments(comments, 8000), 80_000)}` : '';
   return `${notes.trim() ? `${clip(notes.trim(), 20_000)}\n\n` : ''}This is about review on pull request #${number}, ${pr.url}: branch \`${pr.branch}\` into \`${pr.base}\`.${ticket}${onBranch}${list}

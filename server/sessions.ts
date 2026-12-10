@@ -12,6 +12,7 @@ import { basename, join } from 'node:path';
 import type { ServerMessage } from '../shared/api';
 import { attachmentMeta, type Attachment } from '../shared/attachments';
 import { applyVizEvent, type ComponentMap, type DecisionPayload, type VizEvent } from '../shared/protocol';
+import { checkRunOf, type CheckRun } from '../shared/work';
 import {
   attentionOf,
   attentionOfComponents,
@@ -388,12 +389,16 @@ export class SessionManager {
     return out;
   }
 
-  /** A session's last reply (Reported by Claude), and whether it has finished its turn. Opens the session if needed. */
-  async lastReply(project: Project, sessionId: string): Promise<{ text?: string; finished: boolean }> {
-    const e = await this.load(project, sessionId).catch(() => null);
-    if (!e) return { finished: false };
+  /**
+   * A session's last reply (Reported by Claude), how its run stands, and whether that reply is its report:
+   * its turn ended normally and nothing of it still runs. Opens the session if needed.
+   */
+  async lastReply(project: Project, sessionId: string): Promise<{ text?: string; finished: boolean; run: CheckRun }> {
+    const e = await this.load(project, sessionId).catch((err: Error) => err);
+    if (e instanceof Error) return { finished: false, run: { state: 'error', error: `Vactory cannot read its session: ${e.message}` } };
     const text = [...e.state.items].reverse().find((i): i is Extract<Item, { kind: 'text' }> => i.kind === 'text' && !i.streaming)?.text;
-    return { text, finished: !isWorking(deriveStatus(e.state)) && !!text };
+    const run = checkRunOf(e.state, e.proc?.outputAt);
+    return { text, finished: run.state === 'finished' && !!text, run };
   }
 
   /**

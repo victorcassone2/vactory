@@ -64,6 +64,8 @@ export type PermissionDecision =
 
 export interface ClaudeCodeProcess {
   readonly pid: number | undefined;
+  /** When Claude Code last wrote any of its work (the model's output, a tool's result, a turn's end), in ms. */
+  readonly outputAt?: number;
   /** Attachments go as content blocks; without them the message stays a plain string (slash commands rely on that). */
   sendUserMessage(text: string, attachments?: Attachment[]): void;
   respondPermission(requestId: string, decision: PermissionDecision): void;

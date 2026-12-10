@@ -73,7 +73,7 @@ export const SOURCE_LABEL = {
 } as const;
 
 /** Suggestions for where in the process something was detected (free text is allowed). */
-export const PROCESS_POINTS = ['Specification', 'Implementation', 'Verification', 'Review', 'Code review', 'QA', 'Release', 'Production'];
+export const PROCESS_POINTS = ['Specification', 'Implementation', 'Verification', 'Review', 'Code review', 'Staging', 'QA', 'Release', 'Production'];
 
 const SOURCE_FOR_SCOPE: Record<string, string> = { user: 'userSettings', project: 'projectSettings', local: 'localSettings', managed: 'policySettings', plugin: 'pluginHook' };
 

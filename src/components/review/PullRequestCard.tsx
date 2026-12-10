@@ -5,9 +5,9 @@
 import { ExternalLink, GitPullRequestArrow, LoaderCircle, RefreshCw, Sparkles } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { BoardResult } from '../../../shared/board';
-import type { WorkChanges, WorkItem, WorkItemListed } from '../../../shared/work';
+import { withTicketLink, type WorkChanges, type WorkItem, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
-import { followToMonitor, moveWork, reportBoard, toast, upsertWorkItem, useStore } from '../../lib/store';
+import { followToPrs, moveWork, reportBoard, toast, upsertWorkItem, useStore } from '../../lib/store';
 import { Markdown } from '../Markdown';
 import { ReviewersField } from './ReviewersField';
 import { COMMIT_MESSAGE } from './UncommittedFiles';
@@ -108,7 +108,7 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
       });
       upsertWorkItem(r.item);
       localStorage.removeItem(DRAFT_KEY(item.id));
-      followToMonitor(item.id);
+      followToPrs(item.id);
       const openPr = () => void window.open(r.url, '_blank', 'noopener,noreferrer');
       if (!r.reviewError) {
         openPr();
@@ -132,6 +132,8 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
   if (!defaults.exists) return null;
   // What it stopped on is done once the change has no uncommitted files.
   const committed = blocked?.code === 'uncommitted' && changes?.git.uncommitted.length === 0;
+  // The description as it will be posted: the ticket's link first.
+  const posted = withTicketLink(draft.body, item.ticket);
   return (
     <section className="card">
       <div className="card-head">
@@ -175,10 +177,11 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
         </button>
       </div>
       {preview ? (
-        <div className="pr-preview">{draft.body.trim() ? <Markdown text={draft.body} /> : <p className="small">Nothing yet.</p>}</div>
+        <div className="pr-preview">{posted.trim() ? <Markdown text={posted} /> : <p className="small">Nothing yet.</p>}</div>
       ) : (
         <textarea className="field mono" rows={9} value={draft.body} onChange={(e) => setDraft({ body: e.target.value })} placeholder={defaults.template ? `Markdown. The repository’s template is ${defaults.template}.` : 'Markdown'} aria-label="Description" />
       )}
+      {item.ticket ? <p className="card-note">A link to {item.ticket.identifier} goes at the top.</p> : null}
       {draft.draftedByClaude ? (
         <p className="card-note">Drafted by Claude: edit before creating.</p>
       ) : null}

@@ -84,8 +84,8 @@ Please:
 ${GROUND_RULES}`);
 }
 
-/** Where in the line an observation about a piece of work was raised: in Review, or on its pull request (Monitor). */
-export type WorkStage = 'review' | 'pull-request';
+/** Where in the line an observation about a piece of work was raised: in Review, on its pull request (PRs), or once deployed (Monitor). */
+export type WorkStage = 'review' | 'pull-request' | 'deployed';
 
 const STAGE: Record<WorkStage, { heading: string; ask: string }> = {
   review: {
@@ -95,6 +95,10 @@ const STAGE: Record<WorkStage, { heading: string; ask: string }> = {
   'pull-request': {
     heading: 'The work it was raised on, from the ticket to Review; the review comments are the evidence above',
     ask: 'This was raised in review on the pull request, after the work had passed Review. Treat each comment as a possible miss earlier in the line. For each, say where it should most likely have been caught: the ticket or its refinement, the work session\'s instructions or skills, a check in Review (which one, or a missing one), or my own review. Say whether you think the comment is right, and if not, why. Then name the smallest change to the production system (CLAUDE.md, rules, skills, check skills, ticket template) that would have caught it earlier, and how we would know it helped. The comments are clipped; read them in full on GitHub if you need to (reading only).',
+  },
+  deployed: {
+    heading: 'The work the issue may have come from, from the ticket to its merge; the link is inferred from releases',
+    ask: 'This surfaced in staging or production (Sentry) after code was merged and deployed. Any link from the Sentry issue to a piece of work is inferred from releases (the work shipped in the release where the issue first appeared), not proven: first say whether the evidence supports it. If it does, say where it should most likely have been caught: the ticket or its refinement, the work session\'s instructions or skills, a check in Review (which one, or a missing one), the pull request\'s review, or staging before production. If it reached production first, say why staging did not show it (traffic, data, configuration, sampling). If no work is linked, look at the pattern: what kind of code produces this, and what in the line lets it through. If you can read Sentry, read the issue and its events (reading only: do not resolve, assign or comment). Then name the smallest change to the production system (CLAUDE.md, rules, skills, check skills, the ticket template, staging checks) that would have caught it earlier, and how we would know it helped.',
   },
 };
 
@@ -116,7 +120,7 @@ ${files.length ? `\nFiles I attached to this message as evidence (logs, exports,
 ${sessionContext ? `\nContext from the session where it was observed:\n${sessionContext}` : ''}
 ${workContext ? `\n${s.heading}:\n${workContext}` : ''}
 ${artifacts.length ? `\nProduction artifacts possibly involved:\n${artifacts.map(describe).join('\n')}` : ''}`;
-  const ask = `${workContext ? `${s.ask}\n\n` : ''}Please investigate:
+  const ask = `${workContext || stage === 'deployed' ? `${s.ask}\n\n` : ''}Please investigate:
 1. What actually happened, based on evidence you can find (files, configuration, history). Separate observed facts from hypotheses.
 2. Where the issue may have originated, which can differ from where it was detected. Consider: unclear product intent, incomplete specifications, missing knowledge, incorrect or insufficient instructions, inadequate procedures (skills), missing constraints, missing verification, ineffective tooling, human procedures, or an interaction between several of these.
 3. Whether a change to the production system is warranted at all, or whether this was an isolated occurrence.

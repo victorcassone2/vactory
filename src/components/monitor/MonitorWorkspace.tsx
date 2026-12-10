@@ -1,833 +1,480 @@
 /**
- * PRs (called Monitor until 2026-12-09; the code kept that name): the phase after the pull request. Its index
- * page has two tabs. Mine lists the open pull requests of Vactory's work, with what reviewers and checks say.
- * Opened, one shows its conversation comments, reviews and review threads, as GitHub returned them
- * (Observed · GitHub; Vactory keeps no copy), read when PRs opens, on Refresh and every 5 minutes. The
- * person chooses comments and hands them, with their own notes, to a session for this step (Address), or
- * learns from them (Learn from these). Vactory posts no comments or reviews; Push, Mark ready for review
- * and Merge are its outward actions, each on the person's click. Open PRs lists every open pull request in
- * the repository, whoever opened it; one that is not Vactory's work opens read-only.
+ * Monitor (docs/plans/monitor.md): what staging and production report. Sentry is the first source. Its
+ * index has a tab per kind of issue (Errors, Performance), filters, and Factory health: how the factory's
+ * own work did once it shipped. An issue opens on its own page (MonitorIssue). What Sentry returned is
+ * Observed and kept only in the page; what releases and git suggest is Inferred.
  */
-import { Flag, GitMerge, GitPullRequest, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
+import { LoaderCircle, RefreshCw, Settings } from 'lucide-react';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { canCommit, isBotSummary, isMerged, isNewComment, newestFirst, PHASE_LABEL, reviewStatus, type CommentUse, type OpenPr, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
-import { api, ApiError } from '../../lib/api';
+import { ENV_LABEL, ERROR_LEVELS, issueKind, MONITOR_ENVS, MONITOR_PERIODS, MONITOR_SORTS, MONITOR_STATUSES, MONITOR_TABS, MONITOR_VIEWS, type MonitorEnv, type MonitorHealth, type MonitorLink, type SentryIssue, type SentryLevel } from '../../../shared/monitor';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
-import { newTicket } from '../../lib/newTicket';
-import { addressComments, type AppState, hiddenAuthors, resolveThread, learnFromComments, loadMonitor, loadOpenPr, loadOpenPrs, loadWork, markMonitorSeen, newComments, openPrsHref, pollMonitor, mergedHref, setAuthorHidden, setShowMerged, showList, showPrsTab, toast, useStore } from '../../lib/store';
-import { SessionLine } from '../SessionLine';
-import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexMore, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
-import { UncommittedFiles } from '../review/UncommittedFiles';
-import { TicketButton } from '../tickets/TicketPopup';
-import { WorkTicketStatus } from '../TicketStatus';
-import type { DraftComment, PrReview } from '../../../shared/prReview';
-import { Discussion } from './Discussion';
-import { MergeCard, MergedCard } from './MergeCard';
-import { FilesChanged, PrChecks, usePrReview, YourReview } from './ReviewOthers';
+import { isFresh, learnFromIssues, loadHealth, loadIssues, loadMonitor, markMonitorSeen, setFilters, showMonitorTab } from '../../lib/monitor';
+import { monitorHref, openInPrs, toast, useStore } from '../../lib/store';
+import { IndexGroup, IndexLoading, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
+import { MonitorIssue } from './MonitorIssue';
+import { MonitorSetup } from './MonitorSetup';
 
-/** Where a pull request's review stands (shared/work.ts reviewStatus): approved by whom, changes requested by whom, or who it waits on. */
-export function ReviewState({ pr, tag = false }: { pr: Parameters<typeof reviewStatus>[0]; tag?: boolean }) {
-  const s = reviewStatus(pr);
-  if (!s) return null;
-  return tag ? (
-    <span className={`tag ${s.tone}`} title={s.title}>
-      {s.label}
-    </span>
-  ) : (
-    <span className={s.tone ? `ov-${s.tone}` : ''} title={s.title}>
-      {s.label}
-    </span>
-  );
-}
 export function MonitorWorkspace() {
   useClock();
-  const items = useStore((s) => s.work.items);
-  const selected = useStore((s) => s.work.selected);
-  const opening = useStore((s) => !!s.work.selected && !s.work.loaded && !s.work.error);
-  const item = items.find((i) => i.id === selected && i.pr?.url);
-  const tab = useStore((s) => s.work.prsTab);
-  const openNumber = useStore((s) => s.work.openNumber);
-
+  const settings = useStore((s) => s.monitor.settings);
+  const selected = useStore((s) => s.monitor.selected);
+  const [editing, setEditing] = useState(false);
+  // What was new when Monitor opened stays marked for this visit; opening it is looking (S-D5).
+  const [seenBefore, setSeenBefore] = useState<string | null | undefined>(undefined);
   useEffect(() => {
-    void loadWork();
-  }, []);
+    if (settings === undefined) void loadMonitor();
+  }, [settings]);
+  useEffect(() => {
+    if (settings && seenBefore === undefined) void markMonitorSeen().then(setSeenBefore);
+  }, [settings, seenBefore]);
 
-  const list = useMonitorList();
-  const mergedPage = useStore((s) => s.work.mergedPage);
-  if (tab === 'open') return <OpenPrs number={openNumber} />;
-  if (mergedPage && !item) return <MergedPage page={mergedPage} merged={list.merged} />;
-  if (!item) return opening ? <IndexOpening /> : <MonitorIndex list={list} />;
-  return (
-    <div className="layout page" style={{ '--inspector-width': '340px' } as CSSProperties}>
-      <MonitorScreen key={item.id} item={item} bar={<DetailBar list="monitor" ids={list.shown.map((i) => i.id)} id={item.id} />} />
-    </div>
-  );
+  if (settings === undefined) return <IndexOpening />;
+  if (!settings || editing) return <MonitorSetup current={settings} onDone={() => setEditing(false)} />;
+  if (selected)
+    return (
+      <div className="layout page" style={{ '--inspector-width': '340px' } as CSSProperties}>
+        <MonitorIssue key={selected} id={selected} />
+      </div>
+    );
+  return <MonitorIndex seenBefore={seenBefore ?? null} onSettings={() => setEditing(true)} />;
 }
 
 // ------------------------------------------------------------------ the index
 
-/** Merged pull requests shown in Monitor's list when asked for; the rest are on pages of their own. */
-const LATEST = 10;
-const PAGE = 25;
-const mergedAt = (i: WorkItemListed) => i.history.at(-1)?.at ?? i.updatedAt;
+const COLUMNS = { pick: '', level: 'Level', title: 'Issue', envs: 'Where', events: 'Events', links: 'Linked', time: 'Last seen', first: 'First seen' };
+const PERF_COLUMNS = { ...COLUMNS, level: 'Kind' };
 
-function useMonitorList() {
-  const items = useStore((s) => s.work.items);
-  const showMerged = useStore((s) => s.work.showMerged);
-  const open = items.filter((i) => i.phase === 'pr' && i.pr?.url);
-  // The most recently merged first.
-  const merged = items.filter(isMerged).sort((a, b) => mergedAt(b).localeCompare(mergedAt(a)));
-  const latest = merged.slice(0, LATEST);
-  return { open, merged, latest, showMerged, shown: showMerged ? [...open, ...latest] : open };
+const lastSeen = (i: SentryIssue) => Math.max(...Object.values(i.envs).map((e) => Date.parse(e.lastSeen) || 0));
+const firstSeen = (i: SentryIssue) => Math.min(...Object.values(i.envs).map((e) => Date.parse(e.firstSeen) || Infinity));
+
+function MonitorIndex({ seenBefore, onSettings }: { seenBefore: string | null; onSettings: () => void }) {
+  const tab = useStore((s) => s.monitor.tab);
+  return tab === 'health' ? <HealthPage onSettings={onSettings} /> : <IssueList tab={tab} seenBefore={seenBefore} onSettings={onSettings} />;
 }
 
-const COLUMNS = { id: 'Number', title: 'Pull request', ticket: 'Ticket', review: 'Review', checks: 'Checks', comments: 'Comments', time: 'Opened' };
-
-/** Every merged pull request, the most recent first, a page at a time. */
-function MergedPage({ page, merged }: { page: number; merged: WorkItemListed[] }) {
-  const pages = Math.max(1, Math.ceil(merged.length / PAGE));
-  const at = Math.min(page, pages);
-  const from = (at - 1) * PAGE;
-  const list = merged.slice(from, from + PAGE);
-  const newer = useStore((s) => mergedHref(s, at - 1));
-  const older = useStore((s) => mergedHref(s, at + 1));
-  return (
-    <IndexPage list="monitor" title="Merged" lead="Pull requests merged in this project, the most recent first">
-      {list.length ? (
-        <>
-          <IndexGroup name="Merged" columns={MERGED_COLUMNS}>
-            {list.map((i) => (
-              <PrRow key={i.id} item={i} into />
-            ))}
-          </IndexGroup>
-          {pages > 1 ? (
-            <nav className="index-pages" aria-label="Pages">
-              {at > 1 ? <a href={newer}>‹ Newer</a> : <span />}
-              <span className="small">
-                {from + 1}–{from + list.length} of {merged.length}
-              </span>
-              {at < pages ? <a href={older}>Older ›</a> : <span />}
-            </nav>
-          ) : null}
-        </>
-      ) : (
-        <IndexEmpty icon={GitPullRequest} title="Nothing merged yet">
-          <p>Pull requests merged from PRs, or on GitHub, show up here.</p>
-        </IndexEmpty>
-      )}
-    </IndexPage>
-  );
-}
-
-const MERGED_COLUMNS = { id: 'Number', title: 'Pull request', ticket: 'Ticket', review: 'Into', checks: '', comments: '', time: 'Merged' };
-
-function MonitorIndex({ list: { open, merged, latest, showMerged } }: { list: ReturnType<typeof useMonitorList> }) {
-  const seeAll = useStore((s) => mergedHref(s));
-  const loaded = useStore((s) => s.work.loaded);
-  const error = useStore((s) => s.work.error);
-  const [reading, setReading] = useState(false);
-  const refresh = async () => {
-    setReading(true);
-    await Promise.all([loadWork(), pollMonitor()]);
-    setReading(false);
-  };
-  return (
-    <IndexPage
-      list="monitor"
-      lead="Open pull requests of your work here, and what their reviewers and checks say"
-      filters={<PrsTabs />}
-      actions={
-        open.length ? (
-          <button className="icon-button" title="Read the pull requests from GitHub again" aria-label="Refresh the list" disabled={reading} onClick={() => void refresh()}>
-            <RefreshCw size={14} className={reading ? 'spin' : ''} />
-          </button>
-        ) : null
-      }
-    >
-      {error ? <p className="form-error">{error}</p> : null}
-      {!loaded ? (
-        error ? null : <IndexLoading />
-      ) : (
-        <>
-          {open.length ? (
-            <IndexGroup name="Open" columns={COLUMNS}>
-              {open.map((i) => (
-                <PrRow key={i.id} item={i} />
-              ))}
-            </IndexGroup>
-          ) : (
-            <IndexEmpty icon={GitPullRequest} title="No open pull requests">
-              <p>Create one from Review. Its review comments then show up here, from people and from bots: address them in a session, learn from them, and merge when it is ready.</p>
-              <button className="secondary bordered" onClick={() => showList('review')}>
-                Open Review
-              </button>
-            </IndexEmpty>
-          )}
-          {/* Out of sight until asked for, and again the next time PRs is chosen. */}
-          {merged.length ? (
-            <section className="index-group" aria-label="Merged">
-              <IndexMore name="Merged" open={showMerged} toggle={() => setShowMerged(!showMerged)} />
-              {showMerged ? (
-                <div className="index-card">
-                  {latest.map((i) => (
-                    <PrRow key={i.id} item={i} />
-                  ))}
-                </div>
-              ) : null}
-              {showMerged && merged.length > latest.length ? (
-                <a className="link-button index-see-all" href={seeAll}>
-                  See all merged pull requests →
-                </a>
-              ) : null}
-            </section>
-          ) : null}
-        </>
-      )}
-    </IndexPage>
-  );
-}
-
-/** `into`: among merged ones only, where the outcome would say the same each time; the branch it went into instead. */
-function PrRow({ item, into = false }: { item: WorkItemListed; into?: boolean }) {
-  const activity = useStore((s) => s.monitor.activity[item.id]);
-  const error = useStore((s) => s.monitor.errors[item.id]);
-  const fresh = useStore((s) => (item.phase === 'pr' ? newComments(s, item).length : 0));
-  const title = item.title || 'Untitled work';
-  // When it was opened; for a merged one, when that was. A pull request can go back to Review and return.
-  const at = item.history.findLast((h) => h.phase === item.phase)?.at ?? item.updatedAt;
-  return (
-    <IndexRow list="monitor" id={item.id} title={title}>
-      <span className="c-id">{item.pr?.number ? `#${item.pr.number}` : null}</span>
-      <span className="c-title">
-        {fresh ? <i className="status-dot blue" role="img" aria-label="New comments since you last looked" /> : null}
-        <b>{title}</b>
-        {activity?.unpushed && item.phase === 'pr' ? <span className="index-chip amber">{activity.unpushed} not pushed</span> : null}
-      </span>
-      <span className="c-ticket">{item.ticket?.identifier}</span>
-      {item.phase === 'done' ? (
-        <span className="c-outcome">{into ? item.pr?.base : 'Merged'}</span>
-      ) : !activity ? (
-        <span className="c-outcome">{error ? 'Could not read it from GitHub' : 'Reading from GitHub…'}</span>
-      ) : (
-        <>
-          <span className="c-review">
-            <Decision pr={activity.pr} />
-          </span>
-          <span className="c-checks">
-            <CheckSummary checks={activity.merge.checks} />
-          </span>
-          <span className="c-comments">
-            {activity.comments.length || null}
-            {fresh ? <span className="ov-blue">{fresh} new</span> : null}
-          </span>
-        </>
-      )}
-      <span className="c-time">{relativeTime(Date.parse(at))}</span>
-    </IndexRow>
-  );
-}
-
-function Decision({ pr }: { pr: PrActivity['pr'] }) {
-  if (pr.isDraft) return <>Draft</>;
-  return <ReviewState pr={pr} />;
-}
-
-/** The worst of the checks on the latest commit: what failed, else what still runs, else that they passed. */
-function CheckSummary({ checks }: { checks: PrCheck[] }) {
-  const n = (state: PrCheck['state']) => checks.filter((c) => c.state === state).length;
-  if (n('failed')) return <span className="ov-red">✗ {n('failed')} failed</span>;
-  if (n('running')) return <span>○ {n('running')} running</span>;
-  return n('passed') ? <span className="ov-green">✓ Passed</span> : null;
-}
-
-// ------------------------------------------------------------------ one pull request
-
-/** The checkout's state now (uncommitted files, with what Commit needs), read again when a session's turn ends, the pull request is read, or on request. */
-function useWorkGit(item: WorkItemListed) {
-  const projectId = useStore((s) => s.projectId);
-  const turns = useStore((s) => item.sessions.map((x) => s.statuses[x.sessionId]?.turnEndedAt ?? '').join('|'));
-  const readAt = useStore((s) => s.monitor.activity[item.id]?.readAt);
-  const [git, setGit] = useState<WorkGitSummary | null>(null);
-  const [n, setN] = useState(0);
-  useEffect(() => {
-    let alive = true;
-    void api<{ git: WorkGitSummary }>(`/projects/${projectId}/work/${item.id}?tree=1`).then((r) => alive && setGit(r.git), () => {});
-    return () => {
-      alive = false;
-    };
-  }, [projectId, item.id, turns, readAt, n]);
-  return [git, () => setN((x) => x + 1)] as const;
-}
-
-function MonitorScreen({ item, bar }: { item: WorkItemListed; bar: ReactNode }) {
-  const activity = useStore((s) => s.monitor.activity[item.id]);
-  const error = useStore((s) => s.monitor.errors[item.id]);
-  const turns = useStore((s) => item.sessions.map((x) => s.statuses[x.sessionId]?.turnEndedAt ?? '').join('|'));
-  // What was new when the person opened the pull request stays marked while they look at it.
-  const [seenBefore] = useState(item.monitor?.seenAt);
-  const [chosen, setChosen] = useState<string[]>([]);
-
-  // Read on opening, and again when a session's turn ends (commits change what is unpushed; GitHub is asked at most once a minute).
-  useEffect(() => {
-    void loadMonitor(item.id);
-  }, [item.id, turns]);
-  // Each read the person sees makes its comments no longer new.
-  useEffect(() => {
-    if (activity && document.visibilityState === 'visible') void markMonitorSeen(item.id).catch(() => {});
-  }, [activity?.readAt]);
-
+/** Settings and Refresh, at the top right of each of Monitor's tabs. */
+function Actions({ refresh, onSettings }: { refresh: () => Promise<unknown>; onSettings: () => void }) {
+  const [refreshing, setRefreshing] = useState(false);
   return (
     <>
-      <main className="main">
-        {bar}
-        <MonitorMain item={item} activity={activity} error={error} seenBefore={seenBefore} chosen={chosen} setChosen={setChosen} />
-      </main>
-      <MonitorPanel item={item} activity={activity} chosen={chosen} setChosen={setChosen} />
+      <button
+        className="icon-button"
+        disabled={refreshing}
+        title="Read Sentry again"
+        aria-label="Refresh"
+        onClick={() => {
+          setRefreshing(true);
+          void refresh().finally(() => setRefreshing(false));
+        }}
+      >
+        <RefreshCw size={14} className={refreshing ? 'spin' : ''} />
+      </button>
+      <button className="icon-button" title="Where Monitor reads Sentry" aria-label="Monitor settings" onClick={onSettings}>
+        <Settings size={14} />
+      </button>
     </>
   );
 }
 
-function MonitorMain({ item, activity, error, seenBefore, chosen, setChosen }: { item: WorkItemListed; activity?: PrActivity; error?: string; seenBefore?: string; chosen: string[]; setChosen: (ids: string[]) => void }) {
-  const hidden = useStore(hiddenAuthors);
-  const [refreshing, setRefreshing] = useState(false);
-  const pr = item.pr!;
-  const number = activity?.pr.number ?? pr.number;
-  const state = activity?.pr.state ?? pr.state ?? 'open';
+/** Factory health, a tab of its own: worked out only when it is opened, for the period chosen here (S-D11). */
+function HealthPage({ onSettings }: { onSettings: () => void }) {
+  const period = useStore((s) => s.monitor.filters.period);
+  useEffect(() => {
+    void loadHealth();
+  }, [period]);
+  return (
+    <IndexPage
+      list="monitor"
+      lead={MONITOR_VIEWS.find((v) => v.id === 'health')!.lead}
+      filters={
+        <>
+          <MonitorTabs />
+          <select className="mini-select" value={period} aria-label="Period" onChange={(e) => setFilters({ period: e.target.value as typeof period })}>
+            {MONITOR_PERIODS.map((p) => (
+              <option key={p} value={p}>
+                Last {p.replace('h', ' hours').replace('d', ' days')}
+              </option>
+            ))}
+          </select>
+        </>
+      }
+      actions={<Actions refresh={() => loadHealth(true)} onSettings={onSettings} />}
+    >
+      <Health />
+    </IndexPage>
+  );
+}
 
-  async function refresh() {
-    setRefreshing(true);
-    await loadMonitor(item.id, true).catch((e: Error) => toast(e.message, 'error'));
-    setRefreshing(false);
-  }
+function IssueList({ tab, seenBefore, onSettings }: { tab: 'errors' | 'performance'; seenBefore: string | null; onSettings: () => void }) {
+  const list = useStore((s) => s.monitor.list);
+  const loading = useStore((s) => s.monitor.loading);
+  const error = useStore((s) => s.monitor.listError);
+  const links = useStore((s) => s.monitor.links);
+  const [onlyNew, setOnlyNew] = useState(false);
+  const [onlyLinked, setOnlyLinked] = useState(false);
+  const [chosen, setChosen] = useState<string[]>([]);
 
-  const { shown, unresolved } = commentGroups(activity?.comments ?? [], hidden);
-  const isNewMessage = (m: { you: boolean; createdAt: string }) => !m.you && (!seenBefore || Date.parse(m.createdAt) > Date.parse(seenBefore));
-  const add = (ids: string[]) => setChosen([...new Set([...chosen, ...ids])]);
-  const unresolvedIds = unresolved.map((c) => c.id);
-  const newIds = shown.filter((c) => isNewComment(c, seenBefore)).map((c) => c.id);
+  useEffect(() => {
+    void loadIssues();
+    setChosen([]);
+  }, [tab]);
+
+  const linked = new Set(links.map((l) => l.ref));
+  const rows = (list?.issues ?? []).filter((i) => (!onlyNew || isFresh(i, seenBefore)) && (!onlyLinked || linked.has(i.id)));
+  const lead = MONITOR_TABS.find((t) => t.id === tab)!.lead;
 
   return (
-    <div className="system-scroll">
-      <article className="system-inner review-view monitor-view">
-        <div className="eyebrow muted ticket-eyebrow">
-          <span>
-            {item.phase === 'pr' ? 'Pull request' : `${PHASE_LABEL[item.phase]} · pull request`} #{number}
-          </span>
-          <span className="review-branches eyebrow-branches">
-            <code>{pr.branch}</code> → <code>{pr.base}</code>
-          </span>
-          <span className="spacer" />
-          <button className="icon-button" disabled={refreshing} title="Read the pull request from GitHub again" aria-label="Refresh" onClick={() => void refresh()}>
-            <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
-          </button>
-        </div>
-        <h1 className="ticket-title">{item.title || 'Untitled work'}</h1>
-        <div className="review-meta">
-          {item.ticket ? <TicketButton ticket={item.ticket} /> : null}
-          <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
-          <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : activity?.pr.isDraft ? 'Draft' : 'Open'}</span>
-          {activity && state === 'open' && !activity.pr.isDraft ? <ReviewState pr={activity.pr} tag /> : null}
-          <a className="link" href={pr.url} target="_blank" rel="noopener noreferrer">
-            On GitHub ↗
+    <IndexPage
+      list="monitor"
+      table={tab === 'performance' ? 'monitor performance' : 'monitor'}
+      lead={`${lead}, in staging and production`}
+      filters={
+        <>
+          <MonitorTabs />
+          <FilterBar onlyNew={onlyNew} setOnlyNew={setOnlyNew} onlyLinked={onlyLinked} setOnlyLinked={setOnlyLinked} />
+        </>
+      }
+      actions={<Actions refresh={() => loadIssues(true)} onSettings={onSettings} />}
+    >
+      {chosen.length ? <LearnBar chosen={chosen} clear={() => setChosen([])} /> : null}
+      {error ? <p className="form-error index-note">{error}</p> : null}
+      {!list && loading ? (
+        <IndexLoading />
+      ) : rows.length ? (
+        <IndexGroup name={tab === 'errors' ? 'Errors' : 'Performance'} columns={tab === 'performance' ? PERF_COLUMNS : COLUMNS}>
+          {rows.map((i) => (
+            <IssueRow key={i.id} issue={i} fresh={isFresh(i, seenBefore)} links={links.filter((l) => l.ref === i.id)} chosen={chosen.includes(i.id)} toggle={() => setChosen((c) => (c.includes(i.id) ? c.filter((x) => x !== i.id) : [...c, i.id]))} />
+          ))}
+        </IndexGroup>
+      ) : list ? (
+        <p className="index-note">{tab === 'errors' ? 'No errors' : 'No performance issues'} for these filters in the environments Monitor reads.</p>
+      ) : null}
+      {list ? (
+        <p className="index-note">
+          Observed · Sentry, read {relativeTime(Date.parse(list.readAt))}.{' '}
+          {list.truncated ? 'Sentry has more than the first 100 in an environment. ' : ''}
+          <a href={list.sentryUrl} target="_blank" rel="noopener noreferrer">
+            Open this search in Sentry ↗
           </a>
-        </div>
+        </p>
+      ) : null}
+    </IndexPage>
+  );
+}
 
-        {error ? <p className="form-error">{error}</p> : null}
-        {!activity && !error ? <LoaderCircle size={16} className="spin" /> : null}
-        {activity?.truncated ? (
-          <p className="notice">
-            GitHub has more than Vactory read (the first 100 of each kind).{' '}
-            <a href={pr.url} target="_blank" rel="noopener noreferrer">
-              See them all on GitHub
-            </a>
-            .
-          </p>
-        ) : null}
-
-        {activity ? (
-          <div className="monitor-toolbar">
-            <span className="small">{chosen.length ? `${chosen.length} chosen` : 'Choose comments for Claude'}</span>
-            <button className="link" disabled={!unresolvedIds.length} onClick={() => add(unresolvedIds)}>
-              Select unresolved
-            </button>
-            <button className="link" disabled={!newIds.length} onClick={() => add(newIds)} title="Comments since you last looked">
-              Select new
-            </button>
-            {chosen.length ? (
-              <button className="link" onClick={() => setChosen([])}>
-                Clear
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {activity ? <PrComments comments={activity.comments} isNew={isNewMessage} used={item.monitor?.used} chosen={chosen} setChosen={setChosen} onResolve={item.phase === 'pr' ? (c, resolved) => resolveThread(item.id, c.id, resolved) : undefined} /> : null}
-      </article>
+function MonitorTabs() {
+  const tab = useStore((s) => s.monitor.tab);
+  return (
+    <div className="mini-tabs" role="tablist" aria-label="What Monitor shows">
+      {MONITOR_VIEWS.map((t) => (
+        <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? 'active' : ''} title={t.lead} onClick={() => tab !== t.id && showMonitorTab(t.id)}>
+          {t.label}
+        </button>
+      ))}
     </div>
   );
 }
 
-/** The comments shown, from authors not hidden: the discussion in its groups first, what bots say about the whole pull request last. */
-function commentGroups(comments: PrComment[], hidden: string[]) {
-  const shown = newestFirst(comments.filter((c) => !hidden.includes(c.author)));
-  const said = shown.filter((c) => !isBotSummary(c));
-  const unresolved = said.filter((c) => c.thread && !c.thread.resolved);
-  const groups: { label: string; list: PrComment[]; folded?: true }[] = [
-    { label: 'Unresolved', list: unresolved },
-    { label: 'Comments', list: said.filter((c) => !c.thread) },
-    { label: 'Resolved', list: said.filter((c) => c.thread?.resolved), folded: true },
-  ];
-  return { shown, unresolved, groups, summaries: shown.filter(isBotSummary) };
+const LEVEL_LABEL: Record<SentryLevel, string> = { fatal: 'Fatal', error: 'Error', warning: 'Warning', info: 'Info', debug: 'Debug' };
+
+function FilterBar({ onlyNew, setOnlyNew, onlyLinked, setOnlyLinked }: { onlyNew: boolean; setOnlyNew: (v: boolean) => void; onlyLinked: boolean; setOnlyLinked: (v: boolean) => void }) {
+  const tab = useStore((s) => s.monitor.tab);
+  const f = useStore((s) => s.monitor.filters);
+  const settings = useStore((s) => s.monitor.settings);
+  const [q, setQ] = useState(f.q);
+  const toggleLevel = (l: SentryLevel) => setFilters({ levels: f.levels.includes(l) ? f.levels.filter((x) => x !== l) : [...f.levels, l] });
+  return (
+    <div className="monitor-filters">
+      <select className="mini-select" value={f.env} aria-label="Environment" onChange={(e) => setFilters({ env: e.target.value as typeof f.env })}>
+        <option value="both">Staging and production</option>
+        {MONITOR_ENVS.filter((e) => settings?.environments[e].length).map((e) => (
+          <option key={e} value={e}>
+            {ENV_LABEL[e]}
+          </option>
+        ))}
+      </select>
+      {tab === 'errors' ? (
+        <span className="monitor-levels" role="group" aria-label="Levels">
+          {ERROR_LEVELS.map((l) => (
+            <button key={l} className={`chip ${f.levels.includes(l) ? 'on' : ''}`} aria-pressed={f.levels.includes(l)} onClick={() => toggleLevel(l)}>
+              {LEVEL_LABEL[l]}
+            </button>
+          ))}
+        </span>
+      ) : null}
+      <select className="mini-select" value={f.status} aria-label="Status" onChange={(e) => setFilters({ status: e.target.value as typeof f.status })}>
+        {MONITOR_STATUSES.map((s) => (
+          <option key={s.id} value={s.id}>
+            {s.label}
+          </option>
+        ))}
+      </select>
+      <select className="mini-select" value={f.period} aria-label="Period" onChange={(e) => setFilters({ period: e.target.value as typeof f.period })}>
+        {MONITOR_PERIODS.map((p) => (
+          <option key={p} value={p}>
+            Last {p.replace('h', ' hours').replace('d', ' days')}
+          </option>
+        ))}
+      </select>
+      <select className="mini-select" value={f.sort} aria-label="Sort" onChange={(e) => setFilters({ sort: e.target.value as typeof f.sort })}>
+        {MONITOR_SORTS.map((s) => (
+          <option key={s.id} value={s.id}>
+            By {s.label.toLowerCase()}
+          </option>
+        ))}
+      </select>
+      <input
+        className="mini-select monitor-search"
+        value={q}
+        placeholder="Sentry search, then Return"
+        aria-label="Sentry search"
+        onChange={(e) => setQ(e.target.value)}
+        onKeyDown={(e) => e.key === 'Enter' && setFilters({ q })}
+        onBlur={() => q !== f.q && setFilters({ q })}
+      />
+      <label className="check-line">
+        <input type="checkbox" checked={onlyNew} onChange={(e) => setOnlyNew(e.target.checked)} /> New since I looked
+      </label>
+      <label className="check-line">
+        <input type="checkbox" checked={onlyLinked} onChange={(e) => setOnlyLinked(e.target.checked)} /> Linked
+      </label>
+    </div>
+  );
 }
 
-/**
- * A pull request's comments as discussions, in their groups; bots' summaries folded; and whose are hidden. With
- * `setChosen` (the pull request of a piece of work), each can be chosen for Claude.
- */
-function PrComments({ comments, isNew, used, chosen = [], setChosen, onResolve }: { comments: PrComment[]; isNew: (m: PrCommentReply) => boolean; used?: CommentUse[]; chosen?: string[]; setChosen?: (ids: string[]) => void; onResolve?: (c: PrComment, resolved: boolean) => Promise<void> }) {
-  const hidden = useStore(hiddenAuthors);
-  const [summariesShown, setSummariesShown] = useState(false);
-  const { shown, groups, summaries } = commentGroups(comments, hidden);
-  const hiddenCounts = hidden.map((a) => [a, comments.filter((c) => c.author === a).length] as const).filter(([, n]) => n > 0);
-  const card = (c: PrComment, folded = false) => (
-    <Discussion key={c.id} c={c} used={used} isNew={isNew} startFolded={folded} checked={chosen.includes(c.id)} onCheck={setChosen && ((on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id)))} onResolve={c.thread && onResolve ? (resolved) => onResolve(c, resolved) : undefined} />
-  );
+const LEVEL_TONE: Partial<Record<SentryLevel, string>> = { fatal: 'red', error: 'red', warning: 'amber' };
+
+/** Where it was seen in the period, as Sentry counted it: Staging 5 · Production 2, or (`counts={false}`) the environments alone. */
+export function EnvCounts({ issue, counts = true }: { issue: SentryIssue; counts?: boolean }) {
   return (
     <>
-      {!shown.length ? <p className="small">No comments{hiddenCounts.length ? ' from authors you have not hidden' : ''} yet.</p> : null}
-      {groups.map((g) =>
-        g.list.length ? (
-          <section key={g.label} className="discussion-group" aria-label={g.label}>
-            <h2 className="index-group-head">{g.label}</h2>
-            {g.list.map((c) => card(c, g.folded))}
-          </section>
-        ) : null,
-      )}
-      {summaries.length ? (
-        <section className="discussion-group" aria-label="Summaries from bots">
-          <IndexMore name="Summaries from bots" open={summariesShown} toggle={() => setSummariesShown(!summariesShown)} title="What review bots and integrations say about the whole pull request" />
-          {summariesShown ? summaries.map((c) => card(c, true)) : null}
-        </section>
-      ) : null}
-      {hiddenCounts.length ? (
-        <p className="notice">
-          Hidden:{' '}
-          {hiddenCounts.map(([a, n], i) => (
-            <span key={a}>
-              {i ? ', ' : ''}
-              {a} ({n}){' '}
-              <button className="link" onClick={() => void setAuthorHidden(a, false).catch((e: Error) => toast(e.message, 'error'))}>
-                Show
-              </button>
-            </span>
-          ))}
-        </p>
-      ) : null}
+      {MONITOR_ENVS.filter((e) => issue.envs[e]).map((e) => (
+        <span key={e} className={`index-chip env-${e}`} title={`${ENV_LABEL[e]}: ${issue.envs[e]!.count} events`}>
+          {ENV_LABEL[e]}
+          {counts ? ` ${issue.envs[e]!.count}` : ''}
+        </span>
+      ))}
     </>
   );
 }
 
-// ------------------------------------------------------------------ what the person does with the comments
+/** Each environment's count, on the line of its chip in Where. */
+function EventCounts({ issue }: { issue: SentryIssue }) {
+  return (
+    <>
+      {MONITOR_ENVS.filter((e) => issue.envs[e]).map((e) => (
+        <span key={e} title={`${ENV_LABEL[e]}: ${issue.envs[e]!.count} events in the period`}>
+          {issue.envs[e]!.count.toLocaleString()}
+        </span>
+      ))}
+    </>
+  );
+}
 
-function MonitorPanel({ item, activity, chosen, setChosen }: { item: WorkItemListed; activity?: PrActivity; chosen: string[]; setChosen: (ids: string[]) => void }) {
+/** Recorded links, by what they are: a ticket's key, Work, Learned. */
+export function linkLabels(links: MonitorLink[]): string[] {
+  const out = links.filter((l) => l.kind === 'ticket').map((l) => l.ticket!.identifier);
+  if (links.some((l) => l.kind === 'work')) out.push('Work');
+  if (links.some((l) => l.kind === 'observation')) out.push('Learned');
+  return [...new Set(out)];
+}
+
+function IssueRow({ issue: i, fresh, links, chosen, toggle }: { issue: SentryIssue; fresh: boolean; links: MonitorLink[]; chosen: boolean; toggle: () => void }) {
+  const to = useStore((s) => monitorHref(s, i.id));
+  const performance = i.category !== 'error';
+  return (
+    <IndexRow list="monitor" id={i.id} to={to} title={i.title}>
+      <span className="c-pick">
+        <span
+          role="checkbox"
+          aria-checked={chosen}
+          aria-label={`Choose ${i.shortId} to learn from`}
+          tabIndex={0}
+          className={`pick ${chosen ? 'on' : ''}`}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            toggle();
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== ' ' && e.key !== 'Enter') return;
+            e.preventDefault();
+            e.stopPropagation();
+            toggle();
+          }}
+        />
+      </span>
+      <span className="c-level">
+        <span className={`tag ${performance ? '' : (LEVEL_TONE[i.level] ?? '')}`}>{performance ? issueKind(i) : LEVEL_LABEL[i.level]}</span>
+      </span>
+      <span className="c-title">
+        {fresh ? <i className="status-dot blue" role="img" aria-label={i.substatus === 'regressed' ? 'Regressed since you last looked' : 'New since you last looked'} /> : null}
+        <b>{performance ? (i.culprit ?? i.title) : i.title}</b>
+        <span className="small monitor-sub">
+          {i.shortId}
+          {!performance && i.culprit ? ` · ${i.culprit}` : ''}
+          {i.substatus === 'regressed' ? ' · regressed' : i.substatus === 'new' ? ' · new' : ''}
+        </span>
+      </span>
+      <span className="c-envs">
+        <EnvCounts issue={i} counts={false} />
+      </span>
+      <span className="c-events">
+        <EventCounts issue={i} />
+      </span>
+      <span className="c-links">{linkLabels(links).join(' · ')}</span>
+      <span className="c-time">{relativeTime(lastSeen(i))}</span>
+      <span className="c-first">{relativeTime(firstSeen(i))}</span>
+    </IndexRow>
+  );
+}
+
+function LearnBar({ chosen, clear }: { chosen: string[]; clear: () => void }) {
   const [notes, setNotes] = useState('');
-  const [newSession, setNewSession] = useState(false);
-  const [busy, setBusy] = useState<'address' | 'learn' | null>(null);
-  const open = item.phase === 'pr';
-  const [git, reloadGit] = useWorkGit(item);
-
-  async function act(kind: 'address' | 'learn') {
-    setBusy(kind);
+  const [busy, setBusy] = useState(false);
+  async function learn() {
+    setBusy(true);
     try {
-      if (kind === 'address') await addressComments(item.id, { comments: chosen, notes, newSession });
-      else await learnFromComments(item.id, { comments: chosen, notes });
-      setChosen([]);
-      setNotes('');
+      await learnFromIssues(chosen, notes);
+      clear();
     } catch (err) {
       toast((err as Error).message, 'error');
     } finally {
-      setBusy(null);
-    }
-  }
-
-  return (
-    <aside className="inspector" aria-label="The pull request">
-      <div className="panel">
-        {item.phase === 'done' && item.pr?.state === 'merged' ? <MergedCard item={item} /> : null}
-        {open && activity ? <MergeCard item={item} activity={activity} git={git} /> : null}
-        {open && !activity ? (
-          <section className="card">
-            <h3>Merge</h3>
-            <button className="primary wide" disabled>
-              <GitMerge size={13} /> Merge into {item.pr!.base}
-            </button>
-            <p className="small">Reading from GitHub…</p>
-          </section>
-        ) : null}
-        <section className="card">
-          <h3>{chosen.length ? `${chosen.length} comment${chosen.length === 1 ? '' : 's'} chosen` : 'No comments chosen'}</h3>
-          <textarea className="field" rows={4} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes for Claude (optional)" aria-label="Notes for Claude" />
-          {open && item.sessions.some((s) => s.role === 'monitor') ? (
-            <label className="check-line">
-              <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> In a new session
-            </label>
-          ) : null}
-          <div className="flex comment-actions">
-            <button className="secondary bordered tiny" disabled={!chosen.length || !!busy} onClick={() => void act('learn')} title="An observation in Improve, and Investigate with Claude (Plan mode) over the work, from the ticket to these comments">
-              {busy === 'learn' ? <LoaderCircle size={11} className="spin" /> : <Flag size={11} />} Learn from these
-            </button>
-            <button
-              className="secondary bordered tiny"
-              disabled={!chosen.length}
-              onClick={() => newTicket({ source: { kind: 'comments', workItemId: item.id, commentIds: chosen }, from: `${chosen.length === 1 ? 'A comment' : `${chosen.length} comments`} on ${item.pr?.number ? `#${item.pr.number}` : 'the pull request'}` })}
-              title="A ticket of its own, for a follow-up that does not belong in this pull request"
-            >
-              <SquarePen size={11} /> Create ticket
-            </button>
-            <span className="spacer" />
-            {open ? (
-              <button className="primary tiny" disabled={(!chosen.length && !notes.trim()) || !!busy} onClick={() => void act('address')}>
-                {busy === 'address' ? <LoaderCircle size={11} className="spin" /> : null} Address
-              </button>
-            ) : null}
-          </div>
-        </section>
-        {open ? <PushCard item={item} activity={activity} git={git} reloadGit={reloadGit} /> : null}
-        <MonitorSessions item={item} />
-      </div>
-    </aside>
-  );
-}
-
-/** Push (M2): git push origin <branch>, on a click, never with force. There while the pull request is open, also when there is nothing to push, so that it can be found and says so. With uncommitted files, the same click commits the ones the person ticks. */
-function PushCard({ item, activity, git, reloadGit }: { item: WorkItemListed; activity?: PrActivity; git: WorkGitSummary | null; reloadGit: () => void }) {
-  const projectId = useStore((s) => s.projectId);
-  const [busy, setBusy] = useState(false);
-  const [refused, setRefused] = useState<string | null>(null);
-  const branch = item.pr!.branch;
-  // Null: the pull request is read, but not whether origin has every commit. Push then finds out.
-  const unpushed = activity?.unpushed;
-  // In the project's folder, uncommitted files belong to the work only while its branch is checked out.
-  const uncommitted = git && !git.checkedOutInstead ? git.uncommitted : [];
-  const waiting = !!activity && unpushed !== 0;
-  if (!activity && !uncommitted.length && !refused) return null;
-
-  async function push() {
-    setBusy(true);
-    setRefused(null);
-    try {
-      await api(`/projects/${projectId}/work/${item.id}/monitor/push`, { method: 'POST' });
-      toast(`Pushed ${branch} to origin`);
-    } catch (err) {
-      if (err instanceof ApiError && err.data?.code) setRefused(err.message);
-      else toast((err as Error).message, 'error');
-    } finally {
       setBusy(false);
-      void loadMonitor(item.id);
     }
   }
-
   return (
-    <section className="card">
-      <h3>Push</h3>
-      {unpushed ? (
-        <p className="small">
-          {unpushed} commit{unpushed === 1 ? '' : 's'} to push
-        </p>
-      ) : unpushed === 0 && !uncommitted.length ? (
-        <p className="small">Nothing to push</p>
-      ) : null}
-      {refused ? (
-        <div className="pr-blocked push-refused">
-          <p>{refused}</p>
-        </div>
-      ) : null}
-      {uncommitted.length ? <UncommittedFiles item={item} git={git!} reload={reloadGit} push={{ run: push, waiting, busy }} /> : null}
-      {uncommitted.some(canCommit) ? null : (
-        <>
-          <button className="primary wide" style={{ marginTop: 8 }} disabled={busy || !waiting} onClick={() => void push()} title={`git push origin ${branch}, never with force`}>
-            {busy ? <LoaderCircle size={13} className="spin" /> : <Upload size={13} />} Push
+    <section className="monitor-learn card">
+      <b>
+        {chosen.length} issue{chosen.length === 1 ? '' : 's'} chosen
+      </b>
+      <input className="field" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What do you want to understand? (optional)" aria-label="Notes for the investigation" />
+      <button className="primary" disabled={busy} onClick={() => void learn()} title="An observation in Improve, investigated with Claude in Plan mode: where in the line this should have been caught">
+        {busy ? <LoaderCircle size={13} className="spin" /> : null} Learn from these
+      </button>
+      <button className="link-button" onClick={clear}>
+        Clear
+      </button>
+    </section>
+  );
+}
+
+// ------------------------------------------------------------------ Factory health
+
+/** A number that opens what it counts. */
+function Count({ n, label, children, tone }: { n: number; label: string; children?: ReactNode; tone?: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="health-count">
+      <button className={`link-button ${tone ? `ov-${tone}` : ''}`} disabled={!n || !children} aria-expanded={open} onClick={() => setOpen(!open)}>
+        <b>{n}</b> {label}
+      </button>
+      {open && children ? <span className="health-list">{children}</span> : null}
+    </span>
+  );
+}
+
+function IssueLinks({ ids }: { ids: string[] }) {
+  const projectId = useStore((s) => s.projectId);
+  const names = useStore((s) => s.monitor.health?.names);
+  return (
+    <>
+      {ids.map((id) => (
+        <a key={id} className="index-chip" href={`#work/${projectId}/monitor/sentry/${encodeURIComponent(id)}`} title={names?.[id]?.title}>
+          {names?.[id]?.shortId ?? `#${id}`}
+        </a>
+      ))}
+    </>
+  );
+}
+
+function WorkLinks({ list }: { list: { workItemId: string; pr: number; issues?: string[] }[] }) {
+  return (
+    <>
+      {list.map((w) => (
+        <span key={w.workItemId} className="health-work">
+          <button className="link-button" onClick={() => openInPrs(w.workItemId)}>
+            #{w.pr}
           </button>
-        </>
-      )}
-    </section>
-  );
-}
-
-function MonitorSessions({ item }: { item: WorkItemListed }) {
-  const learned = new Set((item.monitor?.used ?? []).filter((u) => u.purpose === 'learn').map((u) => u.sessionId));
-  const list = item.sessions.filter((s) => s.role === 'monitor' || (s.role === 'improve' && learned.has(s.sessionId)));
-  return (
-    <section className="card">
-      <h3>Sessions</h3>
-      {list.length === 0 ? <p className="small">None yet.</p> : null}
-      {[...list].reverse().map((l) => (
-        <SessionLine key={l.sessionId} sessionId={l.sessionId} label={l.role === 'monitor' ? 'PR' : 'Learn'} createdAt={l.createdAt} />
-      ))}
-    </section>
-  );
-}
-
-// ------------------------------------------------------------------ Open PRs: every open pull request in the repository
-
-function PrsTabs() {
-  const tab = useStore((s) => s.work.prsTab);
-  return (
-    <div className="mini-tabs" role="tablist" aria-label="Which pull requests">
-      {(['mine', 'open'] as const).map((t) => (
-        <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? 'active' : ''} onClick={() => tab !== t && showPrsTab(t)}>
-          {t === 'mine' ? 'Mine' : 'Open PRs'}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-type Groups = AppState['openPrs']['groups'];
-
-/**
- * Requested from you (GitHub asks the person, or their team), Reviewing (drafts, or checks since the last
- * submission, R-D9), Ready for review, Drafts: the order of the list, and of the arrows on a pull request's
- * page. A pull request is in the first group it fits; only its place changes.
- */
-function byGroup(prs: OpenPr[], groups: Groups) {
-  const requested = prs.filter((p) => groups?.requested?.includes(p.number));
-  const reviewing = prs.filter((p) => !requested.includes(p) && groups?.reviewing.includes(p.number));
-  const rest = prs.filter((p) => !requested.includes(p) && !reviewing.includes(p));
-  return [
-    ['Requested from you', requested],
-    ['Reviewing', reviewing],
-    ['Ready for review', rest.filter((p) => !p.isDraft)],
-    ['Drafts', rest.filter((p) => p.isDraft)],
-  ] as const;
-}
-
-/** The list is read from GitHub each time the tab is chosen (and on Refresh); `number`: one of them. */
-function OpenPrs({ number }: { number: number | null }) {
-  useEffect(() => {
-    void loadOpenPrs();
-  }, []);
-  return number === null ? <OpenPrsIndex /> : <OpenPrPage number={number} />;
-}
-
-const OPEN_COLUMNS = { id: 'Number', title: 'Pull request', author: 'Author', review: 'Review', time: 'Opened' };
-
-function OpenPrsIndex() {
-  const list = useStore((s) => s.openPrs.list);
-  const error = useStore((s) => s.openPrs.error);
-  const [reading, setReading] = useState(false);
-  const refresh = async () => {
-    setReading(true);
-    await loadOpenPrs();
-    setReading(false);
-  };
-  const groups = useStore((s) => s.openPrs.groups);
-  const all = list?.prs[0]?.url.replace(/\/pull\/\d+$/, '/pulls');
-  return (
-    <IndexPage
-      list="monitor"
-      table="open-prs"
-      lead="Every open pull request in this project’s repository, whoever opened it"
-      filters={<PrsTabs />}
-      actions={
-        <button className="icon-button" title="Read the open pull requests from GitHub again" aria-label="Refresh the list" disabled={reading} onClick={() => void refresh()}>
-          <RefreshCw size={14} className={reading ? 'spin' : ''} />
-        </button>
-      }
-    >
-      {error ? <p className="form-error">{error}</p> : null}
-      {!list ? (
-        error ? null : <IndexLoading />
-      ) : list.prs.length ? (
-        <>
-          {byGroup(list.prs, groups).map(([name, prs]) =>
-            prs.length ? (
-              <IndexGroup key={name} name={name} heading count={prs.length} columns={OPEN_COLUMNS}>
-                {prs.map((pr) => (
-                  <OpenPrRow key={pr.number} pr={pr} />
-                ))}
-              </IndexGroup>
-            ) : null,
-          )}
-          {list.more ? (
-            <p className="index-note">
-              Only the 100 most recently opened are listed.{' '}
-              <a href={all} target="_blank" rel="noopener noreferrer">
-                See them all on GitHub ↗
-              </a>
-            </p>
+          {w.issues ? (
+            <>
+              {' → '}
+              <IssueLinks ids={w.issues} />
+            </>
           ) : null}
-        </>
-      ) : (
-        <IndexEmpty icon={GitPullRequest} title="No open pull requests">
-          <p>Nobody has a pull request open in this repository.</p>
-        </IndexEmpty>
-      )}
-    </IndexPage>
+        </span>
+      ))}
+    </>
   );
 }
 
-function OpenPrRow({ pr }: { pr: OpenPr }) {
-  const to = useStore((s) => openPrsHref(s, pr.number));
-  return (
-    <IndexRow list="monitor" id={String(pr.number)} to={to} title={pr.title}>
-      <span className="c-id">#{pr.number}</span>
-      <span className="c-title">
-        <b>{pr.title || 'Untitled'}</b>
-      </span>
-      <span className="c-author">{pr.you ? 'You' : pr.author}</span>
-      <span className="c-review">{pr.isDraft ? null : <ReviewState pr={pr} />}</span>
-      <span className="c-time">{relativeTime(Date.parse(pr.createdAt))}</span>
-    </IndexRow>
-  );
-}
-
-/**
- * One open pull request. Vactory's own work opens as it does in Mine, with everything that can be done
- * there; anyone else's, read-only. Which one it is waits for the list (or the read) and the work.
- */
-function OpenPrPage({ number }: { number: number }) {
-  const list = useStore((s) => s.openPrs.list);
-  const listError = useStore((s) => s.openPrs.error);
-  const read = useStore((s) => s.openPrs.activity[number]);
-  const workKnown = useStore((s) => s.work.loaded || !!s.work.error);
-  const href = useStore((s) => openPrsHref(s));
-  const url = list?.prs.find((p) => p.number === number)?.url ?? read?.pr.url;
-  const item = useStore((s) => (url ? s.work.items.find((i) => i.pr?.url === url) : undefined));
-  const groups = useStore((s) => s.openPrs.groups);
-  const ids = byGroup(list?.prs ?? [], groups).flatMap(([, prs]) => prs.map((p) => String(p.number)));
-  const bar = <DetailBar list="monitor" href={href} ids={ids} id={String(number)} />;
-  if (!workKnown || (!list && !listError && !read)) return <IndexOpening />;
-  if (item)
+function Health() {
+  const health = useStore((s) => s.monitor.health);
+  const error = useStore((s) => s.monitor.healthError);
+  const period = useStore((s) => s.monitor.filters.period);
+  if (error) return <p className="form-error index-note">Factory health: {error}</p>;
+  if (!health || health.period !== period)
     return (
-      <div className="layout page" style={{ '--inspector-width': '340px' } as CSSProperties}>
-        <MonitorScreen key={item.id} item={item} bar={bar} />
-      </div>
+      <p className="small index-note">
+        <LoaderCircle size={12} className="spin" /> Reading Sentry, then tracing each new issue to the release it first appeared in…
+      </p>
     );
-  return <OpenPrScreen key={number} number={number} bar={bar} />;
+  const envs = MONITOR_ENVS.filter((e) => health.envs[e]);
+  return (
+    <section className="monitor-health" aria-label="Factory health">
+      {envs.map((e) => (
+        <EnvHealth key={e} env={e} h={health.envs[e]!} />
+      ))}
+      {health.fixes.length ? (
+        <div className="health-env">
+          <h3>Fixes</h3>
+          <p className="small muted">Inferred from releases and git: whether the issue still has events on a release that contains the fix.</p>
+          <div className="health-row">
+            {(['still-happening', 'quiet', 'not-deployed'] as const).map((state) => {
+              const ids = [...new Set(health.fixes.filter((f) => f.state === state).map((f) => f.ref))];
+              return (
+                <Count key={state} n={ids.length} label={state === 'still-happening' ? 'still happening after the fix' : state === 'quiet' ? 'quiet since the fix' : 'fix not deployed yet'} tone={state === 'still-happening' ? 'red' : state === 'quiet' ? 'green' : undefined}>
+                  <IssueLinks ids={ids} />
+                </Count>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
 }
 
-/**
- * Someone else's pull request: its state and comments (Conversation), its change at the commit reviewed
- * (Files changed), the person's checks of it (Checks), and Your review, which Submit review posts to GitHub.
- * Nothing is new here: Vactory does not keep when the person last looked.
- */
-function OpenPrScreen({ number, bar }: { number: number; bar: ReactNode }) {
-  const read = useStore((s) => s.openPrs.activity[number]);
-  const error = useStore((s) => s.openPrs.errors[number]);
-  const listed = useStore((s) => s.openPrs.list?.prs.find((p) => p.number === number));
-  const [refreshing, setRefreshing] = useState(false);
-  const [tab, setTab] = useState<'conversation' | 'files' | 'checks'>('conversation');
-  const [openFiles, setOpenFiles] = useState<string[]>([]);
-  const rv = usePrReview(number);
-  const [summary, setSummary] = useState('');
-  const savedSummary = rv.review?.summary;
-  // The text as last saved, once the review is read; what the person types meanwhile stays theirs.
-  useEffect(() => {
-    if (savedSummary !== undefined) setSummary((cur) => cur || savedSummary);
-  }, [savedSummary]);
-  useEffect(() => {
-    void loadOpenPr(number);
-  }, [number]);
-
-  async function refresh() {
-    setRefreshing(true);
-    await Promise.all([loadOpenPr(number, true).catch((e: Error) => toast(e.message, 'error')), rv.load(true)]);
-    setRefreshing(false);
-  }
-
-  /** A check's proposal for the review as a whole goes into the text, saved at once. */
-  async function addToSummary(text: string) {
-    const next = summary.trim() ? `${summary.trim()}\n\n${text}` : text;
-    setSummary(next);
-    if (rv.changes) {
-      const r = await api<PrReview | null>(`${rv.base}/review/summary`, { method: 'PUT', body: { head: rv.changes.head, summary: next } });
-      if (r) rv.setReview(r);
-    }
-  }
-
-  function goToDraft(d: DraftComment) {
-    setTab('files');
-    if (!openFiles.includes(d.path)) setOpenFiles([...openFiles, d.path]);
-    setTimeout(() => document.getElementById(`draft-${d.id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
-  }
-
-  const pr = read?.pr;
-  const state = pr?.state ?? 'open';
-  const url = pr?.url ?? listed?.url;
-  const author = pr?.author ?? listed?.author;
-  const branch = pr?.branch ?? listed?.branch;
-  const base = pr?.base ?? listed?.base;
-  const files = rv.changes?.files.length;
-  const checks = rv.review?.checks.length ?? 0;
+function EnvHealth({ env, h }: { env: MonitorEnv; h: MonitorHealth['envs'][MonitorEnv] & object }) {
   return (
-    <div className="layout page" style={{ '--inspector-width': '340px' } as CSSProperties}>
-      <main className="main">
-        {bar}
-        <div className="system-scroll">
-          <article className="system-inner review-view monitor-view">
-            <div className="eyebrow muted ticket-eyebrow">
-              <span>Pull request #{number}</span>
-              {branch ? (
-                <span className="review-branches eyebrow-branches">
-                  <code>{branch}</code> → <code>{base}</code>
-                </span>
-              ) : null}
-              <span className="spacer" />
-              <button className="icon-button" disabled={refreshing} title="Read the pull request from GitHub again" aria-label="Refresh" onClick={() => void refresh()}>
-                <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
-              </button>
-            </div>
-            <h1 className="ticket-title">{pr?.title ?? listed?.title ?? `#${number}`}</h1>
-            <div className="review-meta">
-              <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : (pr?.isDraft ?? listed?.isDraft) ? 'Draft' : 'Open'}</span>
-              {pr && state === 'open' && !pr.isDraft ? <ReviewState pr={pr} tag /> : null}
-              {author ? <span className="small">by {listed?.you ? 'you' : author}</span> : null}
-              {url ? (
-                <a className="link" href={url} target="_blank" rel="noopener noreferrer">
-                  On GitHub ↗
-                </a>
-              ) : null}
-            </div>
-            {read?.pr.pendingReview ? <p className="notice">You have a review of this pull request pending on GitHub, started on the website. Submit or discard it there before you submit one from here.</p> : null}
-            <div className="tabs pr-tabs" role="tablist" aria-label="The pull request">
-              {(
-                [
-                  ['conversation', 'Conversation'],
-                  ['files', `Files changed${files !== undefined ? ` (${files})` : ''}`],
-                  ['checks', `Checks${checks ? ` (${checks})` : ''}`],
-                ] as const
-              ).map(([id, label]) => (
-                <button key={id} role="tab" aria-selected={tab === id} className={`tab ${tab === id ? 'active' : ''}`} onClick={() => setTab(id)}>
-                  {label}
-                </button>
-              ))}
-            </div>
-            {tab === 'conversation' ? (
-              <>
-                {error ? <p className="form-error">{error}</p> : null}
-                {!read && !error ? <LoaderCircle size={16} className="spin" /> : null}
-                {read?.truncated ? (
-                  <p className="notice">
-                    GitHub has more than Vactory read (the first 100 of each kind).{' '}
-                    <a href={read.pr.url} target="_blank" rel="noopener noreferrer">
-                      See them all on GitHub
-                    </a>
-                    .
-                  </p>
-                ) : null}
-                {read ? <PrComments comments={read.comments} isNew={() => false} /> : null}
-              </>
-            ) : tab === 'files' ? (
-              <FilesChanged rv={rv} read={read} open={openFiles} setOpen={setOpenFiles} />
-            ) : (
-              <PrChecks rv={rv} onSummary={(t) => void addToSummary(t).catch((e: Error) => toast(e.message, 'error'))} />
-            )}
-          </article>
-        </div>
-      </main>
-      <YourReview number={number} rv={rv} read={read} mine={!!listed?.you} summary={summary} setSummary={setSummary} onGo={goToDraft} />
+    <div className="health-env">
+      <h3>{ENV_LABEL[env]}</h3>
+      <div className="health-row">
+        <span className="tag-human small">Observed</span>
+        <Count n={h.errors} label="unresolved errors" />
+        <Count n={h.performance} label="performance issues" />
+        <Count n={h.newIssues.length} label="new" tone={h.newIssues.length ? 'blue' : undefined}>
+          <IssueLinks ids={h.newIssues} />
+        </Count>
+        <Count n={h.regressed.length} label="regressed" tone={h.regressed.length ? 'amber' : undefined}>
+          <IssueLinks ids={h.regressed} />
+        </Count>
+        {h.truncated ? <span className="small muted">(first 100 of each)</span> : null}
+      </div>
+      <div className="health-row">
+        <span className="tag-hyp small">Inferred</span>
+        <Count n={h.afterVactory.length} label="new after Vactory’s work shipped" tone={h.afterVactory.length ? 'amber' : undefined}>
+          <IssueLinks ids={h.afterVactory} />
+        </Count>
+        <Count n={h.shipped.length} label="Vactory pull requests shipped here">
+          <WorkLinks list={h.shipped} />
+        </Count>
+        <Count n={h.escapes.length} label="followed by a new issue" tone={h.escapes.length ? 'red' : undefined}>
+          <WorkLinks list={h.escapes} />
+        </Count>
+        {h.notChecked ? <span className="small muted">{h.notChecked} new issues not checked</span> : null}
+      </div>
     </div>
   );
 }

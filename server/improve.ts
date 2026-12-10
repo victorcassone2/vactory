@@ -132,7 +132,7 @@ export interface SessionLink {
   artifactIds: string[];
   observationId?: string;
   workItemId?: string;
-  /** The screen it was started on: an observation is investigated from Improve, from a finding in Review, or from comments in Monitor. */
+  /** The screen it was started on: an observation is investigated from Improve, from a finding in Review, or from comments in PRs. */
   startedIn?: SessionOrigin;
   createdAt: string;
 }

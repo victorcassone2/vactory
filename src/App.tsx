@@ -4,6 +4,7 @@ import { Header } from './components/Header';
 import { ImproveWorkspace } from './components/improve/ImproveWorkspace';
 import { SystemWorkspace } from './components/system/SystemWorkspace';
 import { SkillsWorkspace } from './components/skills/SkillsWorkspace';
+import { PrsWorkspace } from './components/prs/PrsWorkspace';
 import { MonitorWorkspace } from './components/monitor/MonitorWorkspace';
 import { ReviewWorkspace } from './components/review/ReviewWorkspace';
 import { TicketsWorkspace } from './components/tickets/TicketsWorkspace';
@@ -81,6 +82,8 @@ export function App() {
           <TicketsWorkspace />
         ) : workList === 'review' ? (
           <ReviewWorkspace />
+        ) : workList === 'prs' ? (
+          <PrsWorkspace />
         ) : workList === 'monitor' ? (
           <MonitorWorkspace />
         ) : (

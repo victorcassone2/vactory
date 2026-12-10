@@ -1,8 +1,9 @@
 # Plan: Waiting for confirmation, the Linear board, and merging from Vactory
 
 Status: requested and approved by the person on 2026-12-07; implemented the same day on branch `review-phase`, with the stand-ins for Linear and GitHub. A real merge was run on 2026-12-07 (§11); a real Linear status change was not, and the person does that one. While it was built, the person added Close work, the ticket list by status, and session titles (§12). Deviations are in §11.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
 
-Before changing code, read this file, `README.md` ("Tickets", "Worktrees and Review", "Security"), the invariants of the earlier plans (`review-phase.md` §4, `session-kinds.md` §4, `monitor-phase.md` §4) and `~/.claude/CLAUDE.md`. This plan changes three earlier rules on purpose (§5). All others must keep holding.
+Before changing code, read this file, `README.md` ("Tickets", "Worktrees and Review", "Security"), the invariants of the earlier plans (`review-phase.md` §4, `session-kinds.md` §4, `prs-phase.md` §4) and `~/.claude/CLAUDE.md`. This plan changes three earlier rules on purpose (§5). All others must keep holding.
 
 ## 1. Why
 
@@ -210,7 +211,7 @@ New files: `test/board.test.ts` (B1 to B5) and `test/merge.test.ts` (B5 to B7). 
 
 ## 9. Verification
 
-- The person's server runs from this repository on 4317 and serves `dist/`. Do not run `npm run build` and do not stop it. Test on **4318** in dev mode with a scratch `FACTORY_HOME` and the fakes (`monitor-phase.md` §8 has the launcher).
+- The person's server runs from this repository on 4317 and serves `dist/`. Do not run `npm run build` and do not stop it. Test on **4318** in dev mode with a scratch `FACTORY_HOME` and the fakes (`prs-phase.md` §8 has the launcher).
 - Never start sessions in the person's real projects.
 - The fakes cannot prove two things. Both write to real services, so **ask the person first**:
   - **One real merge**, in a repository the person agrees to. Never a first try where a merge deploys something that matters.
@@ -259,3 +260,5 @@ Verified read-only against the real services: Linear accepts every document (`te
 **The ticket list by status:** Todo, In Progress, then See more. Linear returns the 50 most recently updated; when that cuts the list off, Todo and In Progress are asked for separately.
 
 **Session titles:** a session started from a ticket is titled *ENG-42 · title*, unless the person renamed it. The full title is the row's tooltip.
+
+**B-D12: In Review only with a pull request** (asked for on 2026-12-10, replacing B-D1's reviewing status and B-D3): the ticket moves to the reviewing status only when the pull request is created from Review (Create pull request, or adopting the one already open for the branch), and when work whose pull request is still open returns to PRs after being sent back. Start Review and moving into Review, also at the end of a wait, leave it where it is. The reviewing status is "In Review" only, never "Ready for Review"; a ticket someone put in Ready for Review moves on to In Review when that comes later on its team's board, and stays otherwise. Both choices were the person's, asked on 2026-12-10.

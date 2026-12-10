@@ -19,6 +19,7 @@ import { Preferences, type Project, type Store } from './store';
 import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
 import type { ReviewStore } from './prReviews';
+import type { ViewedSessions } from './viewedSessions';
 import { NOT_REVIEWED, reviewBranch, reviewFacts, reviewRefusal } from './review';
 import { newWorktreeCheckout, sessionWorktreeName } from './worktrees';
 
@@ -29,6 +30,7 @@ export interface ApiDeps {
   work: WorkStore;
   tickets: TicketStore;
   reviews: ReviewStore;
+  viewed: ViewedSessions;
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
 }
@@ -68,7 +70,7 @@ export async function requestCheckout(manager: SessionManager, project: Project,
   return { kind: 'worktree', path, name: checkoutName(path), exists, ...(!exists && (await manager.transcriptOf(project, String(session))) ? { removed: true } : {}) };
 }
 
-export function createApi({ store, manager, improve, work, tickets, reviews, claudeVersion, claudeAuth }: ApiDeps): Router {
+export function createApi({ store, manager, improve, work, tickets, reviews, viewed, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
   const existingCheckout = async (project: Project, session: unknown) => {
     const c = await requestCheckout(manager, project, session);
@@ -113,6 +115,9 @@ export function createApi({ store, manager, improve, work, tickets, reviews, cla
    * paging never hides one that matters. Nothing else is listed (K7). The filter applies before
    * paging, so a page holds up to `limit` matching sessions (K3).
    *
+   * Most recent by last activity; with ?order=viewed (Work › Sessions), the sessions the person opened
+   * there come first, most recently opened first, and the rest follow by last activity.
+   *
    * `waiting`: which of the most recent `limit` sessions, wherever they were started, need the person
    * by their recorded events and are not in memory (those have a status). The page's amber dot is
    * then the same on every tab (K2).
@@ -124,6 +129,8 @@ export function createApi({ store, manager, improve, work, tickets, reviews, cla
     const project = store.getProject(req.params.projectId);
     const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 60));
     const wanted = originParam(req.query.startedIn);
+    if (req.query.order !== undefined && req.query.order !== 'viewed') throw badRequest('order can only be viewed');
+    const viewedAt = req.query.order === 'viewed' ? await viewed.get(project.id) : undefined;
     const live = manager.statuses(project.id);
     const kinds = await sessionKinds(project.id, { tickets, work, improve, reviews });
     const listed = (sessionId: string) => !wanted || kindOf(kinds, sessionId).startedIn === wanted;
@@ -133,9 +140,9 @@ export function createApi({ store, manager, improve, work, tickets, reviews, cla
       cwd && cwd !== project.path ? { name: checkoutName(cwd), branch: checkouts.find((c) => c.path === cwd)?.branch ?? gitBranch } : undefined;
     // A removed worktree's sessions stay listed, as long as its work is recorded.
     const folders = await manager.sessionFolders(project);
-    const transcripts = await listTranscripts(folders, limit + 1, wanted ? listed : undefined);
+    const transcripts = await listTranscripts(folders, limit + 1, wanted ? listed : undefined, viewedAt);
     const hasMore = transcripts.length > limit;
-    const recent = wanted ? await listTranscripts(folders, limit) : transcripts.slice(0, limit);
+    const recent = wanted || viewedAt ? await listTranscripts(folders, limit) : transcripts.slice(0, limit);
     const waiting = recent.map((t) => t.sessionId).filter((id) => !live.has(id) && manager.externalAttention(id) !== null);
     const list: SessionListItem[] = transcripts.slice(0, limit).map((t) => {
       const s = live.get(t.sessionId);
@@ -143,7 +150,9 @@ export function createApi({ store, manager, improve, work, tickets, reviews, cla
       const kind = kindOf(kinds, t.sessionId);
       return { sessionId: t.sessionId, title: titleFromTicket(kind, t.renamed) ?? t.title, lastModified: t.lastModified, gitBranch: t.gitBranch, status: s?.status ?? 'idle', attention: s ? s.attention : manager.externalAttention(t.sessionId), live: s?.live ?? false, checkout: checkoutRef(t.cwd, t.gitBranch), ...kind };
     });
-    // Sessions Vactory started whose transcript is not on disk yet go first; older ones it holds go last.
+    // Older sessions Vactory holds go last. Those it started whose transcript is not on disk yet are the newest
+    // activity: first, or with ?order=viewed, where opening them put them, or first of those never opened.
+    const fresh: SessionListItem[] = [];
     for (const [sessionId, s] of live) {
       if (!listed(sessionId)) continue;
       const transcript = s.isNew ? null : await manager.transcriptOf(project, sessionId);
@@ -151,10 +160,22 @@ export function createApi({ store, manager, improve, work, tickets, reviews, cla
       const kind = kindOf(kinds, sessionId);
       const own = transcript ? await summarize(transcript, sessionId, s.checkout ?? project.path).then((t) => (t?.renamed ? t.title : undefined), () => undefined) : undefined;
       const item: SessionListItem = { sessionId, title: own ?? titleFromTicket(kind) ?? s.title ?? NEW_SESSION, lastModified, status: s.status, attention: s.attention, live: s.live, checkout: checkoutRef(s.checkout), ...kind };
-      if (s.isNew) list.unshift(item);
-      else list.push(item);
+      (s.isNew ? fresh : list).push(item);
+    }
+    const opened = (id: string) => viewedAt?.[id] ?? -1;
+    for (const item of fresh) {
+      const at = list.findIndex((x) => opened(x.sessionId) <= opened(item.sessionId));
+      list.splice(at < 0 ? list.length : at, 0, item);
     }
     res.json({ sessions: list, hasMore, waiting });
+  });
+
+  /** The person opened this session in Work › Sessions: it goes first in that list (?order=viewed). */
+  api.post('/projects/:projectId/sessions/:sessionId/viewed', async (req, res) => {
+    const project = store.getProject(req.params.projectId);
+    if (!SESSION_ID_RE.test(req.params.sessionId)) throw badRequest('Invalid session id');
+    await viewed.open(project.id, req.params.sessionId);
+    res.json({ ok: true });
   });
 
   /**

@@ -107,6 +107,8 @@ export function fakeLinear() {
     /** Where each upload URL's file can be read once it has been put there. */
     uploads: new Map<string, string>(),
     unreachable: false,
+    /** Links added to tickets (attachmentCreate). */
+    attachments: [] as { issueId: string; url: string; title: string }[],
     /** Milliseconds each answer takes, as a real Linear's do: requests then overlap. */
     delay: 0,
   };
@@ -147,6 +149,13 @@ export function fakeLinear() {
           throw new TypeError('fetch failed');
         }
         return { issueCreate: { success: true, issue: made } };
+      }
+      case 'VactoryAttachLink': {
+        const { issueId, url, title, ...rest } = v.input;
+        if (Object.keys(rest).length) throw new Error(`Unexpected input ${Object.keys(rest)}`);
+        if (!find(issueId)) throw new Error('Entity not found: Issue');
+        state.attachments.push({ issueId, url, title });
+        return { attachmentCreate: { success: true } };
       }
       case 'VactoryComment': {
         const { id, issueId, body, parentId, ...rest } = v.input;

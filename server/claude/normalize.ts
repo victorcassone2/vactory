@@ -105,21 +105,26 @@ export function mainContextWindow(modelUsage: unknown): number | undefined {
   return typeof main?.contextWindow === 'number' ? main.contextWindow : undefined;
 }
 
-/** Assistant-role content: text and tool calls. Thinking blocks are not shown. */
+/**
+ * Assistant-role content: text and tool calls. Thinking blocks are not shown. A transcript records each
+ * entry's stop_reason: "tool_use" mid-turn, null for a message cut off, anything else where the turn ended.
+ */
 export function normalizeAssistantContent(
-  message: { id?: string; content?: unknown },
+  message: { id?: string; content?: unknown; stop_reason?: unknown },
   ts: string,
   parentToolUseId: string | null,
 ): SessionEvent[] {
   const out: SessionEvent[] = [];
   const messageId = message.id ?? `msg-${ts}`;
   if (!Array.isArray(message.content)) return out;
+  const r = message.stop_reason;
+  const ends = r === null || typeof r === 'string' ? { endsTurn: r !== null && r !== 'tool_use' } : {};
   for (const b of message.content as Block[]) {
     if (b?.type === 'tool_use' && typeof b.id === 'string' && typeof b.name === 'string') {
       out.push({ t: 'tool_use', id: b.id, name: b.name, input: b.input ?? {}, parentToolUseId, ts });
     } else if (b?.type === 'text' && typeof b.text === 'string' && parentToolUseId === null) {
       // Subagent narration (parentToolUseId set) stays inside its tool call.
-      out.push({ t: 'text', messageId, text: b.text, ts });
+      out.push({ t: 'text', messageId, text: b.text, ts, ...ends });
     }
   }
   return out;

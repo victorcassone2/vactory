@@ -10,12 +10,13 @@ import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { checkCounts, openFindings } from '../../lib/overview';
-import { loadWork, openMonitor, showList, toast, useStore } from '../../lib/store';
+import { loadWork, openInPrs, showList, toast, useStore } from '../../lib/store';
 import { LETTER, LoadedDiff } from '../DiffView';
 import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import { EvidenceLabel } from '../viz/Evidence';
+import { ReviewChecks } from './ReviewChecks';
 import { ReviewPanel } from './ReviewPanel';
 import { UncommittedFiles } from './UncommittedFiles';
 import { WaitingCard } from './WaitingCard';
@@ -69,7 +70,7 @@ export function ReviewWorkspace() {
 // ------------------------------------------------------------------ the index
 
 /**
- * Work still in Work is in Sessions: only the person moves work here. It leaves for Monitor with its pull
+ * Work still in Work is in Sessions: only the person moves work here. It leaves for PRs with its pull
  * request; work closed without one is found in its session.
  */
 function useReviewList() {
@@ -181,10 +182,13 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
   const projectId = useStore((s) => s.projectId);
   const [open, setOpen] = useState<string | null>(null);
   const [fetching, setFetching] = useState(false);
+  const [tab, setTab] = useState<'changes' | 'checks'>('changes');
   const git = changes?.git;
+  // Work that waits with no code has nothing to check; what it has is kept in view either way.
+  const hasChange = !!changes && (changes.files.length > 0 || changes.git.uncommitted.length > 0);
+  const checkable = !item.waiting || hasChange || item.checks.length > 0 || item.findings.length > 0;
+  const shown = checkable ? tab : 'changes';
   const base = git?.baseRef?.replace(/^origin\//, '');
-  const diffUrl = (path: string) => `/projects/${projectId}/work/${item.id}/diff?path=${encodeURIComponent(path)}`;
-  const totals = useMemo(() => (changes?.files ?? []).reduce((t, f) => ({ add: t.add + (f.additions ?? 0), del: t.del + (f.deletions ?? 0) }), { add: 0, del: 0 }), [changes]);
 
   async function updateBase() {
     setFetching(true);
@@ -238,70 +242,98 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
         {item.phase === 'pr' ? (
           <p className="notice">
             Its pull request is open. Review comments, Push and the PR sessions are in{' '}
-            <button className="link" onClick={() => openMonitor(item.id)}>
+            <button className="link" onClick={() => openInPrs(item.id)}>
               PRs
             </button>
             .
           </p>
         ) : null}
-        {!changes ? <LoaderCircle size={16} className="spin" /> : null}
-        {changes?.error ? <p className="form-error">{changes.error}</p> : null}
-        {git?.checkedOutInstead ? (
-          <p className="notice">
-            The project’s folder has <code>{git.checkedOutInstead}</code> checked out now, so uncommitted files of <code>{git.branch}</code> cannot be shown.
-          </p>
-        ) : null}
-
-        {git?.uncommitted.length ? (
-          <section className="card">
-            <UncommittedFiles key={item.id} item={item} git={git} reload={reload} />
-          </section>
-        ) : null}
-
-        {changes && !changes.error ? (
-          <section className="card">
-            <h3>
-              Changes · {changes.files.length} file{changes.files.length === 1 ? '' : 's'}
-              {changes.files.length ? (
-                <span className="review-totals">
-                  {' '}
-                  <span className="add">+{totals.add}</span> <span className="del">−{totals.del}</span>
-                </span>
-              ) : null}
-            </h3>
-            {changes.files.length === 0 ? <p className="small">No committed changes against {base} yet.</p> : null}
-            {changes.files.map((f) => (
-              <div key={f.path}>
-                <button className="file-line" onClick={() => setOpen(open === f.path ? null : f.path)} title={f.from ? `Renamed from ${f.from}` : undefined}>
-                  <span className={`st ${LETTER[f.status] ?? ''}`}>{LETTER[f.status] ?? '·'}</span>
-                  <span className="p">{f.path}</span>
-                  {f.additions !== undefined ? (
-                    <span className="mark">
-                      <span className="add">+{f.additions}</span> <span className="del">−{f.deletions}</span>
-                    </span>
-                  ) : null}
-                </button>
-                {open === f.path ? <LoadedDiff url={diffUrl(f.path)} /> : null}
-              </div>
+        {checkable ? (
+          <div className="tabs pr-tabs" role="tablist" aria-label="The work">
+            {(
+              [
+                ['changes', `Changes${changes && !changes.error ? ` (${changes.files.length})` : ''}`],
+                ['checks', `Checks${item.checks.length ? ` (${item.checks.length})` : ''}`],
+              ] as const
+            ).map(([id, label]) => (
+              <button key={id} role="tab" aria-selected={shown === id} className={`tab ${shown === id ? 'active' : ''}`} onClick={() => setTab(id)}>
+                {label}
+              </button>
             ))}
-            <p className="notice">Against the merge-base with {git?.baseRef}. Read-only.</p>
-          </section>
+          </div>
         ) : null}
-
-        {changes?.commits.length ? (
-          <section className="card">
-            <h3>Commits · {changes.commits.length}</h3>
-            {changes.commits.map((c) => (
-              <div key={c.sha} className="commit-line" title={`${c.sha}\n${c.author}, ${c.date}`}>
-                <GitCommitHorizontal size={13} />
-                <code>{c.sha.slice(0, 7)}</code>
-                <span className="p">{c.subject}</span>
-                <span className="small">{relativeTime(Date.parse(c.date))}</span>
-              </div>
-            ))}
-          </section>
-        ) : null}
+        {shown === 'checks' ? <ReviewChecks item={item} changes={changes} /> : <ChangesTab item={item} changes={changes} reload={reload} open={open} setOpen={setOpen} />}
       </article>
     </div>
+  );
+}
+
+/** The change as git shows it: uncommitted files, the files changed against the merge-base, and the commits. */
+function ChangesTab({ item, changes, reload, open, setOpen }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void; open: string | null; setOpen: (path: string | null) => void }) {
+  const projectId = useStore((s) => s.projectId);
+  const git = changes?.git;
+  const base = git?.baseRef?.replace(/^origin\//, '');
+  const diffUrl = (path: string) => `/projects/${projectId}/work/${item.id}/diff?path=${encodeURIComponent(path)}`;
+  const totals = useMemo(() => (changes?.files ?? []).reduce((t, f) => ({ add: t.add + (f.additions ?? 0), del: t.del + (f.deletions ?? 0) }), { add: 0, del: 0 }), [changes]);
+  return (
+    <>
+      {!changes ? <LoaderCircle size={16} className="spin" /> : null}
+      {changes?.error ? <p className="form-error">{changes.error}</p> : null}
+      {git?.checkedOutInstead ? (
+        <p className="notice">
+          The project’s folder has <code>{git.checkedOutInstead}</code> checked out now, so uncommitted files of <code>{git.branch}</code> cannot be shown.
+        </p>
+      ) : null}
+
+      {git?.uncommitted.length ? (
+        <section className="card">
+          <UncommittedFiles key={item.id} item={item} git={git} reload={reload} />
+        </section>
+      ) : null}
+
+      {changes && !changes.error ? (
+        <section className="card">
+          <h3>
+            Changes · {changes.files.length} file{changes.files.length === 1 ? '' : 's'}
+            {changes.files.length ? (
+              <span className="review-totals">
+                {' '}
+                <span className="add">+{totals.add}</span> <span className="del">−{totals.del}</span>
+              </span>
+            ) : null}
+          </h3>
+          {changes.files.length === 0 ? <p className="small">No committed changes against {base} yet.</p> : null}
+          {changes.files.map((f) => (
+            <div key={f.path}>
+              <button className="file-line" onClick={() => setOpen(open === f.path ? null : f.path)} title={f.from ? `Renamed from ${f.from}` : undefined}>
+                <span className={`st ${LETTER[f.status] ?? ''}`}>{LETTER[f.status] ?? '·'}</span>
+                <span className="p">{f.path}</span>
+                {f.additions !== undefined ? (
+                  <span className="mark">
+                    <span className="add">+{f.additions}</span> <span className="del">−{f.deletions}</span>
+                  </span>
+                ) : null}
+              </button>
+              {open === f.path ? <LoadedDiff url={diffUrl(f.path)} /> : null}
+            </div>
+          ))}
+          <p className="notice">Against the merge-base with {git?.baseRef}. Read-only.</p>
+        </section>
+      ) : null}
+
+      {changes?.commits.length ? (
+        <section className="card">
+          <h3>Commits · {changes.commits.length}</h3>
+          {changes.commits.map((c) => (
+            <div key={c.sha} className="commit-line" title={`${c.sha}\n${c.author}, ${c.date}`}>
+              <GitCommitHorizontal size={13} />
+              <code>{c.sha.slice(0, 7)}</code>
+              <span className="p">{c.subject}</span>
+              <span className="small">{relativeTime(Date.parse(c.date))}</span>
+            </div>
+          ))}
+        </section>
+      ) : null}
+    </>
   );
 }

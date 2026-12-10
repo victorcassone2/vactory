@@ -68,7 +68,7 @@ describe('Back', () => {
       [() => store.openTicket('ENG-1'), '#work/p/tickets/ENG-1'],
       [() => store.showDrafts(), '#work/p/tickets/drafts'],
       [() => store.openReview('a'), '#work/p/review/a'],
-      [() => store.openMonitor('b'), '#work/p/monitor/b'],
+      [() => store.openInPrs('b'), '#work/p/prs/b'],
       [() => store.goToSession('s1'), '#work/p/s1'],
       [() => store.showList('skills'), '#skills/p'],
       [() => store.selectSkill('skill:experimental:.claude/skills/x'), '#skills/p/skill%3Aexperimental%3A.claude%2Fskills%2Fx'],
@@ -106,42 +106,40 @@ describe('Back', () => {
   });
 
   it('returns to a page of the merged pull requests, and from it', async () => {
-    tab.entries = ['#work/p/monitor', '#work/p/monitor/merged/3', '#work/p/monitor/b'];
+    tab.entries = ['#work/p/prs', '#work/p/prs/merged/3', '#work/p/prs/b'];
     tab.at = 2;
     await back();
     expect(store.getState().work).toMatchObject({ selected: null, mergedPage: 3 });
     await back();
     expect(store.getState().work).toMatchObject({ selected: null, mergedPage: null });
-    await act(() => store.openMonitor('b'));
-    expect([here(), store.getState().work.mergedPage]).toEqual(['#work/p/monitor/b', null]);
+    await act(() => store.openInPrs('b'));
+    expect([here(), store.getState().work.mergedPage]).toEqual(['#work/p/prs/b', null]);
   });
 
-  it('returns to PRs’ Open PRs tab and to a pull request opened there; PRs in the navigation shows Mine', async () => {
-    await act(() => store.showList('monitor'));
-    await act(() => store.showPrsTab('open'));
-    expect(here()).toBe('#work/p/monitor/open');
+  it('returns to PRs and to someone else’s pull request opened there; PRs in the navigation shows the list', async () => {
+    await act(() => store.showList('prs'));
+    expect(here()).toBe('#work/p/prs');
     // A row is a link: the browser makes the step.
-    await act(() => (tab.entries.splice(tab.at + 1), tab.entries.push('#work/p/monitor/open/12'), tab.go(tab.at + 1)));
-    expect(store.getState().work).toMatchObject({ prsTab: 'open', openNumber: 12, selected: null, mergedPage: null });
+    await act(() => (tab.entries.splice(tab.at + 1), tab.entries.push('#work/p/prs/open/12'), tab.go(tab.at + 1)));
+    expect(store.getState().work).toMatchObject({ openNumber: 12, selected: null, mergedPage: null });
     await back();
-    expect(store.getState().work).toMatchObject({ prsTab: 'open', openNumber: null });
-    await back();
-    expect([here(), store.getState().work.prsTab]).toEqual(['#work/p/monitor', 'mine']);
+    expect([here(), store.getState().work.openNumber]).toEqual(['#work/p/prs', null]);
     await forward();
-    await forward();
-    expect(store.getState().work).toMatchObject({ prsTab: 'open', openNumber: 12 });
-    await act(() => store.showList('monitor'));
-    expect([here(), store.getState().work.prsTab, store.getState().work.openNumber]).toEqual(['#work/p/monitor', 'mine', null]);
-    await act(() => store.showPrsTab('open'));
-    await act(() => store.openMonitor('b')); // a piece of work's pull request is Mine's
-    expect([here(), store.getState().work.prsTab]).toEqual(['#work/p/monitor/b', 'mine']);
+    expect([here(), store.getState().work.openNumber]).toEqual(['#work/p/prs/open/12', 12]);
+    await act(() => store.showList('prs'));
+    expect([here(), store.getState().work.openNumber]).toEqual(['#work/p/prs', null]);
+    await act(() => (tab.entries.splice(tab.at + 1), tab.entries.push('#work/p/prs/open/12'), tab.go(tab.at + 1)));
+    await act(() => store.openInPrs('b')); // a piece of work's pull request is Mine's
+    expect([here(), store.getState().work.openNumber]).toEqual(['#work/p/prs/b', null]);
   });
 
-  it('shows Open PRs’ list for an address with no pull request number in it', async () => {
-    tab.entries = ['#overview/p', '#work/p/monitor/open/abc'];
-    tab.at = 0;
-    await forward();
-    expect(store.getState().work).toMatchObject({ prsTab: 'open', openNumber: null });
+  it('shows PRs’ list for an address of the old Open PRs tab, or with no pull request number in it', async () => {
+    for (const old of ['#work/p/prs/open', '#work/p/prs/open/abc']) {
+      tab.entries = ['#overview/p', old];
+      tab.at = 0;
+      await forward();
+      expect([store.getState().workList, store.getState().work.openNumber]).toEqual(['prs', null]);
+    }
   });
 
   it('gets past an address that names nothing Vactory has', async () => {
@@ -155,7 +153,7 @@ describe('Back', () => {
 });
 
 it('choosing the place already shown is no step', async () => {
-  await act(() => store.showList('monitor'));
-  await act(() => store.showList('monitor'));
-  expect(tab.entries).toEqual(['#overview/p', '#work/p/monitor']);
+  await act(() => store.showList('prs'));
+  await act(() => store.showList('prs'));
+  expect(tab.entries).toEqual(['#overview/p', '#work/p/prs']);
 });

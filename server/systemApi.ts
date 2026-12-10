@@ -46,12 +46,15 @@ const MAX_FILE = 512 * 1024;
 
 /** Where in the process review comments on a pull request are detected (one of PROCESS_POINTS). */
 export const CODE_REVIEW = 'Code review';
+/** Where Monitor's issues are detected (PROCESS_POINTS). */
+export const STAGING = 'Staging';
+export const PRODUCTION = 'Production';
 
 /**
  * Investigate with Claude: a plan-mode session with the observation, its artifacts, an excerpt of the
  * session where it was flagged, and (for a finding from Review, or review comments on a pull request)
  * the work it was found in. One path for Improve's button, "Improve the system" on a finding in Review,
- * and Monitor's "Learn from these".
+ * and "Learn from these" in PRs.
  */
 export type Investigator = (p: Project, o: Observation, startedIn: SessionOrigin, attachments?: Attachment[]) => Promise<string>;
 
@@ -81,8 +84,8 @@ export function makeInvestigator(deps: { manager: SessionManager; improve: Impro
   return async (p, o, startedIn, attachments = []) => {
     const inv = await system.inventory(p);
     const artifacts = inv.artifacts.filter((a) => o.artifacts.includes(a.id));
-    // Raised on a pull request (Monitor's Learn) or found in Review: the same work context, asked about differently.
-    const stage = o.detectedIn === CODE_REVIEW ? 'pull-request' : 'review';
+    // Raised on a pull request (Learn, in PRs), once deployed (Learn, in Monitor) or found in Review: the same work context, asked about differently.
+    const stage = o.detectedIn === CODE_REVIEW ? 'pull-request' : o.detectedIn === STAGING || o.detectedIn === PRODUCTION ? 'deployed' : 'review';
     const prompt = investigateObservationPrompt(o, artifacts, await sessionContext(p, o), await deps.workContext(p, o).catch(() => null), stage, attachments.map((a) => a.name));
     // Files go into the first message only, as content blocks: Vactory keeps no copy.
     const sessionId = await manager.startWith(p, prompt, 'plan', attachments);

@@ -8,6 +8,7 @@ import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { encodeProjectDir } from '../server/claude/transcripts';
 import { ImproveStore } from '../server/improve';
 import { SessionManager } from '../server/sessions';
+import { ViewedSessions } from '../server/viewedSessions';
 import { artifactDetail, supportingFileAllowed } from '../server/system/detail';
 import { discover, type Inventory } from '../server/system/discovery';
 import { captureEffective } from '../server/system/effective';
@@ -346,6 +347,44 @@ describe('System and Improve API', () => {
     const again = await call(`/projects/${added.id}/sessions?limit=10`);
     expect(again.body.sessions.map((s: any) => s.sessionId)).toEqual([...newestFirst.slice(0, 10), ids[0]]);
     expect(again.body.sessions.at(-1).lastModified).toBe(1_700_000_000_000);
+  });
+
+  it('lists the sessions opened in Work › Sessions first, most recently opened first, when asked', async () => {
+    const proj = join(dir, 'viewed-proj');
+    mkdirSync(proj);
+    const added = (await call('/projects', { method: 'POST', body: { path: proj } })).body;
+    const tdir = join(dir, 'claude-config', 'projects', encodeProjectDir(added.path));
+    mkdirSync(tdir, { recursive: true });
+    const ids = Array.from({ length: 8 }, (_, i) => `00000000-0000-4000-9000-${String(i).padStart(12, '0')}`);
+    ids.forEach((id, i) => {
+      const f = join(tdir, `${id}.jsonl`);
+      writeFileSync(f, JSON.stringify({ type: 'user', message: { role: 'user', content: `prompt ${i}` }, timestamp: new Date().toISOString() }) + '\n');
+      utimesSync(f, 1_700_000_000 + i, 1_700_000_000 + i);
+    });
+    const list = async (query: string) => (await call(`/projects/${added.id}/sessions?${query}`)).body;
+    const opened = (id: string) => call(`/projects/${added.id}/sessions/${id}/viewed`, { method: 'POST' });
+    // Opened in this order: 2, then 6, then 2 again. The rest were never opened: by last activity.
+    for (const i of [2, 6, 2]) {
+      expect((await opened(ids[i])).status).toBe(200);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const page = await list('limit=4&order=viewed');
+    expect(page.sessions.map((s: any) => s.sessionId)).toEqual([ids[2], ids[6], ids[7], ids[5]]);
+    expect(page.hasMore).toBe(true);
+    expect((await list('limit=10&order=viewed')).sessions.map((s: any) => s.sessionId)).toEqual([2, 6, 7, 5, 4, 3, 1, 0].map((i) => ids[i]));
+    // Without it (Overview), by last activity only.
+    expect((await list('limit=4')).sessions.map((s: any) => s.sessionId)).toEqual([7, 6, 5, 4].map((i) => ids[i]));
+    // A session just started (a check, say), with no transcript yet: the newest activity, so first of those never opened…
+    const started = (await call(`/projects/${added.id}/sessions`, { method: 'POST', body: { checkout: 'main' } })).body.sessionId as string;
+    expect((await list('limit=4&order=viewed')).sessions.map((s: any) => s.sessionId)).toEqual([ids[2], ids[6], started, ids[7], ids[5]]);
+    expect((await list('limit=4')).sessions[0].sessionId).toBe(started);
+    // …and first once opened.
+    await opened(started);
+    expect((await list('limit=4&order=viewed')).sessions.map((s: any) => s.sessionId)).toEqual([started, ids[2], ids[6], ids[7], ids[5]]);
+    // Kept on disk: Vactory started again has the same order.
+    expect(await new ViewedSessions(join(dir, 'api-home')).get(added.id)).toEqual({ [ids[2]]: expect.any(Number), [ids[6]]: expect.any(Number), [started]: expect.any(Number) });
+    expect((await opened('not-a-session')).status).toBe(400);
+    expect((await call(`/projects/${added.id}/sessions?order=newest`)).status).toBe(400);
   });
 
   it('turns a flag from a Work session into an inbox observation', async () => {

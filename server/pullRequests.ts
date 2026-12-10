@@ -5,7 +5,7 @@
 import type { OpenPr, OpenPrList, PrActivity, PrRead, WorkItem } from '../shared/work';
 import { badRequest, conflict, notFound } from './errors';
 import type { GitHub, PrFacts } from './github';
-import { branchVsOrigin, normalizeOpenPr, PrActivityCache } from './monitor';
+import { branchVsOrigin, normalizeOpenPr, PrActivityCache } from './prActivity';
 import { itemRoot } from './review';
 import type { Project } from './store';
 import { movePhase, type WorkStore } from './work';
@@ -20,18 +20,20 @@ export function pullRequests(work: WorkStore, github: GitHub) {
 
   /**
    * What GitHub says about the pull request's state, observed (M6, I4): merged makes the work done, by
-   * GitHub; closed without merging puts work in Monitor back in Review, where a new pull request can be
+   * GitHub; closed without merging puts work in PRs back in Review, where a new pull request can be
    * made or the work closed (B-D7). Nothing else moves it, and the ticket is not touched (B1). Every read of the pull request goes through here. A read
    * that changes nothing is not a change to the work.
    */
-  async function observePr(projectId: string, item: WorkItem, facts: Pick<PrFacts, 'state' | 'isDraft'>): Promise<WorkItem> {
+  async function observePr(projectId: string, item: WorkItem, facts: Pick<PrFacts, 'state' | 'isDraft'> & { mergeCommit?: string }): Promise<WorkItem> {
     const moves = (i: WorkItem) => (facts.state === 'merged' ? i.phase !== 'done' : facts.state === 'closed' && i.phase === 'pr');
-    const changed = moves(item) || item.pr?.state !== facts.state || item.pr?.draft !== facts.isDraft;
+    // The merge commit, once GitHub names it: Monitor tells from it whether a fix has shipped (S8).
+    const mergeCommit = facts.state === 'merged' && facts.mergeCommit ? { mergeCommit: facts.mergeCommit } : {};
+    const changed = moves(item) || item.pr?.state !== facts.state || item.pr?.draft !== facts.isDraft || (!!mergeCommit.mergeCommit && item.pr?.mergeCommit !== mergeCommit.mergeCommit);
     return work.update(
       projectId,
       item.id,
       (i) => {
-        i.pr = { ...i.pr!, state: facts.state, draft: facts.isDraft, readAt: new Date().toISOString() };
+        i.pr = { ...i.pr!, state: facts.state, draft: facts.isDraft, ...mergeCommit, readAt: new Date().toISOString() };
         if (moves(i)) movePhase(i, facts.state === 'merged' ? 'done' : 'review', 'github', facts.state === 'merged' ? 'Pull request merged' : `Pull request${i.pr.number ? ` #${i.pr.number}` : ''} closed without merging`);
       },
       { touch: changed },

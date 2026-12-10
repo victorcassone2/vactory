@@ -4,7 +4,7 @@
  * I6: nothing Vactory runs discards work: no force push, no forced removal, no reset.
  * I7: Create PR never makes a second pull request for a branch; an existing one is adopted.
  * I8: the person's text reaches gh verbatim, as one argument (title) or on stdin (body).
- * D3: Vactory commits only on the person's click in Review or Monitor, and exactly the files they chose, as they were shown, on the work's
+ * D3: Vactory commits only on the person's click in Review or PRs, and exactly the files they chose, as they were shown, on the work's
  *     own branch, with their hooks; a refused commit leaves everything as it was.
  */
 import { execFileSync } from 'node:child_process';
@@ -120,7 +120,7 @@ describe('Create PR', () => {
     });
   });
 
-  it('renames to Linear’s branch name, pushes without force, creates the PR with the text verbatim (D2, I6, I8)', async () => {
+  it('renames to Linear’s branch name, pushes without force, creates the PR with the text verbatim below the ticket’s link (D2, I6, I8)', async () => {
     const { id, wt, branch } = await inReview(2);
     const before = ghLog().length;
     const title = 'Fix "quotes" $(touch PWNED) `id` & ; | done';
@@ -133,13 +133,15 @@ describe('Create PR', () => {
     // The worktree now has the renamed branch, and the remote has it.
     expect(git(wt, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('me/eng-2-ticket-2');
     expect(git(root, 'ls-remote', '--heads', origin, 'me/eng-2-ticket-2')).toContain('refs/heads/me/eng-2-ticket-2');
-    // What gh received: the title as one argument, the body on stdin, both untouched; nothing ran.
+    // What gh received: the title as one argument, the body on stdin below the ticket's link, both untouched; nothing ran.
     const createCall = ghLog().slice(before).find((g) => g.args[1] === 'create')!;
     expect(createCall.args).toEqual(['pr', 'create', '--base', 'staging', '--head', 'me/eng-2-ticket-2', '--title', title, '--body-file', '-', '--draft']);
-    expect(createCall.stdin).toBe(body);
+    const posted = `Linear: [ENG-2](https://linear.app/acme/issue/ENG-2)\n\n${body}`;
+    expect(createCall.stdin).toBe(posted);
     expect(createCall.cwd).toBe(wt);
     expect(existsSync(join(wt, 'PWNED')) || existsSync(join(wt, 'PWNED2')) || existsSync(join(root, 'PWNED'))).toBe(false);
-    expect(ghState().prs[0]).toMatchObject({ title, body, isDraft: true, headRefName: 'me/eng-2-ticket-2' });
+    expect(ghState().prs[0]).toMatchObject({ title, body: posted, isDraft: true, headRefName: 'me/eng-2-ticket-2' });
+    expect(r.body.item.pr.body).toBe(posted);
     // Only once: a second Create PR is refused.
     expect((await create(id, { branch: 'me/eng-2-ticket-2' })).body.code).toBe('exists');
   });
@@ -376,7 +378,7 @@ describe('Commit in Review (D3)', () => {
     expect(status(wt)).toEqual(['A  staged.ts']);
   });
 
-  it('never commits conflict markers or another repository, nor to the base branch, nor outside Review and Monitor', async () => {
+  it('never commits conflict markers or another repository, nor to the base branch, nor outside Review and PRs', async () => {
     const { id, wt, branch } = await inReview(16, { check: false });
     writeFileSync(join(wt, 'eng-16.ts'), 'mine\n');
     git(wt, 'stash', '-q');
@@ -515,9 +517,33 @@ describe('Draft with Claude', () => {
     const l = launches(process.env.FAKE_CLAUDE_LOG!).slice(before);
     expect(l).toHaveLength(1);
     expect(l[0].args).toEqual(expect.arrayContaining(['--no-session-persistence', '--permission-mode', 'plan', '--worktree', 'eng-10-ticket-10']));
+    // The change is in the message, so Claude writes in one turn instead of reading the branch first.
+    const prompt = draftPrompts(process.env.FAKE_CLAUDE_LOG!).at(-1)!;
+    expect(prompt).toContain('do not use tools');
+    expect(prompt).toContain('The change itself (git diff against the merge-base');
+    expect(prompt).toContain('+++ b/eng-10.ts');
     // Nothing was saved: no transcript in any checkout.
     const sid = l[0].args[l[0].args.indexOf('--session-id') + 1];
     expect(execFileSync('find', [join(dir, 'claude-config'), '-name', `${sid}.jsonl`], { encoding: 'utf8' }).trim()).toBe('');
     expect(git(wt, 'worktree', 'list')).toContain(worktreePath(root, 'eng-10-ticket-10'));
+  });
+});
+
+describe('the ticket’s link at the top of a pull request’s description', () => {
+  const ticket = { id: 't', identifier: 'ENG-9', url: 'https://linear.app/acme/issue/ENG-9/a-slug' };
+  it('goes first, above the text as it is; alone when there is no text', async () => {
+    const { withTicketLink } = await import('../shared/work');
+    expect(withTicketLink('What changed.\n', ticket)).toBe('Linear: [ENG-9](https://linear.app/acme/issue/ENG-9/a-slug)\n\nWhat changed.\n');
+    expect(withTicketLink('  \n', ticket)).toBe('Linear: [ENG-9](https://linear.app/acme/issue/ENG-9/a-slug)');
+    // Work from before tickets kept their address: the identifier.
+    expect(withTicketLink('Text', { id: 't', identifier: 'ENG-9' })).toBe('Linear: ENG-9\n\nText');
+  });
+  it('is not added twice, nor for work without a ticket', async () => {
+    const { withTicketLink } = await import('../shared/work');
+    const linked = '\nTicket: https://linear.app/acme/issue/ENG-9/a-slug\n\nText';
+    expect(withTicketLink(linked, ticket)).toBe(linked);
+    expect(withTicketLink('Text', undefined)).toBe('Text');
+    // Lower down is not at the top: the link still goes first.
+    expect(withTicketLink('Text\n\nhttps://linear.app/acme/issue/ENG-9/a-slug', ticket).startsWith('Linear: [ENG-9]')).toBe(true);
   });
 });

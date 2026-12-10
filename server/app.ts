@@ -15,10 +15,15 @@ import { GitHub } from './github';
 import { AfterMerge, type SettleTiming } from './board';
 import { ImproveStore } from './improve';
 import { LinearClient } from './linearClient';
+import { migrate } from './migrate';
+import { MonitorStore } from './monitor';
+import { ViewedSessions } from './viewedSessions';
+import { monitorApi } from './monitorApi';
 import { linkFolderFor, syncLinks } from './linkFolders';
 import { createNewTicketsApi, keepReplyDrafts } from './newTicketsApi';
 import { pullRequests } from './pullRequests';
 import { KeychainSecret, type SecretStore } from './secrets';
+import { SentryClient } from './sentryClient';
 import { apiGuard, contentSecurityPolicy, hostGuard } from './security';
 import { SessionManager } from './sessions';
 import { createSkillsApi } from './skillsApi';
@@ -49,6 +54,8 @@ export interface FactoryOptions {
   apiOnly?: boolean;
   /** Where the Linear API key is kept (default: the login keychain) and how Linear is reached (tests). */
   linear?: { secret?: SecretStore; fetch?: typeof fetch };
+  /** Where the Sentry auth token is kept (default: the login keychain) and how Sentry is reached (tests). */
+  sentry?: { secret?: SecretStore; fetch?: typeof fetch };
   /** The GitHub CLI (default: FACTORY_GH_PATH, else gh on PATH). */
   gh?: string;
   /** How long Linear's own move after a merge is waited for (tests). */
@@ -91,6 +98,7 @@ export function withChosenModel(adapter: ClaudeCodeAdapter, prefs: () => Pick<Pr
 export async function createFactory(o: FactoryOptions) {
   const token = randomBytes(32).toString('base64url');
   const nonce = randomBytes(16).toString('base64url');
+  await migrate(o.home); // before any store reads what an older version wrote
   const store = new Store(o.home);
   await store.load();
   const improve = new ImproveStore(o.home);
@@ -138,6 +146,9 @@ export async function createFactory(o: FactoryOptions) {
 
   const github = new GitHub(o.gh);
   const prs = pullRequests(work, github);
+  const sentry = new SentryClient(o.sentry?.secret ?? new KeychainSecret('Vactory Sentry auth token', 'sentry'), o.sentry?.fetch);
+  const monitorStore = new MonitorStore(o.home);
+  const monitor = monitorApi({ store, manager, work, linear, improve, investigate, sentry, monitor: monitorStore, prs });
   const app = express();
   app.disable('x-powered-by');
   const server: Server = createServer(app);
@@ -150,10 +161,11 @@ export async function createFactory(o: FactoryOptions) {
     createSystemApi({ store, manager, improve, adapter, system, investigate }),
     createSkillsApi({ store, manager, system, work, home: o.home }),
     createTicketsApi({ store, manager, linear, tickets, system, work }),
-    createNewTicketsApi({ store, manager, linear, tickets, system, work, improve, prs, adapter }),
-    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge, reviews }),
+    createNewTicketsApi({ store, manager, linear, tickets, system, work, improve, prs, adapter, monitor: monitor.tickets }),
+    createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge, reviews, monitor: monitorStore }),
+    monitor.router,
     createPrReviewApi({ store, manager, github, prs, work, reviews, system }),
-    createApi({ store, manager, improve, work, tickets, reviews, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
+    createApi({ store, manager, improve, work, tickets, reviews, viewed: new ViewedSessions(o.home), claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
     (_req: express.Request, res: express.Response) => res.status(404).json({ error: 'This Vactory server does not know that request. If Vactory was updated, restart it.' }),

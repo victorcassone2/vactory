@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { checkIsStale, inReview, type WorkGitSummary, type WorkItem } from '../shared/work';
+import { checkIsStale, inReview, workSessionOf, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { forgetCheckouts } from '../server/git';
@@ -163,7 +163,7 @@ describe('phases (I4)', () => {
     const item = (await factory.work.bySession(projectId, sessionId))!;
     const phase = (to: string, note?: string) => call(`/projects/${projectId}/work/${item.id}/phase`, { method: 'POST', body: { to, note } });
     expect((await phase('done')).status).toBe(400);
-    expect((await phase('pr')).status).toBe(409); // only work with an open pull request returns to Monitor
+    expect((await phase('pr')).status).toBe(409); // only work with an open pull request returns to PRs
     expect((await phase('review')).body.phase).toBe('review');
     const back = (await phase('work', 'Tests are missing')).body;
     expect(back.phase).toBe('work');
@@ -414,11 +414,88 @@ describe('Checks (Step 4)', () => {
     expect(check).toMatchObject({ skill: 'run-specs', sessionId, code: { head: git(wt, 'rev-parse', 'HEAD'), tree: expect.any(String) } });
     expect(saved.sessions.at(-1)).toMatchObject({ sessionId, role: 'check', skill: 'run-specs', checkId });
     const reports = (await call(`/projects/${projectId}/work/${item.id}/checks`)).body;
-    expect(reports).toEqual([{ checkId, finished: true, excerpt: expect.stringContaining('Echo: /run-specs') }]);
+    expect(reports).toEqual([{ checkId, finished: true, run: { state: 'finished', at: expect.any(String) }, excerpt: expect.stringContaining('Echo: /run-specs'), fixes: [] }]);
+    expect(reports[0].excerpt).not.toContain('```fixes');
+    expect(text).toContain('```fixes');
     // The person decides.
     expect((await call(`/projects/${projectId}/work/${item.id}/checks/${checkId}/verdict`, { method: 'POST', body: { result: 'passed' } })).body.checks[0].verdict).toMatchObject({ result: 'passed' });
     expect((await call(`/projects/${projectId}/work/${item.id}/checks/${checkId}/verdict`, { method: 'POST', body: { result: 'maybe' } })).status).toBe(400);
     expect((await call(`/projects/${projectId}/work/${item.id}/checks/nope/verdict`, { method: 'POST', body: { result: 'passed' } })).status).toBe(400);
+  });
+
+  it('F1–F5: a check proposes fixes; the ones chosen go, in the message as edited, to the work session; the work stays in Review', async () => {
+    const { item } = await reviewed();
+    const proposed = [
+      { path: './src/cart.ts', line: 12, severity: 'major', problem: 'Totals round per cart, not per line.', fix: 'Round each line first.', details: 'Ran the specs: 2 failures.' },
+      { severity: 'minor', problem: 'The changelog misses this change.' },
+      { problem: '' }, // nothing to fix: left out
+    ];
+    process.env.FAKE_CLAUDE_FIXES = JSON.stringify(proposed);
+    const { sessionId: checkSession, checkId } = (await call(`/projects/${projectId}/work/${item.id}/checks`, { method: 'POST', body: { skill: 'run-specs' } })).body;
+    delete process.env.FAKE_CLAUDE_FIXES;
+    await waitFor(() => factory.manager.get(checkSession).state.lastTurn, TURN, 'check turn');
+    const [report] = (await call(`/projects/${projectId}/work/${item.id}/checks`)).body;
+    expect(report.fixes).toEqual([
+      { key: expect.stringMatching(/^[0-9a-f]{12}$/), path: 'src/cart.ts', line: 12, severity: 'major', problem: 'Totals round per cart, not per line.', fix: 'Round each line first.', details: 'Ran the specs: 2 failures.' },
+      { key: expect.stringMatching(/^[0-9a-f]{12}$/), severity: 'minor', problem: 'The changelog misses this change.' },
+    ]);
+    expect((await call(`/projects/${projectId}/work/${item.id}/checks`)).body[0].fixes.map((f: any) => f.key)).toEqual(report.fixes.map((f: any) => f.key)); // stable
+    expect(report.excerpt).toContain('Verdict: found issues');
+    expect(report.excerpt).not.toContain('```fixes');
+
+    const note = (await call(`/projects/${projectId}/work/${item.id}/findings`, { method: 'POST', body: { text: 'Name the helper `roundLine`.', source: 'human-review' } })).body.findings.at(-1);
+    const sends = () => factory.manager.get(workSessionOf(item)!.sessionId).state.items.filter((i) => i.kind === 'user').length;
+    const before = { sends: sends(), writes: linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket').length };
+    const fix = (body: object) => call(`/projects/${projectId}/work/${item.id}/fixes`, { method: 'POST', body });
+    // Refused: nothing to send, a check that is not this work's, a note that is not open.
+    expect((await fix({ text: '   ', fixes: [{ checkId, key: report.fixes[0].key }] })).status).toBe(400);
+    expect((await fix({ text: 'x', fixes: [{ checkId: 'nope', key: 'k' }] })).status).toBe(400);
+    await call(`/projects/${projectId}/work/${item.id}/findings/${note.id}`, { method: 'PATCH', body: { status: 'not-fixing' } });
+    expect((await fix({ text: 'x', findings: [note.id] })).status).toBe(400);
+    await call(`/projects/${projectId}/work/${item.id}/findings/${note.id}`, { method: 'PATCH', body: { status: 'open' } });
+    expect(sends()).toBe(before.sends);
+
+    // What the person read and edited is what the session gets (F1), with the first fix and the note only (F2).
+    const text = '1. Round each line first, in src/cart.ts:12.\n   My comment: keep the helper small.\n\n2. Name the helper `roundLine`.';
+    const r = await fix({ text, fixes: [{ checkId, key: report.fixes[0].key }], findings: [note.id] });
+    expect(r.status).toBe(200);
+    const target = workSessionOf(item)!.sessionId;
+    expect(r.body.sessionId).toBe(target);
+    await waitFor(() => factory.manager.get(target).state.items.filter((i) => i.kind === 'user').length > before.sends, TURN, 'sent');
+    expect((factory.manager.get(target).state.items.filter((i) => i.kind === 'user').at(-1) as { text: string }).text).toBe(text);
+    // F3: still in Review, and the ticket was not written. F5: recorded.
+    const after = r.body.item;
+    expect(after.phase).toBe('review');
+    expect(linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket').length).toBe(before.writes);
+    expect(after.checks.find((c: any) => c.id === checkId).sent).toEqual([{ key: report.fixes[0].key, sessionId: target, at: expect.any(String) }]);
+    expect(after.findings.find((f: any) => f.id === note.id).sent).toEqual([{ sessionId: target, at: expect.any(String) }]);
+
+    // A new follow-up session instead, started in Review.
+    const again = await fix({ text: 'The changelog, please.', fixes: [{ checkId, key: report.fixes[1].key }], newSession: true });
+    expect(again.body.sessionId).not.toBe(target);
+    expect(again.body.item.sessions.at(-1)).toMatchObject({ sessionId: again.body.sessionId, role: 'follow-up' });
+    const listed = (await call(`/projects/${projectId}/sessions?limit=50&startedIn=review`)).body.sessions;
+    expect(listed.map((s: any) => s.sessionId)).toContain(again.body.sessionId);
+
+    // A fix made a ticket of, then improved from, is recorded as one finding.
+    const asFinding = { text: 'Totals round per cart, not per line.', source: 'check', checkId, fixKey: report.fixes[0].key, file: 'src/cart.ts' };
+    await call(`/projects/${projectId}/work/${item.id}/findings`, { method: 'POST', body: asFinding });
+    const twice = (await call(`/projects/${projectId}/work/${item.id}/findings`, { method: 'POST', body: asFinding })).body;
+    expect(twice.findings.filter((f: any) => f.fixKey === report.fixes[0].key)).toHaveLength(1);
+    expect((await call(`/projects/${projectId}/work/${item.id}/findings`, { method: 'POST', body: { ...asFinding, checkId: undefined } })).status).toBe(400);
+
+    // Resolve hides a fix (only Vactory's record changes); reopening brings it back; a key that is not a fix's is refused.
+    const resolve = (key: string, resolved: boolean) => call(`/projects/${projectId}/work/${item.id}/checks/${checkId}/resolved`, { method: 'POST', body: { key, resolved } });
+    const k = report.fixes[1].key;
+    expect((await resolve(k, true)).body.checks.find((c: any) => c.id === checkId).resolved).toEqual([{ key: k, at: expect.any(String) }]);
+    expect((await resolve(k, true)).body.checks.find((c: any) => c.id === checkId).resolved).toHaveLength(1); // twice is once
+    expect((await resolve(k, false)).body.checks.find((c: any) => c.id === checkId).resolved).toBeUndefined();
+    expect((await resolve('not-a-key', true)).status).toBe(400);
+    expect((await call(`/projects/${projectId}/work/${item.id}/checks/nope/resolved`, { method: 'POST', body: { key: k, resolved: true } })).status).toBe(400);
+
+    // Only in Review: work sent back to Work is refused.
+    await call(`/projects/${projectId}/work/${item.id}/send-back`, { method: 'POST', body: { note: 'More.' } });
+    expect((await fix({ text: 'x' })).status).toBe(409);
   });
 
   it('I5: shows a verdict as stale after a commit, an edit to a tracked file, or an untracked file changing', async () => {
@@ -585,7 +662,7 @@ describe('Close work and Reopen (B6)', () => {
     expect(factory.manager.get(sessionId).state.items.findLast((i) => i.kind === 'text')).toMatchObject({ text: expect.stringMatching(/nine ten\s*$/) });
   });
 
-  it('closes work from Review, where it stays listed; refuses in Monitor; and /phase cannot close', async () => {
+  it('closes work from Review, where it stays listed; refuses in PRs; and /phase cannot close', async () => {
     const { sessionId, worktree } = await runSession();
     commit(worktreePath(root, worktree!), 'reviewed.ts');
     const { id } = (await review(sessionId)).body;
@@ -739,6 +816,8 @@ describe('Wait for confirmation (B8)', () => {
     const back = (await act(id, 'phase', { to: 'review' })).body;
     expect(back.phase).toBe('review');
     expect(back.waiting).toBeUndefined();
+    // Into Review the ticket stays where it is (B-D12).
+    expect([back.board, linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket').length]).toEqual([undefined, before.writes]);
   });
 
   it('every other way out clears it: sent back, closed, and starting work on the ticket again', async () => {

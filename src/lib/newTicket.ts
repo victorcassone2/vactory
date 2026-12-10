@@ -80,13 +80,14 @@ export function keepReplyDraft(at: { projectId: string; sessionId: string; messa
 }
 
 /** Opens the form: on the draft this already has, else on a new one. `from`: what it comes from, in words. */
-export async function newTicket(about: { source?: TicketSource; quote?: string; from?: string } = {}) {
+/** `title`, `description`: what the form starts from (Monitor's issue), until the person changes it. */
+export async function newTicket({ title = '', description = '', ...about }: { source?: TicketSource; quote?: string; from?: string; title?: string; description?: string } = {}) {
   const { projectId } = getState();
   if (!projectId) return;
   const key = draftKey(projectId, about.source, about.quote);
   await loadDrafts(); // never a new one over one that is kept
   const here = slice().drafts[key];
-  const draft = here && (!isBlank(here) || slice().generating[here.id]) ? here : { id: crypto.randomUUID(), projectId, ...about, prompt: '', title: '', description: '', team: '', project: '', assignToMe: true };
+  const draft = here && (!isBlank(here) || slice().generating[here.id]) ? here : { id: crypto.randomUUID(), projectId, ...about, prompt: '', title, description, team: '', project: '', assignToMe: true };
   set({ drafts: { ...slice().drafts, [key]: draft } });
   show(key);
 }

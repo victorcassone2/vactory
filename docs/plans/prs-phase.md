@@ -1,6 +1,7 @@
-# Plan: Monitor, the phase after the pull request
+# Plan: PRs (first called Monitor), the phase after the pull request
 
 Status: requested by the person on 2026-12-06; implemented on 2026-12-06 on branch `review-phase` (uncommitted). Deviations are in §11.
+Renamed: the screen is PRs since 2026-12-09, and its ids since 2026-12-10; files written with the old names are rewritten once at start (`server/migrate.ts`). *Monitor* is now a different screen (`docs/plans/monitor.md`). This plan keeps the old names; in the code they are now the list and address `prs`, the session role `pr`, the screen sessions were started on `prs`, `WorkItem.prComments` (`PrCommentsRecord`), the preference `prHiddenAuthors`, the routes `/work/:item/pr/activity|threads|seen|address|learn|push`, `server/prActivity.ts` and `src/components/prs/`. Records and addresses written with the old names are read as the new ones.
 Read this whole file, `README.md` (especially "Worktrees and Review"), `docs/plans/review-phase.md` §4 (I1–I9) and `docs/plans/session-kinds.md` §4 and §11 (K1–K6), and `~/.claude/CLAUDE.md` before changing code. Those invariants must keep holding.
 
 ## 1. Why

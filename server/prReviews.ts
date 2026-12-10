@@ -19,7 +19,7 @@ import { CLAUDE_CONFIG, diffRows, FIRST_TIME, isReviewing, MAX_COMMENT, parseRev
 import { deriveStatus, isWorking } from '../shared/session';
 import type { PrRead } from '../shared/work';
 import { badRequest, conflict, notFound, parseBody as body } from './errors';
-import { changedFiles, checkoutListed, commits, diffFile, diffStat, forgetCheckouts, git } from './git';
+import { changedFiles, checkoutListed, commits, diffFile, diffStat, fileAt, forgetCheckouts, git } from './git';
 import { prRef, removeWorktree, type GitHub } from './github';
 import type { PullRequests } from './pullRequests';
 import { clip, prCheckPrompt } from './reviewPrompts';
@@ -268,6 +268,23 @@ export function createPrReviewApi({ store, manager, github, prs, work, reviews, 
     res.json(await diffFile(top, mergeBase, head, path));
   });
 
+  /** A changed file's lines at the review's commit, to show more of it around the diff (read from git's objects, R6). */
+  api.get('/projects/:projectId/prs/:number/file', async (req, res) => {
+    const p = project(req);
+    const number = numberOf(req);
+    const path = String(req.query.path ?? '');
+    const shown = String(req.query.head ?? '');
+    if (!path || path.length > 4096) throw badRequest('path is required');
+    if (!SHA.test(shown)) throw badRequest('head is required');
+    const { top, head, mergeBase } = await pinned(p, number, await prOf(p, number));
+    if (head !== shown) throw conflict('The change moved on since this page read it. Reload it.');
+    const file = (await changedFiles(top, mergeBase, head)).find((f) => f.path === path);
+    if (!file || file.status === 'deleted') throw notFound('This pull request has no such file at its commit.');
+    const r = await fileAt(top, head, path);
+    if ('error' in r) throw conflict(r.error);
+    res.json(r);
+  });
+
   api.get('/projects/:projectId/prs/:number/review', async (req, res) => {
     res.json({ review: await reviews.current(project(req).id, numberOf(req)) });
   });
@@ -325,8 +342,11 @@ export function createPrReviewApi({ store, manager, github, prs, work, reviews, 
   api.put('/projects/:projectId/prs/:number/review/summary', async (req, res) => {
     const p = project(req);
     const number = numberOf(req);
-    const input = body(z.object({ head: HEAD, summary: z.string().max(MAX_COMMENT, 'GitHub takes at most 65,536 characters') }).strict(), req);
+    // `submitted`: how many submissions the page had seen. A save that left before a later Submit review landed
+    // (the text box loses focus when Submit is clicked) is older than the cleared text, and is not kept.
+    const input = body(z.object({ head: HEAD, summary: z.string().max(MAX_COMMENT, 'GitHub takes at most 65,536 characters'), submitted: z.number().int().min(0).optional() }).strict(), req);
     const had = await reviews.current(p.id, number);
+    if (had && input.submitted !== undefined && had.submitted.length > input.submitted) return res.json(had);
     if (!had && !input.summary.trim()) return res.json(null); // nothing to keep, and no review yet
     const start = had ? undefined : (await startOrCheck(p, number, input.head)).start;
     res.json(await reviews.change(p.id, number, (x) => void (x.summary = input.summary), start));
@@ -390,23 +410,27 @@ export function createPrReviewApi({ store, manager, github, prs, work, reviews, 
     if (!r) return res.json([]);
     const top = await repoTop(p.path);
     const rows = new Map<string, Promise<DiffRow[] | undefined>>();
-    const files = new Set((await changedFiles(top, r.mergeBase, r.head)).map((f) => f.path));
+    // Asked often while a check runs: the change's files are read only for a finished one's proposals.
+    let files: Promise<Set<string>> | undefined;
     const reports: PrCheckReport[] = [];
     for (const c of r.checks) {
       const last = await manager.lastReply(p, c.sessionId);
-      if (!last.text) {
-        reports.push({ checkId: c.id, finished: last.finished, proposals: null });
+      const { finished, run } = last;
+      if (!last.text || !finished) {
+        reports.push({ checkId: c.id, finished, run, ...(last.text ? { excerpt: clip(withoutProposals(last.text), 30_000) } : {}), proposals: null });
         continue;
       }
+      files ??= changedFiles(top, r.mergeBase, r.head).then((x) => new Set(x.map((f) => f.path)));
+      const changed = await files;
       // Rows are read for the files a proposal names, once each.
-      const named = new Set([...last.text.matchAll(/"path"\s*:\s*"([^"]{1,4096})"/g)].map((m) => m[1].replace(/^\.?\//, '')).filter((x) => files.has(x)));
+      const named = new Set([...last.text.matchAll(/"path"\s*:\s*"([^"]{1,4096})"/g)].map((m) => m[1].replace(/^\.?\//, '')).filter((x) => changed.has(x)));
       for (const f of named) if (!rows.has(f)) rows.set(f, rowsOf(top, r.mergeBase, r.head, f));
       const known = new Map<string, DiffRow[] | undefined>();
       for (const f of named) known.set(f, await rows.get(f));
-      const parsed = last.finished ? parseReviewComments(last.text, (path) => known.get(path)) : null;
+      const parsed = parseReviewComments(last.text, (path) => known.get(path));
       const handled = new Set(r.proposals.filter((x) => x.checkId === c.id).map((x) => x.key));
       const proposals = parsed?.map((x) => ({ ...x, key: proposalKey(x) })).filter((x) => !handled.has(x.key));
-      reports.push({ checkId: c.id, finished: last.finished, excerpt: clip(withoutProposals(last.text), 30_000), proposals: proposals ?? null });
+      reports.push({ checkId: c.id, finished, run, excerpt: clip(withoutProposals(last.text), 30_000), proposals: proposals ?? null });
     }
     res.json(reports);
   });

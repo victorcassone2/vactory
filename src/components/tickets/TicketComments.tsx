@@ -1,6 +1,6 @@
 /**
  * A ticket's comments as Linear's threads, ending where the person writes the next one. Each thread is
- * a card like Monitor's discussions; resolved threads and bots' fold to one line. A comment is posted only
+ * a card like the discussions in PRs; resolved threads and bots' fold to one line. A comment is posted only
  * when the person sends it (I1), shows at once while it goes, and is kept until Linear has it (I3).
  */
 import { ChevronDown, ChevronRight, LoaderCircle } from 'lucide-react';

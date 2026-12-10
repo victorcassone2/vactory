@@ -356,6 +356,24 @@ export async function diffFile(root: string, from: string, to: string, path: str
   return r.stdout.length > MAX_DIFF ? { diff: r.stdout.slice(0, MAX_DIFF), truncated: true } : { diff: r.stdout, truncated: false };
 }
 
+const MAX_FILE = 2_000_000;
+
+/**
+ * A file's lines at a commit, read from git's objects (nothing is checked out). An error for a file the
+ * commit does not have, a binary one, or one too big to show.
+ */
+export async function fileAt(root: string, ref: string, path: string): Promise<{ lines: string[] } | { error: string }> {
+  const size = await git(root, ['cat-file', '-s', `${safeRef(ref)}:${path}`]);
+  if (!size.ok) return { error: 'The commit does not have this file.' };
+  if (Number(size.stdout) > MAX_FILE) return { error: 'The file is too big to show whole.' };
+  const r = await git(root, ['cat-file', 'blob', `${safeRef(ref)}:${path}`]);
+  if (!r.ok) return { error: 'git could not read the file.' };
+  if (r.stdout.includes('\0')) return { error: 'It is a binary file.' };
+  const lines = r.stdout.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return { lines };
+}
+
 /** Commits reachable from `to` but not `from`, newest first (at most 200). */
 export async function commits(root: string, from: string, to: string): Promise<CommitInfo[]> {
   const r = await git(root, ['log', '--max-count=200', '--format=%H%x1f%s%x1f%an%x1f%cI%x1e', `${safeRef(from)}..${safeRef(to)}`]);
@@ -374,6 +392,15 @@ export async function commits(root: string, from: string, to: string): Promise<C
 export async function diffStat(root: string, from: string, to: string): Promise<string> {
   const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--stat=120', safeRef(from), safeRef(to)]);
   return r.stdout.trim();
+}
+
+/**
+ * The whole change since `from`, committed and not, in the checkout's working tree (tracked files), as a
+ * diff for a prompt: at most `max` characters.
+ */
+export async function changeDiff(root: string, from: string, max = 40_000): Promise<{ diff: string; truncated: boolean }> {
+  const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', safeRef(from)]);
+  return r.stdout.length > max ? { diff: r.stdout.slice(0, max), truncated: true } : { diff: r.stdout, truncated: false };
 }
 
 /** The last commit messages the person wrote on this branch, newest first; anyone's, when none are theirs. */

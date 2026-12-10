@@ -1,7 +1,7 @@
 /**
- * Tickets, Review and Monitor are index pages. Choosing one in the navigation shows the list, whatever was
- * open there before; merged pull requests are in Monitor's only when asked for. A link to a piece of work opens it where the
- * link says, e.g. Monitor's to the change and checks, the one way to see work with an open pull request in Review.
+ * Tickets, Review and PRs are index pages. Choosing one in the navigation shows the list, whatever was
+ * open there before; merged pull requests are in PRs' Mine list only when asked for. A link to a piece of work opens it where the
+ * link says, e.g. PRs' to the change and checks, the one way to see work with an open pull request in Review.
  */
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { WorkItemListed } from '../shared/work';
@@ -34,9 +34,9 @@ beforeAll(async () => {
 });
 beforeEach(() => store.setState((s) => ({ projectId: 'p', workspace: 'work', workList: 'sessions', work: { ...s.work, items: Object.values(items), loaded: true, selected: null } })));
 
-describe('what is shown when Tickets, Review or Monitor is chosen', () => {
+describe('what is shown when Tickets, Review or PRs is chosen', () => {
   it('is the list, not the work or ticket that was open', () => {
-    for (const [list, id] of [['review', 'reviewing'], ['monitor', 'open']] as const) {
+    for (const [list, id] of [['review', 'reviewing'], ['prs', 'open']] as const) {
       store.showList(list);
       store.selectWorkItem(id);
       expect(hash).toBe(`#work/p/${list}/${id}`);
@@ -54,20 +54,20 @@ describe('what is shown when Tickets, Review or Monitor is chosen', () => {
   });
 
   it('merged pull requests are hidden again each time one is chosen', () => {
-    store.showList('monitor');
+    store.showList('prs');
     store.setShowMerged(true);
     store.selectWorkItem('merged');
     expect(store.getState().work).toMatchObject({ showMerged: true, selected: 'merged' });
-    store.showList('monitor');
+    store.showList('prs');
     expect(store.getState().work).toMatchObject({ showMerged: false, selected: null });
   });
 
   it('done work opens from a link to it, e.g. in the Overview’s activity', () => {
-    store.openMonitor('merged');
-    expect(store.getState()).toMatchObject({ workList: 'monitor', work: { selected: 'merged' } });
+    store.openInPrs('merged');
+    expect(store.getState()).toMatchObject({ workList: 'prs', work: { selected: 'merged' } });
   });
 
-  it('Monitor’s link still opens the change and checks in Review, until Review is chosen again', () => {
+  it('PRs’ link still opens the change and checks in Review, until Review is chosen again', () => {
     store.openReview('open');
     expect(store.getState()).toMatchObject({ workList: 'review', work: { selected: 'open' } });
     expect(hash).toBe('#work/p/review/open');
@@ -75,14 +75,14 @@ describe('what is shown when Tickets, Review or Monitor is chosen', () => {
     expect(store.getState().work.selected).toBeNull();
   });
 
-  it('a created pull request takes the person to Monitor, unless they have gone elsewhere', () => {
+  it('a created pull request takes the person to PRs, unless they have gone elsewhere', () => {
     const created = (from: Partial<ReturnType<Store['getState']>>, selected: string) => {
       store.setState((s) => ({ ...from, work: { ...s.work, selected } }));
-      store.followToMonitor('open');
+      store.followToPrs('open');
       const { workspace, workList, work } = store.getState();
       return [workspace, workList, work.selected];
     };
-    expect(created({ workList: 'review' }, 'open')).toEqual(['work', 'monitor', 'open']);
+    expect(created({ workList: 'review' }, 'open')).toEqual(['work', 'prs', 'open']);
     expect(created({ workList: 'review' }, 'reviewing')).toEqual(['work', 'review', 'reviewing']);
     expect(created({ workList: 'sessions' }, 'open')).toEqual(['work', 'sessions', 'open']);
     expect(created({ workspace: 'overview', workList: 'review' }, 'open')).toEqual(['overview', 'review', 'open']);

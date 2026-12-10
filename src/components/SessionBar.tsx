@@ -16,7 +16,7 @@ import { CreatedTickets } from './NewTicket';
 import { flag } from './Observation';
 import { WorkTicketStatus } from './TicketStatus';
 
-const ROLE: Record<WorkSessionRole, string> = { work: 'the work', 'follow-up': 'a follow-up', monitor: 'addressing review comments on the pull request', check: 'a check', improve: 'improving the system' };
+const ROLE: Record<WorkSessionRole, string> = { work: 'the work', 'follow-up': 'a follow-up', pr: 'addressing review comments on the pull request', check: 'a check', improve: 'improving the system' };
 
 export function SessionBar({ sessionId }: { sessionId: string }) {
   const state = useStore((s) => s.sessionStates[sessionId]);

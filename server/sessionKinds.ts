@@ -20,19 +20,20 @@ export interface KindSources {
 /** When a session has several records (only with data from before kinds existed), the first kind here wins (K-D1). */
 const PRECEDENCE: SessionKind[] = ['check', 'improve', 'refine', 'work'];
 
-/** A Monitor session changes code on the pull request's branch: it is work (M7). */
-const ROLE_KIND: Record<WorkSessionRole, SessionKind> = { work: 'work', 'follow-up': 'work', monitor: 'work', check: 'check', improve: 'improve' };
+/** A PR session changes code on the pull request's branch: it is work (M7). */
+const ROLE_KIND: Record<WorkSessionRole, SessionKind> = { work: 'work', 'follow-up': 'work', pr: 'work', check: 'check', improve: 'improve' };
 
 /** The screen a work item's session was started on (K7). */
 function startedIn(item: WorkItem, s: WorkSession): SessionOrigin | undefined {
+  if (s.startedIn) return s.startedIn;
   switch (s.role) {
     case 'follow-up':
     case 'check':
       return 'review';
-    case 'monitor':
-      return 'monitor';
+    case 'pr':
+      return 'prs';
     case 'improve':
-      return s.skill ? 'review' : 'monitor'; // Reflect on this work runs a skill, in Review; Learn from these runs none, in Monitor
+      return s.skill ? 'review' : 'prs'; // Reflect on this work runs a skill, in Review; Learn from these runs none, in PRs
     default:
       return item.ticket && !s.joined ? 'tickets' : undefined; // Start work; else New session, or a session Start Review added
   }
@@ -49,13 +50,13 @@ export async function sessionKinds(projectId: string, { tickets, work, improve, 
   for (const l of refines) add(l.sessionId, { kind: 'refine', startedIn: 'tickets', about: { identifier: l.identifier, ...(l.title ? { ticketTitle: l.title } : {}), ...(l.skill ? { skill: l.skill } : {}) } });
   for (const i of items) {
     for (const s of i.sessions) {
-      const pr = s.role === 'monitor' && i.pr?.number ? { pr: i.pr.number } : {};
+      const pr = s.role === 'pr' && i.pr?.number ? { pr: i.pr.number } : {};
       const from = startedIn(i, s);
       add(s.sessionId, { kind: ROLE_KIND[s.role] ?? 'work', ...(from ? { startedIn: from } : {}), about: { workItemId: i.id, ...(i.ticket ? { identifier: i.ticket.identifier, ...(i.ticket.title ? { ticketTitle: i.ticket.title } : {}) } : {}), ...(s.skill ? { skill: s.skill } : {}), ...pr } });
     }
   }
   // Checks of someone else's pull request, started in PRs (R8).
-  for (const r of prReviews) for (const c of r.checks) add(c.sessionId, { kind: 'check', startedIn: 'monitor', about: { pr: r.pr.number, skill: c.skill } });
+  for (const r of prReviews) for (const c of r.checks) add(c.sessionId, { kind: 'check', startedIn: 'prs', about: { pr: r.pr.number, skill: c.skill } });
   for (const l of improvements.sessions) {
     // Sessions about an observation from before this was recorded count as started in Improve.
     const from = l.startedIn ?? (l.purpose === 'investigate-observation' ? 'improve' : undefined);

@@ -8,7 +8,7 @@ import { useStore, workHref, type WorkList } from '../lib/store';
 
 export type IndexList = Exclude<WorkList, 'sessions'>;
 
-const NAME: Record<IndexList, string> = { tickets: 'Tickets', review: 'Review', monitor: 'PRs' };
+const NAME: Record<IndexList, string> = { tickets: 'Tickets', review: 'Review', prs: 'PRs', monitor: 'Monitor' };
 
 /** How far each list was scrolled, so that coming back to it is coming back to the same place. */
 const scrolled = new Map<string, number>();

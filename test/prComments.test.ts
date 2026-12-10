@@ -4,7 +4,7 @@
  * neither shown nor counted as new. A decision is kept even without text: the merge checks read it.
  */
 import { describe, expect, it } from 'vitest';
-import { normalizeActivity } from '../server/monitor';
+import { normalizeActivity } from '../server/prActivity';
 import { changesRequestedBy, isBotSummary, newestFirst, reviewStatus } from '../shared/work';
 
 const at = (m: number) => new Date(Date.UTC(2026, 0, 2, 10, m)).toISOString();

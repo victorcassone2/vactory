@@ -36,7 +36,7 @@ import { ConnectLinear } from './ConnectLinear';
 import { DescriptionEditor, hasDraft } from './DescriptionEditor';
 import { Drafts } from './Drafts';
 import { LatestSession } from './LatestSession';
-import { SessionLine } from '../SessionLine';
+import { byNewestStart, SessionLine } from '../SessionLine';
 import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
 import { StatusMenu } from '../TicketStatus';
 import { StartWork } from './StartWork';
@@ -97,7 +97,7 @@ export function TicketsWorkspace() {
   }, [connected]);
   useEffect(() => {
     void loadTicketSkills();
-    // Checks, follow-ups, Monitor sessions and reflections start on other screens: read them when Tickets opens.
+    // Checks, follow-ups, PR sessions and reflections start on other screens: read them when Tickets opens.
     void loadTicketLinks();
   }, [projectId]);
 
@@ -531,7 +531,7 @@ function TicketSessions({ ticket }: { ticket: TicketDetail }) {
       <h3>Sessions</h3>
       {source ? <CameFrom source={source} /> : null}
       {links.length === 0 ? <p className="small">None yet.</p> : null}
-      {links.map((l) => (
+      {byNewestStart(links).map((l) => (
         <SessionLine key={l.sessionId} sessionId={l.sessionId} label={`${l.purpose === 'refine' ? 'Refine' : ROLE_LABEL[l.purpose]}${l.skill ? ` · /${l.skill}` : ''}`} createdAt={l.createdAt} />
       ))}
     </section>

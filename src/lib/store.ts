@@ -14,6 +14,8 @@ import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, T
 import type { Attachment } from '../../shared/attachments';
 import { inReview, isNewComment, workSessionOf, type MergeMethod, type OpenPrList, type PrActivity, type PrRead, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
+import { loadMonitor, pollMonitor } from './monitor';
+import { EMPTY_MONITOR, type MonitorState } from './monitorState';
 
 export interface Project {
   id: string;
@@ -27,7 +29,7 @@ export type Workspace = 'overview' | 'work' | 'system' | 'skills' | 'improve';
 /** What the System map has selected: a category, the engine (effective configuration), outcomes, or the improvement loop. */
 export type SystemSelection = CategoryId | 'engine' | 'outcomes' | 'loop';
 /** Work's lists, in the order of the work: tickets, then sessions, then review before a pull request, then the pull request's review comments. */
-export type WorkList = 'tickets' | 'sessions' | 'review' | 'monitor';
+export type WorkList = 'tickets' | 'sessions' | 'review' | 'prs' | 'monitor';
 
 /** Which sessions Work › Sessions lists: all, or those started on one screen. A session started anywhere else is only in All. */
 export type SessionFilter = 'all' | SessionOrigin;
@@ -35,7 +37,8 @@ export const SESSION_FILTERS: { id: SessionFilter; label: string; empty: string 
   { id: 'all', label: 'All', empty: 'No Claude Code sessions in this project yet.' },
   { id: 'tickets', label: 'Tickets', empty: 'No sessions started from a ticket in this project yet.' },
   { id: 'review', label: 'Review', empty: 'No sessions started in Review in this project yet.' },
-  { id: 'monitor', label: 'PRs', empty: 'No sessions started in PRs in this project yet.' },
+  { id: 'prs', label: 'PRs', empty: 'No sessions started in PRs in this project yet.' },
+  { id: 'monitor', label: 'Monitor', empty: 'No sessions started in Monitor in this project yet.' },
   { id: 'improve', label: 'Improve', empty: 'No sessions started in Improve in this project yet.' },
 ];
 
@@ -208,18 +211,16 @@ export interface AppState {
     items: WorkItemListed[];
     loaded: boolean;
     error: string | null;
-    /** The item Review (or Monitor) shows; null: its list. */
+    /** The item Review (or PRs) shows; null: its list. */
     selected: string | null;
-    /** Whether Monitor's list shows its latest merged pull requests; hidden again each time a list is chosen in the navigation. */
+    /** Whether PRs shows its latest merged pull requests; hidden again each time a list is chosen in the navigation. */
     showMerged: boolean;
     /** The page of all merged pull requests on screen, from 1; null: not that page. */
     mergedPage: number | null;
-    /** PRs' tab: the pull requests of Vactory's work (Mine), or every open one in the repository (Open PRs). */
-    prsTab: 'mine' | 'open';
-    /** The pull request Open PRs shows, by number; null: its list. */
+    /** The pull request PRs shows by number (one that is not in Mine: anyone's in the repository); null: none. */
     openNumber: number | null;
   };
-  /** PRs › Open PRs: the repository's open pull requests, and each one opened, as GitHub returned them (never stored). */
+  /** PRs below Mine: the repository's open pull requests, and each one opened, as GitHub returned them (never stored). */
   openPrs: {
     list: OpenPrList | null;
     /** Which of them GitHub asks the person to review (null: gh could not say), and which they are reviewing here (R-D9). */
@@ -228,17 +229,19 @@ export interface AppState {
     activity: Record<number, PrRead>;
     errors: Record<number, string>;
   };
-  /** Monitor: each pull request's comments as GitHub returned them at the last read (by work item; never stored). */
-  monitor: {
+  /** Monitor: what staging and production report (docs/plans/monitor.md; src/lib/monitor.ts). */
+  monitor: MonitorState;
+  /** PRs: each pull request's comments as GitHub returned them at the last read (by work item; never stored). */
+  prs: {
     activity: Record<string, PrActivity>;
     /** Why a pull request could not be read; an unread pull request is never shown as having no comments. */
     errors: Record<string, string>;
-    /** Authors whose comments are hidden, per project (the monitorHiddenAuthors preference). */
+    /** Authors whose comments are hidden, per project (the prHiddenAuthors preference). */
     hidden: Record<string, string[]>;
   };
 }
 
-/** In the URL in place of a ticket, and of a piece of work in Monitor (no identifier or id looks like them). */
+/** In the URL in place of a ticket, and of a piece of work in PRs (no identifier or id looks like them). */
 const DRAFTS_SEGMENT = 'drafts';
 const MERGED_SEGMENT = 'merged';
 const OPEN_SEGMENT = 'open';
@@ -288,9 +291,10 @@ let state: AppState = {
   newTicket: { open: null, drafts: {}, generating: {}, options: null, error: null },
   ticketSkills: null,
   worktrees: null,
-  work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, prsTab: 'mine', openNumber: null },
+  work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, openNumber: null },
   openPrs: { list: null, groups: null, error: null, activity: {}, errors: {} },
-  monitor: { activity: {}, errors: {}, hidden: {} },
+  prs: { activity: {}, errors: {}, hidden: {} },
+  monitor: EMPTY_MONITOR(),
   reviewSkills: null,
   improveSkills: null,
   reviewSkillList: [],
@@ -316,8 +320,8 @@ function loadSidebar(): SidebarState {
       navWidth: width(v.navWidth),
       sessionsHidden: v.sessionsHidden === true,
       listWidth: width(v.listWidth),
-      workList: v.work === 'tickets' || v.work === 'review' || v.work === 'monitor' ? v.work : 'sessions',
-      sessionFilter: SESSION_FILTERS.some((f) => f.id === v.filter) ? v.filter : 'all',
+      workList: v.work === 'tickets' || v.work === 'review' || v.work === 'prs' || v.work === 'monitor' ? v.work : 'sessions',
+      sessionFilter: SESSION_FILTERS.some((f) => f.id === v.filter) ? (v.filter as SessionFilter) : 'all',
     };
   } catch {
     return { navHidden: false, navWidth: null, sessionsHidden: false, listWidth: null, workList: 'sessions', sessionFilter: 'all' };
@@ -427,7 +431,8 @@ export function onDrafts(fn: () => void) {
   draftsChanged = fn;
 }
 
-function onMessage(m: ServerMessage) {
+/** What the server says over the WebSocket. Exported for tests. */
+export function onMessage(m: ServerMessage) {
   switch (m.type) {
     case 'drafts':
       return draftsChanged?.();
@@ -450,11 +455,11 @@ function onMessage(m: ServerMessage) {
       // A run ended in a session Vactory may have recorded since it was first seen (a check, a refine…).
       const kind = state.kinds[m.sessionId];
       if (m.turnEndedAt && m.turnEndedAt !== state.statuses[m.sessionId]?.turnEndedAt && (kind === undefined || kind === 'other')) void loadKinds();
-      // A status change is activity now: the row's "x min ago" should say so before the list is next fetched.
+      // A status change is activity now: the row says so before the list's next read. It keeps its place: the list is in the order the person opened sessions.
       const changed = before !== undefined && before !== m.status;
       setState((s) => ({
         statuses: { ...s.statuses, [m.sessionId]: { projectId: m.projectId, status: m.status, attention: m.attention, live: m.live, title: m.title, turnEndedAt: m.turnEndedAt, background: m.background } },
-        ...(changed ? { sessions: s.sessions.map((x) => (x.sessionId === m.sessionId ? { ...x, lastModified: Date.now() } : x)) } : {}),
+        ...(changed ? { sessions: activeNow(s.sessions, m.sessionId) } : {}),
       }));
       if (m.projectId !== state.projectId) return;
       // New sessions appear in the list; finished turns may have given the session a title.
@@ -468,6 +473,17 @@ function onMessage(m: ServerMessage) {
       else toast(m.message, 'error');
       return;
   }
+}
+
+/** The list with this session active now: its time is now, in the same place. A session not in the list is left to the next read. */
+export function activeNow(list: SessionListItem[], sessionId: string, at = Date.now()): SessionListItem[] {
+  return list.some((x) => x.sessionId === sessionId) ? list.map((x) => (x.sessionId === sessionId ? { ...x, lastModified: at } : x)) : list;
+}
+
+/** The list with this session just opened: first, where the server's order (most recently opened first) puts it. */
+export function openedNow(list: SessionListItem[], sessionId: string): SessionListItem[] {
+  const row = list.find((x) => x.sessionId === sessionId);
+  return row && row !== list[0] ? [row, ...list.filter((x) => x !== row)] : list;
 }
 
 function omit<T extends object>(o: T, key: string): T {
@@ -538,7 +554,7 @@ export async function boot() {
     ticketSkills: prefs.ticketSkills ?? null,
     reviewSkills: prefs.reviewSkills ?? null,
     improveSkills: prefs.improveSkills ?? null,
-    monitor: { activity: {}, errors: {}, hidden: prefs.monitorHiddenAuthors ?? {} },
+    prs: { activity: {}, errors: {}, hidden: prefs.prHiddenAuthors ?? {} },
   });
   connect();
   if (projectId) applyHash();
@@ -548,6 +564,7 @@ export async function boot() {
   void loadLinear();
   void loadLinearConnection();
   void loadTicketLinks();
+  void loadMonitor();
   // Sessions also change outside Vactory (a terminal, another window): keep the list current while it is visible.
   setInterval(() => {
     if (document.visibilityState !== 'visible') return;
@@ -555,13 +572,15 @@ export async function boot() {
     if (state.workspace === 'overview') void loadOverview(false);
   }, 60_000);
   // New review comments show up without a click: every open pull request, every 5 minutes, while visible (M-D3).
-  setInterval(() => document.visibilityState === 'visible' && pollMonitor(), MONITOR_POLL);
+  setInterval(() => document.visibilityState === 'visible' && pollPrs(), PR_POLL);
+  // New issues in staging and production show up the same way, while Monitor is set up (S-D5).
+  setInterval(() => document.visibilityState === 'visible' && void pollMonitor(), PR_POLL);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refreshSessions());
 }
 
 /**
  * #overview/<project>, #work/<project>/<session>, #work/<project>/tickets/<identifier>, #work/<project>/review/<item>,
- * #work/<project>/monitor/<item> (PRs, Mine), #work/<project>/monitor/open/<number> (PRs, Open PRs), #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>;
+ * #work/<project>/prs/<item> (PRs, Mine), #work/<project>/prs/open/<number> (PRs, anyone's; without a number, the list), #system/<project>/<selection>/<artifact>, #improve/<project>/<observation>;
  * the older #<project>/<session> still works.
  */
 function readHash() {
@@ -580,20 +599,24 @@ function applyHash() {
   if (h.workspace === 'work' && h.a === 'tickets') {
     setSidebar({ workList: 'tickets' });
     setTickets(h.b === DRAFTS_SEGMENT ? { selected: null, drafts: true } : { selected: h.b, drafts: false });
-  } else if (h.workspace === 'work' && (h.a === 'review' || h.a === 'monitor')) {
+  } else if (h.workspace === 'work' && (h.a === 'review' || h.a === 'prs')) {
     setSidebar({ workList: h.a });
-    const merged = h.a === 'monitor' && h.b === MERGED_SEGMENT;
-    const open = h.a === 'monitor' && h.b === OPEN_SEGMENT;
+    const merged = h.a === 'prs' && h.b === MERGED_SEGMENT;
+    const open = h.a === 'prs' && h.b === OPEN_SEGMENT;
     const number = Number(h.c);
     setWork({
       selected: merged || open ? null : h.b,
       mergedPage: merged ? Math.max(1, Math.floor(Number(h.c)) || 1) : null,
-      prsTab: open ? 'open' : 'mine',
       openNumber: open && Number.isSafeInteger(number) && number > 0 ? number : null,
     });
+  } else if (h.workspace === 'work' && h.a === 'monitor') {
+    setSidebar({ workList: 'monitor' });
+    const issue = h.b === 'sentry' && h.c ? h.c : null;
+    setState((s) => ({ monitor: { ...s.monitor, selected: issue, tab: issue ? s.monitor.tab : h.b === 'performance' || h.b === 'health' ? h.b : 'errors' } }));
   } else if (h.workspace === 'work') {
-    // The named session first, so the one open until now is never on screen (and seen) in between.
-    if (h.a !== state.activeSessionId) void openSession(h.a);
+    // The named session first, so the one open until now is never on screen (and seen) in between. Opened
+    // by its address (a new tab, Back, a pasted link), it is listed as when opened from elsewhere.
+    if (h.a !== state.activeSessionId) void (h.a ? openListed(h.a) : openSession(null));
     if (state.workList !== 'sessions') setSidebar({ workList: 'sessions' });
   }
   if (h.workspace === 'system') setState((s) => ({ system: { ...s.system, selection: h.a as SystemSelection | null, artifactId: h.a ? h.b : null } }));
@@ -632,7 +655,7 @@ export async function refreshSessions() {
   if (!projectId) return setState({ sessions: [], sessionsWaiting: [] });
   setState({ sessionsLoading: true });
   try {
-    const query = `limit=${state.sessionsLimit}${sessionFilter === 'all' ? '' : `&startedIn=${sessionFilter}`}`;
+    const query = `limit=${state.sessionsLimit}&order=viewed${sessionFilter === 'all' ? '' : `&startedIn=${sessionFilter}`}`;
     const r = await api<{ sessions: SessionListItem[]; hasMore: boolean; waiting: string[] }>(`/projects/${projectId}/sessions?${query}`);
     // An answer for another project or another filter is no longer what the list shows.
     if (state.projectId !== projectId || state.sessionFilter !== sessionFilter) return;
@@ -688,13 +711,15 @@ export function selectProject(projectId: string) {
     improve: { ...s.improve, observations: [], experiments: [], sessions: [], loaded: false, error: null, selectedId: null, creating: false },
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
     tickets: { ...s.tickets, links: [], skills: [], created: [] },
-    work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, prsTab: 'mine', openNumber: null },
+    work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, openNumber: null },
     openPrs: { list: null, groups: null, error: null, activity: {}, errors: {} },
-    monitor: { ...s.monitor, activity: {}, errors: {} },
+    prs: { ...s.prs, activity: {}, errors: {} },
+    monitor: { ...EMPTY_MONITOR(), tab: s.monitor.tab, filters: s.monitor.filters },
     overview: { sessions: null, tickets: null, ticketsMore: false, ticketsError: null, readAt: null },
   }));
   writeHash();
   void loadTicketLinks(); // a session's link to its ticket shows in Work, not only under Tickets
+  void loadMonitor(); // whether Monitor is set up, and its dot in the navigation
   if (state.workspace === 'system') void loadSystem();
   if (state.workspace === 'improve') void loadImprove();
   void loadSkills(); // the navigation's dot says when an item is neither committed nor ignored
@@ -714,11 +739,14 @@ export async function openSession(sessionId: string | null) {
   if (prev && prev !== sessionId) unsubscribe(prev);
   const known = sessionId ? state.sessionStates[sessionId] : undefined;
   const attention = sessionId ? (known ? attentionOf(known) : state.statuses[sessionId]?.attention) : null;
-  setState({ activeSessionId: sessionId, inspectorOpen: !!attention, ...(attention ? { inspectorTab: 'context' } : {}) });
+  setState((s) => ({ activeSessionId: sessionId, inspectorOpen: !!attention, ...(attention ? { inspectorTab: 'context' } : {}), sessions: sessionId ? openedNow(s.sessions, sessionId) : s.sessions }));
   if (sessionId && state.projectId) subscribe(state.projectId, sessionId);
   writeHash();
+  if (!sessionId || !state.projectId) return;
+  // The list is in the order the person opened sessions; the server then lists this one first.
+  await api(`/projects/${state.projectId}/sessions/${sessionId}/viewed`, { method: 'POST' }).catch(() => {});
   // One the list does not show yet may be of this tab: just started, or older than its page.
-  if (sessionId && !state.sessions.some((x) => x.sessionId === sessionId)) await refreshSessions();
+  if (!state.sessions.some((x) => x.sessionId === sessionId)) await refreshSessions();
 }
 
 /** Opens a session from outside the list, which then has it: the list goes to All when its tab is for sessions started elsewhere. */
@@ -790,17 +818,17 @@ export function setInspector(patch: Partial<Pick<AppState, 'inspectorOpen' | 'in
   if (Object.keys(persisted).length) savePreferences(persisted);
 }
 
-/** One vocabulary for session state, used by the sidebar, the session header and the inspector. */
-export function presentStatus(status: SessionStatus, attention: Attention, background = 0): { label: string; tone: 'red' | 'amber' | 'green' | 'gray' } {
+/** One vocabulary for session state, used by the sidebar, the session header and the inspector. At work: Claude Code's spinner; completed: green. */
+export function presentStatus(status: SessionStatus, attention: Attention, background = 0): { label: string; tone: 'red' | 'amber' | 'working' | 'green' | 'gray' } {
   if (status === 'error') return { label: 'Error', tone: 'red' };
   if (attention === 'abnormality') return { label: 'Attention needed', tone: 'red' };
   if (status === 'waiting_permission') return { label: 'Permission needed', tone: 'amber' };
   if (status === 'waiting_input' || attention === 'decision') return { label: 'Decision needed', tone: 'amber' };
-  if (status === 'running') return { label: 'Running', tone: 'green' };
-  if (status === 'starting') return { label: 'Starting', tone: 'green' };
-  if (background) return { label: 'In the background', tone: 'green' };
+  if (status === 'running') return { label: 'Running', tone: 'working' };
+  if (status === 'starting') return { label: 'Starting', tone: 'working' };
+  if (background) return { label: 'In the background', tone: 'working' };
   if (status === 'interrupted') return { label: 'Interrupted', tone: 'gray' };
-  if (status === 'completed') return { label: 'Completed', tone: 'gray' };
+  if (status === 'completed') return { label: 'Completed', tone: 'green' };
   return { label: 'Idle', tone: 'gray' };
 }
 
@@ -811,11 +839,23 @@ const seg = (v: string | null | undefined) => (v ? `/${encodeURIComponent(v)}` :
 /** The address of one of Work's index pages, or of one thing listed there: a link to it can also be opened in a new tab. */
 export const workHref = (s: AppState, list: Exclude<WorkList, 'sessions'>, id?: string | null) => `#work/${s.projectId}/${list}${seg(id)}`;
 
-/** The address of PRs' Open PRs tab, or of one pull request there. */
-export const openPrsHref = (s: AppState, number?: number | null) => `${workHref(s, 'monitor', OPEN_SEGMENT)}${number ? `/${number}` : ''}`;
+/** A session's address, as writeHash writes it. */
+export const sessionHref = (s: AppState, sessionId: string) => `#work/${s.projectId}${seg(sessionId)}`;
+
+/** A check's session opens in a new tab, so the Review or PRs page it was opened from stays as it is. */
+export function openSessionTab(sessionId: string) {
+  window.open(sessionHref(state, sessionId), '_blank', 'noopener');
+}
+
+/** The address of a pull request in PRs that is not Mine's, by number; without one, PRs itself. */
+export const openPrsHref = (s: AppState, number?: number | null) => `${workHref(s, 'prs', OPEN_SEGMENT)}${number ? `/${number}` : ''}`;
+
+/** The address of Monitor's tab, or of one issue (named with its source, so another source's ids never collide). */
+export const monitorHref = (s: AppState, issue?: string | null, tab: 'errors' | 'performance' | 'health' = 'errors') =>
+  issue ? `${workHref(s, 'monitor', 'sentry')}/${encodeURIComponent(issue)}` : tab === 'errors' ? workHref(s, 'monitor') : workHref(s, 'monitor', tab);
 
 /** The address of a page of all the merged pull requests. */
-export const mergedHref = (s: AppState, page = 1) => `${workHref(s, 'monitor', MERGED_SEGMENT)}${page > 1 ? `/${page}` : ''}`;
+export const mergedHref = (s: AppState, page = 1) => `${workHref(s, 'prs', MERGED_SEGMENT)}${page > 1 ? `/${page}` : ''}`;
 
 /** What is written to the URL until the current event is handled belongs to a step already made. */
 let stepped = false;
@@ -842,9 +882,11 @@ export function writeHash() {
         ? `#improve/${s.projectId}${seg(s.improve.selectedId)}`
         : s.workList === 'sessions'
           ? `#work/${s.projectId}${seg(s.activeSessionId)}`
-          : s.workList === 'monitor' && s.work.mergedPage
+          : s.workList === 'monitor'
+            ? monitorHref(s, s.monitor.selected, s.monitor.tab)
+          : s.workList === 'prs' && s.work.mergedPage
             ? mergedHref(s, s.work.mergedPage)
-            : s.workList === 'monitor' && s.work.prsTab === 'open'
+            : s.workList === 'prs' && s.work.openNumber
               ? openPrsHref(s, s.work.openNumber)
               : workHref(s, s.workList, s.workList !== 'tickets' ? s.work.selected : s.tickets.drafts ? DRAFTS_SEGMENT : s.tickets.selected);
   if (hash === location.hash) return;
@@ -873,7 +915,7 @@ export function toggleNav() {
 }
 
 /**
- * Opens a list, in the workspace it belongs to. Tickets, Review, Monitor and Skills open on their index
+ * Opens a list, in the workspace it belongs to. Tickets, Review, PRs and Skills open on their index
  * page, not on what was last open there: Back returns to that.
  */
 export function showList(list: WorkList | 'system' | 'skills' | 'improve') {
@@ -884,7 +926,8 @@ export function showList(list: WorkList | 'system' | 'skills' | 'improve') {
     setWorkspace(list);
   } else {
     setTickets({ selected: null, drafts: false });
-    setWork({ selected: null, showMerged: false, mergedPage: null, prsTab: 'mine', openNumber: null });
+    setWork({ selected: null, showMerged: false, mergedPage: null, openNumber: null });
+    setState((s) => ({ monitor: { ...s.monitor, selected: null } }));
     setSidebar({ workList: list });
     setWorkspace('work');
   }
@@ -1257,7 +1300,7 @@ export async function loadWork() {
     if (state.projectId !== projectId) return;
     setWork({ items, loaded: true, error: null });
     // Open pull requests not read yet (the navigation's dot needs them); the poll keeps them current.
-    for (const i of items) if (i.phase === 'pr' && i.pr?.url && !state.monitor.activity[i.id] && !state.monitor.errors[i.id]) void loadMonitor(i.id);
+    for (const i of items) if (i.phase === 'pr' && i.pr?.url && !state.prs.activity[i.id] && !state.prs.errors[i.id]) void loadPrActivity(i.id);
   } catch (err) {
     if (state.projectId === projectId) setWork({ error: (err as Error).message });
   }
@@ -1269,42 +1312,42 @@ export function upsertWorkItem(item: WorkItem) {
     const prev = s.work.items.find((x) => x.id === item.id);
     const listed: WorkItemListed = { ...item, checkoutExists: prev?.checkoutExists ?? true };
     // A new pull request replaced the one these comments are from.
-    const stale = !!s.monitor.activity[item.id] && s.monitor.activity[item.id].pr.url !== item.pr?.url;
-    return { ...(stale ? { monitor: { ...s.monitor, activity: omit(s.monitor.activity, item.id) } } : {}), work: { ...s.work, items: prev ? s.work.items.map((x) => (x.id === item.id ? listed : x)) : [listed, ...s.work.items] } };
+    const stale = !!s.prs.activity[item.id] && s.prs.activity[item.id].pr.url !== item.pr?.url;
+    return { ...(stale ? { prs: { ...s.prs, activity: omit(s.prs.activity, item.id) } } : {}), work: { ...s.work, items: prev ? s.work.items.map((x) => (x.id === item.id ? listed : x)) : [listed, ...s.work.items] } };
   });
 }
 
 export function selectWorkItem(id: string | null) {
-  setWork({ selected: id, mergedPage: null, prsTab: 'mine', openNumber: null });
+  setWork({ selected: id, mergedPage: null, openNumber: null });
   writeHash();
 }
 
-/** Shows or hides merged pull requests at the end of Monitor's list. */
+/** Shows or hides merged pull requests at the end of PRs. */
 export const setShowMerged = (showMerged: boolean) => setWork({ showMerged });
 
-/** Opens Review on an item, also one whose pull request is open (Monitor's link to its change and checks). */
+/** Opens Review on an item, also one whose pull request is open (PRs' link to its change and checks). */
 export function openReview(id: string) {
   showList('review');
   selectWorkItem(id);
 }
 
-/** Opens an item's pull request in Monitor. */
-export function openMonitor(id: string) {
-  showList('monitor');
+/** Opens an item's pull request in PRs. */
+export function openInPrs(id: string) {
+  showList('prs');
   selectWorkItem(id);
 }
 
-/** The pull request is created: the work is in Monitor now, which opens on it if the person is still looking at it in Review. */
-export function followToMonitor(id: string) {
-  if (state.workspace === 'work' && state.workList === 'review' && state.work.selected === id) openMonitor(id);
+/** The pull request is created: the work is in PRs now, which opens on it if the person is still looking at it in Review. */
+export function followToPrs(id: string) {
+  if (state.workspace === 'work' && state.workList === 'review' && state.work.selected === id) openInPrs(id);
 }
 
 /**
  * Where a piece of work is looked at now: its session until the person moves it to Review (and after they
- * closed it straight from Work), then Review, then Monitor once its pull request is open.
+ * closed it straight from Work), then Review, then PRs once its pull request is open.
  */
 export function openWork(item: Pick<WorkItem, 'id' | 'phase' | 'history' | 'sessions'>) {
-  if (item.phase === 'pr') return openMonitor(item.id);
+  if (item.phase === 'pr') return openInPrs(item.id);
   if (inReview(item)) return openReview(item.id);
   const s = workSessionOf(item) ?? item.sessions.at(-1);
   if (s) void goToSession(s.sessionId);
@@ -1330,7 +1373,7 @@ export async function waitForConfirmation(id: string, on: string) {
   upsertWorkItem(await workAction(id, 'wait', { on }));
 }
 
-/** The wait is over and there is something to review; or the open pull request was worked on and goes back to Monitor. */
+/** The wait is over and there is something to review; or the open pull request was worked on and goes back to PRs. */
 export async function moveWork(id: string, to: 'review' | 'pr') {
   const { board, ...item } = await workAction<WorkItem & { board?: BoardResult }>(id, 'phase', { to });
   upsertWorkItem(item);
@@ -1368,7 +1411,7 @@ export async function sendBack(id: string, input: { note: string; findings: stri
   reportBoard(r.item.ticket?.id, r.board);
 }
 
-/** Commit, in Review or Monitor: the files the person ticked, as the page shows them (`head` and `tree`). */
+/** Commit, in Review or PRs: the files the person ticked, as the page shows them (`head` and `tree`). */
 export const commitWork = (id: string, input: { message: string; paths: string[]; head: string; tree: string }) => workAction<{ head: string; branch: string }>(id, 'commit', input);
 
 /** A message for these files, in the way the person writes theirs; no session is opened. `message`: what they have so far. */
@@ -1388,12 +1431,28 @@ export async function runCheck(itemId: string, skill: string) {
   return r;
 }
 
+/** Resolve a check's fix, which hides it, or reopen it. */
+export async function resolveFix(itemId: string, checkId: string, key: string, resolved: boolean) {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/checks/${checkId}/resolved`, { method: 'POST', body: { key, resolved } }));
+}
+
 export async function setCheckVerdict(itemId: string, checkId: string, result: 'passed' | 'issues', note?: string) {
   upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/checks/${checkId}/verdict`, { method: 'POST', body: { result, note } }));
 }
 
-export async function addFinding(itemId: string, input: { text: string; source: 'check' | 'human-review'; checkId?: string; file?: string }) {
-  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings`, { method: 'POST', body: input }));
+/** A finding: the person's note, or a check's fix recorded to make a ticket of it or improve from it (once per fix). */
+export async function addFinding(itemId: string, input: { text: string; source: 'check' | 'human-review'; checkId?: string; fixKey?: string; file?: string }): Promise<WorkItem> {
+  const item = await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings`, { method: 'POST', body: input });
+  upsertWorkItem(item);
+  return item;
+}
+
+/** Fix in Review: the message as the person edited it goes to the work session (or a new follow-up session); the work stays in Review. */
+export async function sendFixes(itemId: string, input: { text: string; fixes: { checkId: string; key: string }[]; findings: string[]; newSession: boolean }) {
+  const r = await workAction<{ item: WorkItem; sessionId: string }>(itemId, 'fixes', input);
+  upsertWorkItem(r.item);
+  const n = input.fixes.length + input.findings.length;
+  toast(`Sent ${n} fix${n === 1 ? '' : 'es'} to the session. Run the checks again when it is done.`, 'info', { label: 'Open', run: () => void goToSession(r.sessionId) });
 }
 
 export async function setFindingStatus(itemId: string, findingId: string, status: 'open' | 'addressed' | 'not-fixing') {
@@ -1415,43 +1474,43 @@ export async function reflectOnWork(itemId: string, skill: string) {
   await goToSession(r.sessionId);
 }
 
-// ------------------------------------------------------------------ Monitor (the pull request's review comments)
+// ------------------------------------------------------------------ PRs (the pull request's review comments)
 
-const MONITOR_POLL = 5 * 60_000;
+const PR_POLL = 5 * 60_000;
 
-function setMonitor(fn: (m: AppState['monitor']) => Partial<AppState['monitor']>) {
-  setState((s) => ({ monitor: { ...s.monitor, ...fn(s.monitor) } }));
+function setPrs(fn: (m: AppState['prs']) => Partial<AppState['prs']>) {
+  setState((s) => ({ prs: { ...s.prs, ...fn(s.prs) } }));
 }
 
 /**
  * Reads a pull request's comments (the server asks GitHub at most once a minute unless `refresh`).
  * The read also observes the pull request's state, so a merge moves the work to Done (M6).
  */
-export async function loadMonitor(itemId: string, refresh = false): Promise<void> {
+export async function loadPrActivity(itemId: string, refresh = false): Promise<void> {
   const projectId = state.projectId;
   if (!projectId) return;
   try {
-    const r = await api<{ activity: PrActivity; item: WorkItem }>(`/projects/${projectId}/work/${itemId}/monitor${refresh ? '?refresh=1' : ''}`);
+    const r = await api<{ activity: PrActivity; item: WorkItem }>(`/projects/${projectId}/work/${itemId}/pr/activity${refresh ? '?refresh=1' : ''}`);
     if (state.projectId !== projectId) return;
-    setMonitor((m) => ({ activity: { ...m.activity, [itemId]: r.activity }, errors: omit(m.errors, itemId) }));
+    setPrs((m) => ({ activity: { ...m.activity, [itemId]: r.activity }, errors: omit(m.errors, itemId) }));
     upsertWorkItem(r.item);
   } catch (err) {
-    if (state.projectId === projectId) setMonitor((m) => ({ errors: { ...m.errors, [itemId]: (err as Error).message } }));
+    if (state.projectId === projectId) setPrs((m) => ({ errors: { ...m.errors, [itemId]: (err as Error).message } }));
     if (refresh) throw err;
   }
 }
 
 /** Resolves (or reopens) one review thread on GitHub; the pull request is read again. */
 export async function resolveThread(itemId: string, threadId: string, resolved: boolean) {
-  const r = await workAction<{ activity: PrActivity; item: WorkItem }>(itemId, `monitor/threads/${encodeURIComponent(threadId)}`, { resolved });
-  setMonitor((m) => ({ activity: { ...m.activity, [itemId]: r.activity } }));
+  const r = await workAction<{ activity: PrActivity; item: WorkItem }>(itemId, `pr/threads/${encodeURIComponent(threadId)}`, { resolved });
+  setPrs((m) => ({ activity: { ...m.activity, [itemId]: r.activity } }));
   upsertWorkItem(r.item);
 }
 
 /** A draft becomes ready for review on GitHub. */
 export async function markReady(itemId: string) {
   const r = await workAction<{ activity: PrActivity; item: WorkItem }>(itemId, 'pr/ready');
-  setMonitor((m) => ({ activity: { ...m.activity, [itemId]: r.activity } }));
+  setPrs((m) => ({ activity: { ...m.activity, [itemId]: r.activity } }));
   upsertWorkItem(r.item);
 }
 
@@ -1461,7 +1520,7 @@ export async function mergePullRequest(itemId: string, input: { head: string; me
   upsertWorkItem(r.item);
   toast(`Merged${r.item.pr?.number ? ` #${r.item.pr.number}` : ''} into ${r.item.pr?.base}`);
   reportBoard(r.item.ticket?.id, r.board);
-  void loadMonitor(itemId, true).catch(() => {});
+  void loadPrActivity(itemId, true).catch(() => {});
 }
 
 /** The item as Vactory has it now: its ticket's move after a merge happens in the background. */
@@ -1471,17 +1530,11 @@ export async function reloadWorkItem(itemId: string) {
 }
 
 /** Reads every open pull request of the project. */
-export function pollMonitor() {
-  return Promise.all(state.work.items.filter((i) => i.phase === 'pr' && i.pr?.url).map((i) => loadMonitor(i.id)));
+export function pollPrs() {
+  return Promise.all(state.work.items.filter((i) => i.phase === 'pr' && i.pr?.url).map((i) => loadPrActivity(i.id)));
 }
 
-// ------------------------------------------------------------------ PRs › Open PRs (the repository's, whoever opened them)
-
-/** Shows one of PRs' tabs, on its list. */
-export function showPrsTab(tab: AppState['work']['prsTab']) {
-  setWork({ selected: null, mergedPage: null, prsTab: tab, openNumber: null });
-  writeHash();
-}
+// ------------------------------------------------------------------ PRs below Mine (the repository's, whoever opened them)
 
 function setOpenPrs(fn: (o: AppState['openPrs']) => Partial<AppState['openPrs']>) {
   setState((s) => ({ openPrs: { ...s.openPrs, ...fn(s.openPrs) } }));
@@ -1519,12 +1572,12 @@ export async function loadOpenPr(number: number, refresh = false): Promise<void>
 
 const NONE: string[] = [];
 /** Authors whose comments the person hid in this project (M-D4). */
-export const hiddenAuthors = (s: AppState) => (s.projectId ? (s.monitor.hidden[s.projectId] ?? NONE) : NONE);
+export const hiddenAuthors = (s: AppState) => (s.projectId ? (s.prs.hidden[s.projectId] ?? NONE) : NONE);
 
 /** Comments on the item's pull request that are new since the person last opened it, from authors they have not hidden. */
 export function newComments(s: AppState, item: WorkItem) {
   const hidden = hiddenAuthors(s);
-  return (s.monitor.activity[item.id]?.comments ?? []).filter((c) => !hidden.includes(c.author) && isNewComment(c, item.monitor?.seenAt));
+  return (s.prs.activity[item.id]?.comments ?? []).filter((c) => !hidden.includes(c.author) && isNewComment(c, item.prComments?.seenAt));
 }
 
 /** Hides (or shows again) an author's comments in this project; remembered in preferences.json. */
@@ -1532,26 +1585,26 @@ export async function setAuthorHidden(author: string, hide: boolean) {
   const projectId = state.projectId;
   if (!projectId) return;
   const list = hiddenAuthors(state).filter((a) => a !== author);
-  const hidden = { ...state.monitor.hidden, [projectId]: hide ? [...list, author] : list };
-  setMonitor(() => ({ hidden }));
-  await api('/preferences', { method: 'PUT', body: { monitorHiddenAuthors: hidden } });
+  const hidden = { ...state.prs.hidden, [projectId]: hide ? [...list, author] : list };
+  setPrs(() => ({ hidden }));
+  await api('/preferences', { method: 'PUT', body: { prHiddenAuthors: hidden } });
 }
 
 /** The person is looking at the pull request: its comments until now are no longer new. */
-export async function markMonitorSeen(itemId: string) {
-  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/monitor/seen`, { method: 'POST' }));
+export async function markPrSeen(itemId: string) {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/pr/seen`, { method: 'POST' }));
 }
 
-/** Address: the chosen comments and notes go to the pull request's Monitor session (or a new one), which opens. */
+/** Address: the chosen comments and notes go to the pull request's PR session (or a new one), which opens. */
 export async function addressComments(itemId: string, input: { comments: string[]; notes: string; newSession: boolean }) {
-  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/monitor/address`, { method: 'POST', body: input });
+  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/pr/address`, { method: 'POST', body: input });
   upsertWorkItem(r.item);
   await goToSession(r.sessionId);
 }
 
 /** Learn from these: an observation in Improve, and Investigate with Claude (Plan mode), which opens. */
 export async function learnFromComments(itemId: string, input: { comments: string[]; notes: string }) {
-  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/monitor/learn`, { method: 'POST', body: input });
+  const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/pr/learn`, { method: 'POST', body: input });
   upsertWorkItem(r.item);
   void loadImprove();
   await goToSession(r.sessionId);

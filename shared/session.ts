@@ -52,7 +52,8 @@ export type ToolStatus = 'running' | 'success' | 'error' | 'denied' | 'interrupt
 
 export type Item =
   | { kind: 'user'; id: string; text: string; ts: string; origin: 'factory' | 'history' | 'cli'; attachments?: AttachmentMeta[] }
-  | { kind: 'text'; id: string; messageId: string; text: string; streaming: boolean; ts: string }
+  /** endsTurn: whether the reply ended its turn, as the transcript records it (absent when it does not say). */
+  | { kind: 'text'; id: string; messageId: string; text: string; streaming: boolean; ts: string; endsTurn?: boolean }
   | {
       kind: 'tool';
       id: string;
@@ -110,7 +111,7 @@ export type SessionEvent =
   | { t: 'user'; id: string; text: string; ts: string; origin: 'factory' | 'history' | 'cli'; attachments?: AttachmentMeta[] }
   | { t: 'delta'; messageId: string; index: number; text: string; ts: string }
   | { t: 'thinking'; active: boolean }
-  | { t: 'text'; messageId: string; text: string; ts: string }
+  | { t: 'text'; messageId: string; text: string; ts: string; endsTurn?: boolean }
   | { t: 'tool_use'; id: string; name: string; input: unknown; parentToolUseId: string | null; ts: string }
   | { t: 'tool_result'; toolUseId: string; isError: boolean; text: string; truncated: boolean; ts: string }
   | {
@@ -250,6 +251,8 @@ function settle(items: Item[], interrupted: boolean, ts: string, cancelRequests:
   return changed ? next : items;
 }
 
+const ends = (e: { endsTurn?: boolean }) => (e.endsTurn === undefined ? {} : { endsTurn: e.endsTurn });
+
 export function reduceSession(s: SessionState, e: SessionEvent): SessionState {
   switch (e.t) {
     case 'process': {
@@ -311,11 +314,11 @@ export function reduceSession(s: SessionState, e: SessionEvent): SessionState {
       const i = s.items.findIndex((x) => x.kind === 'text' && x.messageId === e.messageId && x.streaming);
       if (i >= 0) {
         const items = s.items.slice();
-        items[i] = { ...(items[i] as Extract<Item, { kind: 'text' }>), text: e.text, streaming: false };
+        items[i] = { ...(items[i] as Extract<Item, { kind: 'text' }>), text: e.text, streaming: false, ...ends(e) };
         return { ...s, items };
       }
       const n = s.items.filter((x) => x.kind === 'text' && x.messageId === e.messageId).length;
-      return { ...s, items: [...s.items, { kind: 'text', id: `${e.messageId}:f${n}`, messageId: e.messageId, text: e.text, streaming: false, ts: e.ts }] };
+      return { ...s, items: [...s.items, { kind: 'text', id: `${e.messageId}:f${n}`, messageId: e.messageId, text: e.text, streaming: false, ts: e.ts, ...ends(e) }] };
     }
     case 'tool_use': {
       if (s.items.some((x) => x.kind === 'tool' && x.id === e.id)) {

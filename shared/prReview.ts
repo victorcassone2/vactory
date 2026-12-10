@@ -3,7 +3,7 @@
  * person's drafts of comments on its lines, the checks run on a checkout of it, and what was submitted.
  * Nothing others wrote is kept here (R9): the pull request and its comments stay on GitHub.
  */
-import type { Check, CommitInfo, RangeFile } from './work';
+import type { Check, CheckRun, CommitInfo, RangeFile } from './work';
 
 export type Side = 'LEFT' | 'RIGHT';
 export type ReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
@@ -96,7 +96,9 @@ export interface Proposal extends CommentPlace {
 
 export interface PrCheckReport {
   checkId: string;
+  /** Whether the last reply is the check's report: its turn ended normally and nothing of it still runs. */
   finished: boolean;
+  run: CheckRun;
   /** What Claude reported, without the block of proposals. */
   excerpt?: string;
   /** Proposals not yet made a draft of or dismissed; null when the reply has no valid block. */
@@ -146,6 +148,35 @@ export function diffRows(diff: string): DiffRow[] {
     else rows.push({ kind: 'context', oldLine: oldLine++, newLine: newLine++, text: text.slice(1), hunk }), left--, right--;
   }
   return rows;
+}
+
+/**
+ * Unchanged lines a diff leaves out, before each hunk and after the last: new-file lines `from`..`to`
+ * (inclusive), and `delta` to get their old-file numbers (old = new − delta). `before` is the hunk they
+ * come before, or the number of hunks for the end of the file, whose `to` is known only with `total`, the
+ * file's length. Empty stretches are left out; so is the end of a diff cut short (`truncated`).
+ */
+export interface DiffGap {
+  before: number;
+  from: number;
+  to?: number;
+  delta: number;
+}
+export function diffGaps(rows: DiffRow[], total?: number, truncated = false): DiffGap[] {
+  // A count of 0 means the start is the line before the (empty) range.
+  const hunks = rows.flatMap((r) => {
+    const h = r.kind === 'hunk' ? /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(r.text) : null;
+    if (!h) return [];
+    const [os, oc, ns, nc] = [Number(h[1]), h[2] === undefined ? 1 : Number(h[2]), Number(h[3]), h[4] === undefined ? 1 : Number(h[4])];
+    const oFirst = oc ? os : os + 1;
+    const nFirst = nc ? ns : ns + 1;
+    return [{ oFirst, oEnd: oFirst + oc, nFirst, nEnd: nFirst + nc }];
+  });
+  if (!hunks.length) return [];
+  const gaps: DiffGap[] = hunks.map((h, k) => ({ before: k, from: k ? hunks[k - 1].nEnd : 1, to: h.nFirst - 1, delta: h.nFirst - h.oFirst }));
+  const last = hunks[hunks.length - 1];
+  if (!truncated) gaps.push({ before: hunks.length, from: last.nEnd, ...(total === undefined ? {} : { to: total }), delta: last.nEnd - last.oEnd });
+  return gaps.filter((g) => g.to === undefined || g.from <= g.to);
 }
 
 /** The row a line on a side is, or -1: RIGHT is the new file (added and unchanged lines), LEFT the old one (removed and unchanged lines). */

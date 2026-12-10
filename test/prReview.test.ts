@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { diffRows, parseReviewComments, placeInDiff, type PrChanges, type PrCheckReport, type PrReview } from '../shared/prReview';
+import { diffGaps, diffRows, parseReviewComments, placeInDiff, type PrChanges, type PrCheckReport, type PrReview } from '../shared/prReview';
 import { createFactory } from '../server/app';
 import { StreamJsonAdapter } from '../server/claude/streamJsonAdapter';
 import { originRepo } from '../server/prReviews';
@@ -188,6 +188,21 @@ describe('the change, read-only (R6, R-D3)', () => {
     expect(d.body.diff).toContain('+const a15 = 1500;');
     expect((await call(`/projects/${projectId}/prs/1/diff?path=app.ts&head=${'0'.repeat(40)}`)).status).toBe(409);
     expect((await call(`/projects/${projectId}/prs/1/diff?path=app.ts`)).status).toBe(400);
+
+    // The whole file at the review's commit, to show more around the diff: still nothing checked out.
+    const f = await call(`/projects/${projectId}/prs/1/file?path=app.ts&head=${c.head}`);
+    expect(f.status).toBe(200);
+    expect(f.body.lines).toHaveLength(30);
+    expect(f.body.lines[14]).toBe('const a15 = 1500;');
+    expect(f.body.lines[0]).toBe('const a1 = 1;');
+    const rows = diffRows(d.body.diff);
+    expect(diffGaps(rows, f.body.lines.length)).toEqual([
+      { before: 0, from: 1, to: 11, delta: 0 },
+      { before: 1, from: 19, to: 30, delta: 0 },
+    ]);
+    expect((await call(`/projects/${projectId}/prs/1/file?path=README.md&head=${c.head}`)).status).toBe(404); // not a file of the change
+    expect((await call(`/projects/${projectId}/prs/1/file?path=app.ts&head=${'0'.repeat(40)}`)).status).toBe(409);
+    expect(worktrees()).toEqual([root]);
   });
 
   it('warns before a check when the pull request changes what configures Claude Code, or its author is new (R-D8)', async () => {
@@ -299,6 +314,12 @@ describe('drafts and Submit review (R1, R2, R9)', () => {
     });
     expect(ok.body.submission).toMatchObject({ event: 'REQUEST_CHANGES', commit: head, comments: 3, url: 'https://github.com/acme/shop/pull/1#pullrequestreview-9000' });
     expect(await review(1)).toMatchObject({ drafts: [], summary: '', submitted: [{ event: 'REQUEST_CHANGES', commit: head }] });
+    // The text box's save on losing focus to the Submit click can land after it: it does not bring the text back.
+    expect((await call(`/projects/${projectId}/prs/1/review/summary`, { method: 'PUT', body: { head, summary: 'Two things.', submitted: 0 } })).body).toMatchObject({ summary: '' });
+    expect((await review(1))!.summary).toBe('');
+    // A save made after the page saw the submission is kept.
+    expect((await call(`/projects/${projectId}/prs/1/review/summary`, { method: 'PUT', body: { head, summary: 'Next time.', submitted: 1 } })).body).toMatchObject({ summary: 'Next time.' });
+    await call(`/projects/${projectId}/prs/1/review/summary`, { method: 'PUT', body: { head, summary: '', submitted: 1 } });
     // The page reads it again: the review is there, on GitHub.
     const read = (await call(`/projects/${projectId}/prs/1`)).body.activity;
     expect(read.comments.some((c: any) => c.kind === 'review' && c.you && c.review.state === 'CHANGES_REQUESTED' && c.review.commit === head)).toBe(true);
@@ -433,8 +454,8 @@ describe('checks, proposals and the lifecycle (R3–R8)', () => {
   });
 
   it('R4, R8: the check is a Check started in PRs; Start Review refuses it and no work item is made', async () => {
-    const list = (await call(`/projects/${projectId}/sessions?limit=50&startedIn=monitor`)).body.sessions as any[];
-    expect(list.find((s) => s.sessionId === check.sessionId)).toMatchObject({ kind: 'check', startedIn: 'monitor', about: { pr: 1, skill: 'run-specs' } });
+    const list = (await call(`/projects/${projectId}/sessions?limit=50&startedIn=prs`)).body.sessions as any[];
+    expect(list.find((s) => s.sessionId === check.sessionId)).toMatchObject({ kind: 'check', startedIn: 'prs', about: { pr: 1, skill: 'run-specs' } });
     const items = (await factory.work.list(projectId)).length;
     const r = await call(`/projects/${projectId}/sessions/${check.sessionId}/review`, { method: 'POST' });
     expect(r.status).toBe(409);
@@ -570,6 +591,23 @@ describe('the diff rows and the proposals’ contract', () => {
     expect(diffRows('@@ -0,0 +1 @@\n+only\n')).toEqual([{ kind: 'hunk', text: '@@ -0,0 +1 @@', hunk: 0 }, { kind: 'add', newLine: 1, text: 'only', hunk: 0 }]);
   });
 
+  it('the unchanged lines a diff leaves out: between hunks and at both ends, with their old line numbers', () => {
+    // Two lines added after old line 4 (new 5–6), and old line 20 deleted (after new line 21).
+    const diff = ['@@ -2,6 +2,8 @@', ' b', ' c', ' d', '+x', '+y', ' e', ' f', ' g', '@@ -17,7 +19,6 @@', ' q', ' r', ' s', '-t', ' u', ' v', ' w'].join('\n');
+    expect(diffGaps(diffRows(diff))).toEqual([
+      { before: 0, from: 1, to: 1, delta: 0 },
+      { before: 1, from: 10, to: 18, delta: 2 }, // new 10 is old 8
+      { before: 2, from: 25, delta: 1 }, // the end: its length is known once the file is read
+    ]);
+    expect(diffGaps(diffRows(diff), 30).at(-1)).toEqual({ before: 2, from: 25, to: 30, delta: 1 });
+    expect(diffGaps(diffRows(diff), 24).map((g) => g.before)).toEqual([0, 1]); // the diff reaches the end
+    expect(diffGaps(diffRows(diff), 30, true).map((g) => g.before)).toEqual([0, 1]); // cut short: what follows is unknown
+    // Hunks with no lines on one side: a deletion at the top, a file that is all new.
+    expect(diffGaps(diffRows('@@ -1,2 +0,0 @@\n-a\n-b'), 5)).toEqual([{ before: 1, from: 1, to: 5, delta: -2 }]);
+    expect(diffGaps(diffRows('@@ -0,0 +1,3 @@\n+a\n+b\n+c'), 3)).toEqual([]);
+    expect(diffGaps(diffRows('diff --git a/x.png b/x.png\nBinary files a/x.png and b/x.png differ\n'), 0)).toEqual([]);
+  });
+
   it('reads only a valid block, places each proposal, clips long texts and takes at most 50', () => {
     const rows = diffRows('@@ -1,2 +1,3 @@\n a\n+b\n c\n');
     const of = (p: string) => (p === 'f.ts' ? rows : undefined);
@@ -601,5 +639,26 @@ describe('the diff rows and the proposals’ contract', () => {
     expect(got[5].body.length).toBe(8001);
     const many = Array.from({ length: 60 }, () => ({ path: 'f.ts', line: 2, text: 'x' }));
     expect(parseReviewComments(text(many), of)).toHaveLength(50);
+  });
+});
+
+describe('a check not finished (the check screen says where it stands)', () => {
+  it('waiting, then stopped mid-turn: never a report or “no proposals”, then finished once told to continue', async () => {
+    git(theirs, 'checkout', '-q', '-b', 'dana/pr-7', 'origin/staging');
+    pushTheirs(7, 'dana/pr-7', { 'src/seven.ts': 'export const s = 7;\n' }, 'Seven');
+    git(theirs, 'checkout', '-q', 'dana/pr-1');
+    addPr(7, { body: 'The fake asks PERMISSION first.' });
+    const head = (await changes(7)).body.head as string;
+    const c = await call(`/projects/${projectId}/prs/7/review/checks`, { method: 'POST', body: { skill: 'run-specs', head } });
+    const report = async () => ((await call(`/projects/${projectId}/prs/7/review/checks`)).body as PrCheckReport[])[0];
+    const session = () => factory.manager.get(c.body.sessionId).state;
+    await waitFor(() => session().items.some((i) => i.kind === 'permission' && i.status === 'pending'), TURN, 'permission asked');
+    expect(await report()).toMatchObject({ finished: false, proposals: null, run: { state: 'waiting', step: { name: 'Bash', input: { command: 'touch x' } } } });
+    await factory.manager.stop(c.body.sessionId);
+    await waitFor(() => session().process.state === 'exited', TURN, 'stopped');
+    expect(await report()).toMatchObject({ finished: false, proposals: null, run: { state: 'interrupted' } });
+    await call(`/sessions/${c.body.sessionId}/messages`, { method: 'POST', body: { text: 'Continue from where you stopped.' } });
+    await waitFor(() => session().items.some((i) => i.kind === 'text' && i.text.includes('Continue from where you stopped.')) && session().lastTurn && session().cli === 'idle', TURN, 'continued');
+    expect(await report()).toMatchObject({ finished: true, run: { state: 'finished' }, excerpt: expect.stringContaining('Continue from where you stopped.') });
   });
 });

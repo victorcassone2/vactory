@@ -1,8 +1,9 @@
 # Plan: Skills in three tiers — Personal, Experimental, Project
 
 Status: planned 2026-12-09. The person decided the four points in §2 and asked for it to be built the same day. The spike (§3) ran first and confirmed the mechanism.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
 
-Before changing code, read this file, `README.md`, the invariants of the earlier plans (`review-phase.md` §4, `session-kinds.md` §4, `monitor-phase.md` §4, `board-and-merge.md` §5) and `~/.claude/CLAUDE.md`. This repository is public: keep company names, tickets and people out of this file, its tests and its comments.
+Before changing code, read this file, `README.md`, the invariants of the earlier plans (`review-phase.md` §4, `session-kinds.md` §4, `prs-phase.md` §4, `board-and-merge.md` §5) and `~/.claude/CLAUDE.md`. This repository is public: keep company names, tickets and people out of this file, its tests and its comments.
 
 ## 1. Why
 

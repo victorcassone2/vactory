@@ -11,7 +11,7 @@ import { openReview, openWork, startReview, toast, useStore, waitForConfirmation
  * there can be no review (not a git repository, the session has not run yet, or it refines a ticket
  * or improves the system, or it is a check of work that is back in Work); disabled, saying why, when
  * there is nothing to review yet. Work already in Review or further offers Open Review instead, or
- * Open Monitor once the pull request is open (a Monitor session's work is always there, M7). Work closed
+ * Open PRs once the pull request is open (a PR session's work is always there, M7). Work closed
  * straight from Work never got to Review, so it offers neither: it can be reopened from the … menu.
  *
  * The arrow next to it offers Wait for confirmation, for work that may be finished but needs someone
@@ -27,10 +27,10 @@ export function StartReview({ state, item, git }: { state: SessionState; item?: 
   if (item && item.phase !== 'work') {
     if (!inReview(item)) return null;
     // Once the pull request is open, the work is looked at in PRs.
-    const monitor = item.phase === 'pr';
+    const inPrs = item.phase === 'pr';
     return (
-      <button className="secondary" onClick={() => openWork(item)} title={monitor ? 'Open this pull request’s review comments in PRs' : 'Open this work in Review'}>
-        <GitPullRequestArrow size={12} /> {monitor ? 'Open PR' : 'Open Review'}
+      <button className="secondary" onClick={() => openWork(item)} title={inPrs ? 'Open this pull request’s review comments in PRs' : 'Open this work in Review'}>
+        <GitPullRequestArrow size={12} /> {inPrs ? 'Open PR' : 'Open Review'}
       </button>
     );
   }

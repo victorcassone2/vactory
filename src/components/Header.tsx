@@ -29,7 +29,7 @@ export function Header() {
   const workspace = useStore((s) => s.workspace);
   const workList = useStore((s) => s.workList);
   // The open session is on screen in Work, unless Work shows tickets.
-  // Only while the session itself is on screen: its menu acts on its work, which may not be the one Review or Monitor shows.
+  // Only while the session itself is on screen: its menu acts on its work, which may not be the one Review or PRs shows.
   const showingSession = workspace === 'work' && workList === 'sessions' && !!sessionId;
   // The sidebar signals this project's sessions; the picker signals the others'.
   const elsewhere = useStore((s) => {

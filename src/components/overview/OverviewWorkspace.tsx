@@ -42,18 +42,19 @@ import {
   hiddenAuthors,
   isUnread,
   loadOverview,
-  openMonitor,
+  openInPrs,
   openReview,
   openWork,
   openTicket,
-  pollMonitor,
+  pollPrs,
   presentStatus,
   setShowMerged,
   showList,
   useStore,
   type WorkList,
 } from '../../lib/store';
-import { ReviewState } from '../monitor/MonitorWorkspace';
+import { ReviewState } from '../prs/PrsWorkspace';
+import { StatusDot } from '../StatusDot';
 
 /** Cards per lane before "N more". */
 const PER_LANE = 6;
@@ -72,7 +73,7 @@ export function OverviewWorkspace() {
   const kinds = useStore((s) => s.kinds);
   const seen = useStore((s) => s.seen);
   const items = useStore((s) => s.work.items);
-  const prActivity = useStore((s) => s.monitor.activity);
+  const prActivity = useStore((s) => s.prs.activity);
   const hidden = useStore(hiddenAuthors);
   const observations = useStore((s) => s.improve.observations);
   const tickets = useStore((s) => s.overview.tickets);
@@ -92,7 +93,7 @@ export function OverviewWorkspace() {
 
   const refresh = async () => {
     setBusy(true);
-    pollMonitor();
+    pollPrs();
     await loadOverview().finally(() => setBusy(false));
   };
 
@@ -131,7 +132,7 @@ export function OverviewWorkspace() {
                 <div className="ov-section-head">
                   <h2>Where the work stands</h2>
                   {work.mergedThisWeek.length ? (
-                    <button className="link-button" onClick={() => (showList('monitor'), setShowMerged(true))}>
+                    <button className="link-button" onClick={() => (showList('prs'), setShowMerged(true))}>
                       <GitMerge size={13} /> {work.mergedThisWeek.length} merged this week
                     </button>
                   ) : null}
@@ -149,7 +150,7 @@ export function OverviewWorkspace() {
                     {(i) => <WaitingItemCard key={i.id} item={i} />}
                   </Lane>
                 ) : null}
-                <Lane title="Pull requests" list="monitor" items={work.prs} empty="No pull requests open.">
+                <Lane title="Pull requests" list="prs" items={work.prs} empty="No pull requests open.">
                   {(i) => <PrCard key={i.id} item={i} />}
                 </Lane>
                 <TicketLane tickets={work.upNext} />
@@ -172,7 +173,8 @@ function Tile({ n, label, tone, target }: { n: number; label: string; tone?: 'am
     <button className={`ov-tile ${tone ?? ''} ${n === 0 ? 'zero' : ''}`} onClick={() => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>
       <span className="ov-tile-n">{n}</span>
       <span className="ov-tile-label">
-        {tone ? <i className={`status-dot ${tone}`} /> : null}
+        {/* Green is the Running tile's: sessions at work show Claude Code's spinner. */}
+        {tone ? <StatusDot tone={tone === 'green' ? 'working' : tone} /> : null}
         {label}
       </span>
     </button>
@@ -203,7 +205,7 @@ function NowCard({ needsYou, running, fresh, prs, loading }: { needsYou: Session
       {fresh.length || prs.length ? (
         <Group label="New since you looked">
           {prs.map((p) => (
-            <Row key={p.item.id} icon={<MessageSquare size={14} className="ov-blue" />} title={`${p.count} new comment${p.count === 1 ? '' : 's'} on #${p.item.pr?.number ?? ''}`} detail={[p.item.ticket?.identifier, p.item.title].filter(Boolean).join(' · ')} time={p.at} onClick={() => openMonitor(p.item.id)} />
+            <Row key={p.item.id} icon={<MessageSquare size={14} className="ov-blue" />} title={`${p.count} new comment${p.count === 1 ? '' : 's'} on #${p.item.pr?.number ?? ''}`} detail={[p.item.ticket?.identifier, p.item.title].filter(Boolean).join(' · ')} time={p.at} onClick={() => openInPrs(p.item.id)} />
           ))}
           {fresh.map((r) => (
             <NowRow key={r.sessionId} r={r} unread />
@@ -239,12 +241,12 @@ function Group({ label, tone, children }: { label: string; tone?: 'amber'; child
 
 function NowRow({ r, unread = false }: { r: SessionRow; unread?: boolean }) {
   const p = presentStatus(r.status, r.attention, r.background);
-  const tone = unread && p.tone === 'gray' ? 'blue' : p.tone;
+  const tone = unread && (p.tone === 'gray' || p.tone === 'green') ? 'blue' : p.tone;
   const what =
     p.label === 'In the background' && r.background > 1 ? `${r.background} tasks in the background` : unread && (p.label === 'Idle' || p.label === 'Completed') ? 'Finished' : p.label;
   return (
     <Row
-      icon={<i className={`status-dot ${tone} ${tone === 'green' ? 'pulse' : ''}`} />}
+      icon={<StatusDot tone={tone} />}
       title={r.title}
       detail={[what, kindLabel(r), r.checkout?.name].filter(Boolean).join(' · ')}
       time={r.at}
@@ -283,9 +285,9 @@ const ACTIVITY_ICON: Record<ActivityEntry['type'], LucideIcon> = {
 function go(t: ActivityTarget) {
   if (t.kind === 'session') return void goToSession(t.sessionId);
   if (t.kind === 'observation') return goToObservation(t.id);
-  // Done work with a pull request is listed in Monitor; other work where it is looked at (closed straight from Work: its session).
+  // Done work with a pull request is listed in PRs; other work where it is looked at (closed straight from Work: its session).
   const done = t.item.phase === 'done' && getState().work.items.find((x) => x.id === t.item.id);
-  return done && done.pr?.url ? openMonitor(done.id) : openWork(t.item);
+  return done && done.pr?.url ? openInPrs(done.id) : openWork(t.item);
 }
 
 function ActivityCard({ feed, loading }: { feed: ActivityEntry[]; loading: boolean }) {
@@ -330,7 +332,7 @@ function ActivityCard({ feed, loading }: { feed: ActivityEntry[]; loading: boole
 
 // ------------------------------------------------------------------ the board
 
-const LIST_NAME: Record<WorkList, string> = { tickets: 'Tickets', sessions: 'Sessions', review: 'Review', monitor: 'PRs' };
+const LIST_NAME: Record<WorkList, string> = { tickets: 'Tickets', sessions: 'Sessions', review: 'Review', prs: 'PRs', monitor: 'Monitor' };
 
 function LaneHead({ title, count, list }: { title: string; count: number | null; list: WorkList }) {
   return (
@@ -418,7 +420,7 @@ function InWorkCard({ item, rows }: { item: WorkItemListed; rows: SessionRow[] }
     <Card ticket={item.ticket?.identifier} title={item.title} onClick={() => openWork(item)}>
       {p ? (
         <span className="ov-fact">
-          <i className={`status-dot ${p.tone} ${p.tone === 'green' ? 'pulse' : ''}`} /> {p.label}
+          <StatusDot tone={p.tone} /> {p.label}
         </span>
       ) : null}
       <span className="ov-fact muted">{relativeTime(row?.at || Date.parse(item.updatedAt))}</span>
@@ -454,11 +456,11 @@ function ReviewCard({ item }: { item: WorkItemListed }) {
 }
 
 function PrCard({ item }: { item: WorkItemListed }) {
-  const a = useStore((s) => s.monitor.activity[item.id]);
-  const error = useStore((s) => s.monitor.errors[item.id]);
-  const fresh = useStore((s) => prNews([item], s.monitor.activity, hiddenAuthors(s))[0]?.count ?? 0);
+  const a = useStore((s) => s.prs.activity[item.id]);
+  const error = useStore((s) => s.prs.errors[item.id]);
+  const fresh = useStore((s) => prNews([item], s.prs.activity, hiddenAuthors(s))[0]?.count ?? 0);
   return (
-    <Card ticket={item.pr?.number ? `#${item.pr.number}${item.ticket ? ` · ${item.ticket.identifier}` : ''}` : item.ticket?.identifier} title={item.title} onClick={() => openMonitor(item.id)}>
+    <Card ticket={item.pr?.number ? `#${item.pr.number}${item.ticket ? ` · ${item.ticket.identifier}` : ''}` : item.ticket?.identifier} title={item.title} onClick={() => openInPrs(item.id)}>
       {!a ? <span className="ov-fact muted">{error ? 'Could not read it from GitHub' : 'Reading from GitHub…'}</span> : null}
       {a?.pr.isDraft ? <span className="ov-fact muted">Draft</span> : null}
       {a && !a.pr.isDraft ? (

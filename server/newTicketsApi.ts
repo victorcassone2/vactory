@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
+import { SENTRY_ISSUE_ID_RE } from '../shared/monitor';
 import { draftsIn, fromReply, type NewTicketDraft } from '../shared/newTicketDraft';
 import { CREATE_SKILL, type NewTicketOptions, type TicketSource, type TicketTeam } from '../shared/tickets';
 import type { WorkItem } from '../shared/work';
@@ -33,6 +34,7 @@ const Source: z.ZodType<TicketSource> = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('finding'), workItemId: ITEM_ID, findingId: z.string().min(1).max(100) }).strict(),
   z.object({ kind: z.literal('comments'), workItemId: ITEM_ID, commentIds: z.array(z.string().min(1).max(200)).min(1).max(100) }).strict(),
   z.object({ kind: z.literal('observation'), observationId: z.string().min(1).max(100) }).strict(),
+  z.object({ kind: z.literal('monitor'), source: z.literal('sentry'), ref: z.string().regex(SENTRY_ISSUE_ID_RE, 'Invalid issue'), shortId: z.string().min(1).max(100) }).strict(),
 ]);
 
 const DraftInput = z
@@ -120,8 +122,14 @@ export async function keepReplyDrafts({ manager, tickets }: { manager: SessionMa
   }
 }
 
-export function createNewTicketsApi(deps: { store: Store; manager: SessionManager; linear: LinearClient; tickets: TicketStore; system: SystemService; work: WorkStore; improve: ImproveStore; prs: PullRequests; adapter: ClaudeCodeAdapter }): Router {
-  const { store, manager, linear, tickets, system, work, improve, prs, adapter } = deps;
+/** Monitor's part in a ticket about one of its issues: the issue quoted for Claude, and the link once the ticket exists. */
+export interface MonitorTickets {
+  context(p: Project, ref: string): Promise<string>;
+  created(p: Project, source: Extract<TicketSource, { kind: 'monitor' }>, ticket: { id: string; identifier: string }): Promise<void>;
+}
+
+export function createNewTicketsApi(deps: { store: Store; manager: SessionManager; linear: LinearClient; tickets: TicketStore; system: SystemService; work: WorkStore; improve: ImproveStore; prs: PullRequests; adapter: ClaudeCodeAdapter; monitor: MonitorTickets }): Router {
+  const { store, manager, linear, tickets, system, work, improve, prs, adapter, monitor } = deps;
   const api = Router();
   const project = (req: Request) => store.getProject(String(req.params.projectId));
   const canGenerate = async (p: Project) => (await runnableSkills(system, p)).some((s) => s.name === CREATE_SKILL);
@@ -163,6 +171,7 @@ export function createNewTicketsApi(deps: { store: Store; manager: SessionManage
     if (source.kind === 'observation') {
       return { context: { kind: 'text', text: observationText(await improve.observation(p.id, source.observationId)) }, cwd: p.path };
     }
+    if (source.kind === 'monitor') return { context: { kind: 'text', text: await monitor.context(p, source.ref) }, cwd: p.path };
     const item = await work.get(p.id, source.workItemId);
     const cwd = await folderOr((await itemRoot(p, item)) ?? p.path, p.path);
     if (source.kind === 'finding') {
@@ -196,6 +205,7 @@ export function createNewTicketsApi(deps: { store: Store; manager: SessionManage
     const made = await linear.create(input);
     // The ticket exists now: a record that cannot be written is no reason to say that it does not.
     if (source) await tickets.recordCreated(p.id, { ticketId: made.ticket.id, identifier: made.ticket.identifier, source }).catch((err: Error) => console.warn(`[factory] where ${made.ticket.identifier} came from could not be recorded: ${err.message}`));
+    if (source?.kind === 'monitor') await monitor.created(p, source, made.ticket).catch((err: Error) => console.warn(`[factory] ${made.ticket.identifier} could not be linked to ${source.shortId}: ${err.message}`));
     res.json(made);
   });
 

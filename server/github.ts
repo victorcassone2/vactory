@@ -60,13 +60,13 @@ export function prRef(url: string): { host: string; owner: string; repo: string;
  * and 50 comments per thread), and what GitHub says about merging it: mergeability, the checks on its
  * latest commit, and the methods the repository allows. Also whether the person has a review of their own
  * pending on it (GitHub shows a pending review only to its author). Read-only. Verified with gh 2.15.0
- * (docs/plans/monitor-phase.md §3, docs/plans/board-and-merge.md §3).
+ * (docs/plans/prs-phase.md §3, docs/plans/board-and-merge.md §3).
  */
 export const PR_ACTIVITY_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerDefaultMergeMethod
     pullRequest(number: $number) {
-      number title author { login } authorAssociation state isDraft url headRefName baseRefName reviewDecision updatedAt mergeable mergeStateStatus headRefOid
+      number title author { login } authorAssociation state isDraft url headRefName baseRefName reviewDecision updatedAt mergeable mergeStateStatus headRefOid mergeCommit { oid }
       pendingReviews: reviews(states: [PENDING], first: 1) { totalCount }
       reviewRequests(first: 20) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } ... on Bot { login } ... on Mannequin { login } } } }
       latestOpinionatedReviews(first: 20, writersOnly: true) { nodes { state author { login } } }
@@ -409,7 +409,7 @@ export class GitHub {
     return gh(this.path, ['pr', 'merge', url, `--${method}`, '--match-head-commit', head], cwd);
   }
 
-  /** git push origin <branch>: Monitor's Push (M2). Never --force; a rejected push is reported. */
+  /** git push origin <branch>: Push in PRs (M2). Never --force; a rejected push is reported. */
   async pushBranch(cwd: string, branch: string): Promise<GitRun> {
     return git(cwd, ['push', 'origin', safeRef(branch)], 120_000);
   }

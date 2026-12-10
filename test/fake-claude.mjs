@@ -190,7 +190,15 @@ async function turn(text) {
   }
   if (text.includes('```pr-title')) {
     // A pull request draft, following the answer contract; the body has its own code block.
+    if (process.env.FAKE_CLAUDE_LOG) appendFileSync(`${process.env.FAKE_CLAUDE_LOG}.drafts`, `${JSON.stringify(text)}\n`);
     await streamText(mid, 'Here is the draft.\n```pr-title\nAdd name search to the scoreboard\n```\n```pr-body\n## Summary\nSearch players by name.\n\n```ts\nsearchPlayers("ann")\n```\n\n## Verification\nunknown\n```');
+    return finish();
+  }
+  if (text.includes('```fixes')) {
+    // A check in Review: a report, the verdict line, then the fixes ($FAKE_CLAUDE_FIXES, JSON; default none).
+    const reply = `Echo: ${text.split('\n')[0]}\n\n- major: something to fix\n\nVerdict: found issues\n\n\`\`\`fixes\n${process.env.FAKE_CLAUDE_FIXES ?? '[]'}\n\`\`\``;
+    await streamText(mid, reply);
+    record(reply, 'assistant', mid);
     return finish();
   }
   if (text.includes('```review-comments')) {

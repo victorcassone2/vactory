@@ -1,6 +1,7 @@
 /** Diffs: as git prints them (the Inspector's Changes and Review), and with line numbers, to comment on (Open PRs). */
+import { ArrowDownFromLine, ArrowUpFromLine, ChevronsUpDown } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { diffRows, type CommentPlace, type DiffRow } from '../../shared/prReview';
+import { diffGaps, diffRows, type CommentPlace, type DiffGap, type DiffRow } from '../../shared/prReview';
 import { api } from '../lib/api';
 
 /** The letter a file's change shows as, as in git status. */
@@ -45,12 +46,123 @@ export function rangePlace(path: string, rows: DiffRow[], from: number, to: numb
   return a === b ? { path, ...end } : { path, line: end.line, side: end.side, startLine: start.line, startSide: start.side };
 }
 
+/** Lines one click on ↑ or ↓ shows, as on GitHub. */
+const STEP = 20;
+
 /**
  * One file's diff with old and new line numbers. With `onPick`, a line's + (or a drag over several in one
- * hunk) picks them; `below` shows what belongs under a row (drafts, discussions, an editor).
+ * hunk) picks them; `below` shows what belongs under a row (drafts, discussions, an editor). With
+ * `loadFile` (the new file's lines), the unchanged lines between hunks and at either end can be shown, 20
+ * at a time or all, and `whole` shows the whole file. Those lines take no comment: GitHub takes one only
+ * on a line of the diff.
  */
-export function DiffLines({ diff, truncated, onPick, below, picked }: { diff: string; truncated: boolean; onPick?: (from: number, to: number, rows: DiffRow[]) => void; below?: (index: number, rows: DiffRow[]) => ReactNode; picked?: [number, number] | null }) {
+export function DiffLines({
+  diff,
+  truncated,
+  onPick,
+  below,
+  picked,
+  loadFile,
+  whole = false,
+}: {
+  diff: string;
+  truncated: boolean;
+  onPick?: (from: number, to: number, rows: DiffRow[]) => void;
+  below?: (index: number, rows: DiffRow[]) => ReactNode;
+  picked?: [number, number] | null;
+  loadFile?: () => Promise<string[]>;
+  whole?: boolean;
+}) {
   const rows = useMemo(() => diffRows(diff), [diff]);
+  const [lines, setLines] = useState<string[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [opened, setOpened] = useState<Record<number, { down: number; up: number }>>({});
+  const gaps = useMemo(() => (loadFile ? diffGaps(rows, lines?.length, truncated) : []), [rows, lines, truncated, loadFile]);
+  const hunks = rows.filter((r) => r.kind === 'hunk').length;
+  async function file(): Promise<string[] | null> {
+    if (lines) return lines;
+    setLoading(true);
+    try {
+      const l = await loadFile!();
+      setLines(l);
+      setFailed(null);
+      return l;
+    } catch (err) {
+      setFailed((err as Error).message);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  }
+  // The whole file, or back to the diff alone (what was shown a stretch at a time folds too).
+  useEffect(() => {
+    if (whole && loadFile && !lines) void file();
+    if (!whole) setOpened({});
+  }, [whole]);
+  async function reveal(g: DiffGap, how: 'down' | 'up' | 'all') {
+    const l = await file();
+    if (!l) return;
+    const n = (g.to ?? l.length) - g.from + 1;
+    setOpened((o) => {
+      const c = o[g.before] ?? { down: 0, up: 0 };
+      return { ...o, [g.before]: how === 'all' ? { down: n, up: 0 } : how === 'down' ? { ...c, down: c.down + STEP } : { ...c, up: c.up + STEP } };
+    });
+  }
+  /** The stretch of unchanged lines before a hunk (or after the last): what is shown of it, and the bar to show more. */
+  function gap(g: DiffGap, header?: DiffRow) {
+    const to = g.to ?? lines?.length;
+    const n = to === undefined ? undefined : to - g.from + 1;
+    const o = whole && n !== undefined ? { down: n, up: 0 } : (opened[g.before] ?? { down: 0, up: 0 });
+    const more = (a: number, b: number) =>
+      lines
+        ? Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => (
+            <div key={`m${a + i}`} className="dl k-more">
+              <span className="ln">{a + i - g.delta}</span>
+              <span className="ln">{a + i}</span>
+              <span className="dl-add-space" />
+              <span className="dl-text"> {lines[a + i - 1] || ' '}</span>
+            </div>
+          ))
+        : null;
+    if (n !== undefined && o.down + o.up >= n) return more(g.from, to!);
+    const left = n === undefined ? undefined : n - o.down - o.up;
+    const up = g.before < hunks;
+    const down = g.before > 0;
+    return (
+      <>
+        {more(g.from, g.from + o.down - 1)}
+        <div className="dl k-hunk dl-expand">
+          <span className="dl-expand-buttons">
+            {left !== undefined && left <= STEP ? (
+              <button className="icon-button" disabled={loading} title={`Show ${left} more line${left === 1 ? '' : 's'}`} aria-label={`Show ${left} hidden lines`} onClick={() => void reveal(g, 'all')}>
+                <ChevronsUpDown size={12} />
+              </button>
+            ) : (
+              <>
+                {down ? (
+                  <button className="icon-button" disabled={loading} title="Show 20 more lines below" aria-label="Show 20 more lines below" onClick={() => void reveal(g, 'down')}>
+                    <ArrowDownFromLine size={12} />
+                  </button>
+                ) : null}
+                {up ? (
+                  <button className="icon-button" disabled={loading} title="Show 20 more lines above" aria-label="Show 20 more lines above" onClick={() => void reveal(g, 'up')}>
+                    <ArrowUpFromLine size={12} />
+                  </button>
+                ) : null}
+              </>
+            )}
+          </span>
+          <span className="dl-text">
+            {header?.text ?? ''}
+            {failed ? <span className="dl-expand-error"> {failed}</span> : left !== undefined ? <span className="dl-expand-count">{header ? ' · ' : ''}{left} hidden</span> : null}
+          </span>
+        </div>
+        {to !== undefined ? more(Math.max(to - o.up + 1, g.from + o.down), to) : null}
+      </>
+    );
+  }
+  const gapBefore = (k: number) => gaps.find((g) => g.before === k);
   // The range is read when the button is let go, wherever that is: from a ref, so a release right after a move has it.
   const [drag, setDragState] = useState<[number, number] | null>(null);
   const dragging = useRef<[number, number] | null>(null);
@@ -77,6 +189,8 @@ export function DiffLines({ diff, truncated, onPick, below, picked }: { diff: st
     <div className="diff-lines" onMouseLeave={() => dragging.current && setDrag(null)}>
       {rows.map((r, i) => {
         const can = !!onPick && !!rowPlace(r);
+        const g = r.kind === 'hunk' ? gapBefore(r.hunk) : undefined;
+        if (g) return <Fragment key={i}>{gap(g, r)}</Fragment>;
         return (
           <Fragment key={i}>
             <div className={`dl k-${r.kind}${lit(i) ? ' picked' : ''}`} onMouseEnter={() => dragging.current && rows[dragging.current[0]].hunk === r.hunk && rowPlace(r) && setDrag([dragging.current[0], i])}>
@@ -103,6 +217,7 @@ export function DiffLines({ diff, truncated, onPick, below, picked }: { diff: st
           </Fragment>
         );
       })}
+      {gapBefore(hunks) ? gap(gapBefore(hunks)!) : null}
       {truncated ? (
         <div className="dl k-note">
           <span className="ln" />

@@ -149,6 +149,7 @@ class StreamJsonProcess implements ClaudeCodeProcess {
   /** Our own control requests awaiting a response. */
   private queries = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private currentMessageId: string | null = null;
+  outputAt?: number;
 
   constructor(claudePath: string, private readonly o: StartOptions, private readonly emit: (e: SessionEvent) => void) {
     const args = buildArgs(o);
@@ -303,6 +304,8 @@ class StreamJsonProcess implements ClaudeCodeProcess {
 
   private handle(m: Json) {
     const ts = typeof m.timestamp === 'string' ? m.timestamp : now();
+    // Streamed output (a sub-agent's and thinking too), messages and results: not keep-alives or control replies.
+    if (m.type === 'stream_event' || m.type === 'assistant' || m.type === 'user' || m.type === 'result') this.outputAt = Date.now();
     switch (m.type) {
       case 'control_request':
         return this.onControlRequest(m);

@@ -3310,7 +3310,7 @@ button.ov-pill:hover {
 .review .c-outcome {
   grid-column: span 2;
 }
-.monitor .c-outcome {
+.prs .c-outcome {
   grid-column: span 3;
 }
 .index-chip {
@@ -3382,19 +3382,20 @@ button.ov-pill:hover {
 .index.review {
   --index-columns: 68px minmax(0, 1fr) 160px 268px 56px 76px;
 }
-.index.monitor {
+.index.prs {
   --index-columns: 52px minmax(0, 1fr) 64px 130px 84px 96px 76px;
 }
-/* PRs › Open PRs: every open pull request in the repository */
-.index.open-prs {
-  --index-columns: 60px minmax(0, 1fr) 150px 130px 76px;
+/* PRs below Mine: every other open pull request in the repository */
+.index .open-prs {
+  display: contents; /* its groups are the page's, spaced as Mine is */
+  --index-columns: 52px minmax(0, 1fr) 150px 130px 76px; /* titles in line with Mine's */
 }
 /* With less room, the columns that say least go first. */
 @container index (max-width: 940px) {
   .index-row > .c-labels,
   .index-row > .c-branch,
   .index-row > .c-ticket,
-  .monitor .c-time,
+  .prs .c-time,
   .c-checks i {
     display: none;
   }
@@ -3404,14 +3405,14 @@ button.ov-pill:hover {
   .review .index-row {
     grid-template-columns: 68px minmax(0, 1fr) 110px 56px 76px;
   }
-  .monitor .index-row {
+  .prs .index-row {
     grid-template-columns: 52px minmax(0, 1fr) 124px 78px 80px;
   }
   .open-prs .c-time {
     display: none;
   }
   .open-prs .index-row {
-    grid-template-columns: 60px minmax(0, 1fr) 120px 124px;
+    grid-template-columns: 52px minmax(0, 1fr) 120px 124px;
   }
 }
 
@@ -3451,21 +3452,54 @@ button.ov-pill:hover {
   font-variant-numeric: tabular-nums;
 }
 
-/* A running session's dot breathes */
-.status-dot.pulse {
-  animation: ov-pulse 1.8s ease-out infinite;
+/* A session or check at work: Claude Code's own spinner, in its color, where the dot would be */
+.claude-spinner {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 7px;
+  color: #d97757;
 }
-@keyframes ov-pulse {
+.claude-spinner::before {
+  content: '✻';
+  animation: claude-spinner 1.2s steps(1) infinite;
+}
+@keyframes claude-spinner {
   0% {
-    box-shadow: 0 0 0 0 rgba(57, 147, 92, 0.5);
+    content: '·';
   }
-  70%,
-  100% {
-    box-shadow: 0 0 0 5px rgba(57, 147, 92, 0);
+  10% {
+    content: '✢';
+  }
+  20% {
+    content: '✳';
+  }
+  30% {
+    content: '✶';
+  }
+  40% {
+    content: '✻';
+  }
+  50% {
+    content: '✽';
+  }
+  60% {
+    content: '✻';
+  }
+  70% {
+    content: '✶';
+  }
+  80% {
+    content: '✳';
+  }
+  90% {
+    content: '✢';
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .status-dot.pulse {
+  .claude-spinner::before {
     animation: none;
   }
 }
@@ -3709,7 +3743,7 @@ button.ov-pill:hover {
   color: var(--muted);
   font-size: 12px;
 }
-/* A ticket's comments (TicketComments.tsx): Linear's threads as Monitor's discussion cards, then the box for the next one */
+/* A ticket's comments (TicketComments.tsx): Linear's threads as the discussion cards in PRs, then the box for the next one */
 .ticket-comments h2 {
   margin-bottom: 10px;
 }
@@ -4337,14 +4371,23 @@ button.ov-pill:hover {
   font-size: 12.5px;
   cursor: default;
 }
-.check-report.clamped {
-  max-height: 140px;
-  overflow: hidden;
-  cursor: pointer;
-  mask-image: linear-gradient(#000 75%, transparent);
+.check-more {
+  font-size: 12px;
 }
 .check-verdict {
   margin-top: 4px;
+}
+.check-run p {
+  margin: 4px 0 0;
+}
+.check-quiet {
+  color: var(--amber, #b26b00);
+}
+.check-last {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .finding-form {
   margin: 6px 0 10px;
@@ -4493,8 +4536,8 @@ textarea.field.mono {
   -webkit-line-clamp: 2;
 }
 
-/* Monitor */
-.monitor-toolbar {
+/* PRs */
+.prs-toolbar {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -5397,6 +5440,29 @@ textarea.field.mono {
 .dl.picked {
   background: rgba(56, 120, 230, 0.16);
 }
+/* Unchanged lines shown around the diff, and the bar that shows more of them */
+.dl.k-more {
+  color: var(--ink-2);
+}
+.dl-expand {
+  align-items: center;
+}
+.dl-expand-buttons {
+  grid-column: 1 / 4;
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  padding-right: 4px;
+}
+.dl-expand-buttons .icon-button {
+  padding: 1px 6px;
+}
+.dl-expand-count {
+  color: var(--faint);
+}
+.dl-expand-error {
+  color: var(--red);
+}
 .dl-below {
   padding: 6px 10px 8px 7.4em;
   border-top: 1px solid var(--line-soft);
@@ -5484,4 +5550,417 @@ textarea.field.mono {
   border-left: 2px solid var(--line);
   font-size: 12.5px;
   color: var(--ink-2);
+}
+
+/* Review › Checks (ReviewChecks.tsx): each check's fixes, ticked to go to the session in one message. */
+.fixes {
+  margin-top: 6px;
+}
+.fix-card {
+  border: 1px solid var(--line);
+  background: var(--fill-soft);
+  border-radius: 8px;
+  padding: 6px 10px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+.fix-card.chosen {
+  border-color: var(--blue);
+}
+.fix-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+.fix-head input {
+  margin-top: 3px;
+}
+.fix-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.fix-body .flex {
+  gap: 6px;
+}
+.fix-problem,
+.fix-fix {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fix-fix {
+  color: var(--ink-2);
+}
+.fix-card .field,
+.finding-row .field {
+  margin-top: 6px;
+}
+.fix-card .finding-actions {
+  margin-top: 4px;
+}
+.sent-label {
+  font-size: 12px;
+  color: var(--green);
+}
+.fix-composer .fix-message-head {
+  margin-top: 10px;
+  gap: 6px;
+}
+.fix-message {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fix-bar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--blue);
+  border-radius: 8px;
+  background: var(--paper);
+  font-size: 13px;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 8%);
+}
+
+/* Monitor (docs/plans/monitor.md): Sentry's issues in staging and production */
+.index.monitor {
+  --index-columns: 18px 76px minmax(0, 1fr) 96px 64px 96px 76px 76px;
+}
+.index.monitor.performance {
+  --index-columns: 18px 132px minmax(0, 1fr) 96px 64px 96px 76px 76px;
+}
+.index.monitor .index-filters {
+  flex-wrap: wrap;
+}
+.monitor-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.monitor-filters .check-line {
+  font-size: 12.5px;
+}
+.monitor-search {
+  flex: 0 1 220px;
+  min-width: 140px;
+}
+.monitor-levels {
+  display: inline-flex;
+  gap: 4px;
+}
+.monitor-levels .chip {
+  border: 1px solid var(--line);
+  background: none;
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.monitor-levels .chip.on {
+  background: var(--active);
+  border-color: transparent;
+  color: var(--ink);
+}
+.index.monitor .c-title {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  min-width: 0;
+}
+.index.monitor .c-title b {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.index.monitor .c-title .status-dot {
+  position: absolute;
+  margin-left: -12px;
+  margin-top: 6px;
+}
+.monitor-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Where and Events: one line per environment, so each count sits beside its chip */
+.index.monitor .c-envs,
+.index.monitor .c-events {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.index.monitor .c-envs .index-chip,
+.index.monitor .c-events span {
+  line-height: 18px;
+}
+.index.monitor .c-envs .index-chip {
+  align-self: flex-start;
+}
+.index.monitor .c-events {
+  align-items: flex-end;
+  font-variant-numeric: tabular-nums;
+}
+.index.monitor .index-names .c-events {
+  text-align: right;
+}
+.index-chip.env-production {
+  background: var(--red-bg);
+  color: var(--red);
+}
+.index-chip.blue {
+  background: var(--blue-bg, var(--fill));
+  color: var(--blue);
+}
+button.index-chip {
+  border: 0;
+  cursor: pointer;
+}
+.pick {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.pick.on {
+  background: var(--blue);
+  border-color: var(--blue);
+  box-shadow: inset 0 0 0 2px var(--paper);
+}
+.pick:focus-visible {
+  outline: 2px solid var(--blue);
+}
+.monitor-learn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 4px;
+}
+.monitor-learn .field {
+  flex: 1;
+  margin: 0;
+}
+.monitor-health {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.health-env {
+  border: 1px solid var(--line-soft);
+  border-radius: 12px;
+  padding: 10px 14px;
+  background: var(--paper);
+}
+.health-env h3 {
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.health-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  font-size: 12.5px;
+  margin-top: 4px;
+}
+.health-count .link-button {
+  font-size: 12.5px;
+}
+.health-count .link-button:disabled {
+  color: var(--muted);
+  cursor: default;
+  text-decoration: none;
+}
+.health-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: 6px;
+}
+.health-work {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.monitor-setup {
+  max-width: 560px;
+}
+.monitor-setup .card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.monitor-choose {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.monitor-choose legend {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.monitor-env {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.monitor-env .field {
+  width: auto;
+  margin: 0;
+}
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.monitor-issue .review-section {
+  margin-top: 20px;
+}
+.monitor-issue .review-section h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  margin-bottom: 6px;
+}
+.monitor-exception {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--fill-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.monitor-evidence div {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 12px;
+  margin: 4px 0;
+}
+.monitor-evidence dt {
+  color: var(--muted);
+}
+.monitor-evidence code {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.monitor-frames {
+  margin: 6px 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.monitor-others summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.monitor-chain {
+  border-top: 1px solid var(--line-soft);
+  padding: 8px 0;
+}
+.monitor-chain h3 {
+  font-size: 13px;
+}
+.monitor-shipped {
+  list-style: none;
+  padding: 0;
+  margin: 6px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+.monitor-shipped li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.monitor-links {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 8px;
+}
+.monitor-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+/* Monitor's side panel: a field and its button on one line */
+.inline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.inline-row .field,
+.inline-row .field-select {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.card-lead {
+  margin: -4px 0 8px;
+}
+/* An issue's page: events per day over 14 days, per environment */
+.monitor-often {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 6px 0;
+}
+.monitor-often-env {
+  width: 78px;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.monitor-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 22px;
+  width: 112px;
+  flex: none;
+}
+.monitor-bars i {
+  flex: 1;
+  border-radius: 1.5px;
+  background: var(--blue);
+}
+.monitor-bars i.none {
+  background: var(--line);
+}
+/* Review › Checks: a fix the person resolved, folded to one line */
+.fix-resolved {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 4px 2px;
+  color: var(--muted);
+}
+.fix-resolved-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -1,5 +1,5 @@
 /**
- * The board follows the work, and merging from Monitor (docs/plans/board-and-merge.md), through the API,
+ * The board follows the work, and merging from PRs (docs/plans/board-and-merge.md), through the API,
  * with the stand-ins for Linear, GitHub and Claude Code.
  * B1: a ticket moves only because of the person's click; a merge Vactory merely observes never moves it.
  * B3: a ticket that cannot be moved never holds up the work.
@@ -43,7 +43,7 @@ const status = (n: number) => ticket(n).state.name;
 const writes = (n: number) => linear.state.operations.filter((o) => o.name === 'VactoryUpdateTicket' && o.variables.id === `issue-${n}`).map((o) => Object.values(STATES).find((s) => s.id === o.variables.input.stateId)?.name);
 const act = (id: string, action: string, body?: object) => call(`/projects/${projectId}/work/${id}/${action}`, { method: 'POST', ...(body ? { body } : {}) });
 const copy = async (id: string): Promise<WorkItem> => structuredClone(await factory.work.get(projectId, id));
-const monitor = async (id: string, refresh = true) => (await call(`/projects/${projectId}/work/${id}/monitor${refresh ? '?refresh=1' : ''}`)).body;
+const readActivity = async (id: string, refresh = true) => (await call(`/projects/${projectId}/work/${id}/pr/activity${refresh ? '?refresh=1' : ''}`)).body;
 
 async function startWork(n: number, body: object = {}) {
   const r = (await call(`/projects/${projectId}/tickets/ENG-${n}/work`, { method: 'POST', body: { checkout: 'worktree', ...body } })).body;
@@ -54,7 +54,7 @@ async function startWork(n: number, body: object = {}) {
 const review = (sessionId: string) => call(`/projects/${projectId}/sessions/${sessionId}/review`, { method: 'POST' });
 const createPr = (id: string, n: number, over: object = {}) => act(id, 'pr', { title: `ENG-${n}`, body: '', base: 'staging', branch: `me/eng-${n}-ticket-${n}`, draft: false, confirm: true, ...over });
 /** Work from ticket ENG-<n> with one commit and an open pull request. */
-async function inMonitor(n: number, over: object = {}) {
+async function inPrs(n: number, over: object = {}) {
   const w = await startWork(n);
   commit(w.wt, `eng-${n}.ts`);
   await review(w.sessionId);
@@ -98,25 +98,33 @@ afterAll(async () => {
 });
 
 describe('the ticket follows the work', () => {
-  it('Start work, Start Review, Send back: In Progress, In Review, In Progress, each written once', async () => {
+  it('Start work: In Progress; Start Review: stays; Create PR: In Review; Send back: In Progress; back to PRs: In Review; each written once', async () => {
     const w = await startWork(1);
     expect(w.board).toMatchObject({ result: 'moved', from: { name: 'Todo' }, to: { name: 'In Progress' } });
     commit(w.wt, 'a.ts');
     const r = await review(w.sessionId);
-    expect(r.body).toMatchObject({ phase: 'review', board: { result: 'moved', to: { name: 'In Review' } } });
-    expect((await review(w.sessionId)).body.board).toBeUndefined(); // already there
-    const back = (await act(w.id, 'send-back', { note: 'Tests.' })).body;
-    expect(back).toMatchObject({ item: { phase: 'work' }, board: { result: 'moved', to: { name: 'In Progress' } } });
-    expect(writes(1)).toEqual(['In Progress', 'In Review', 'In Progress']);
+    expect(r.body.phase).toBe('review');
+    expect(r.body).not.toHaveProperty('board'); // B-D12: Review is not the pull request
+    expect(status(1)).toBe('In Progress');
+    // Sent back before any pull request, and moved into Review again: the ticket is In Progress throughout.
+    expect((await act(w.id, 'send-back', { note: 'Tests.' })).body.board).toMatchObject({ result: 'left', state: { name: 'In Progress' } });
+    const again = (await act(w.id, 'phase', { to: 'review' })).body;
+    expect([again.phase, again.board]).toEqual(['review', undefined]);
+    expect(writes(1)).toEqual(['In Progress']);
+    expect((await createPr(w.id, 1)).body).toMatchObject({ item: { phase: 'pr' }, board: { result: 'moved', from: { name: 'In Progress' }, to: { name: 'In Review' } } });
+    expect((await act(w.id, 'send-back', { note: 'One more.' })).body).toMatchObject({ item: { phase: 'work' }, board: { result: 'moved', to: { name: 'In Progress' } } });
+    expect((await act(w.id, 'phase', { to: 'pr' })).body).toMatchObject({ phase: 'pr', board: { result: 'moved', from: { name: 'In Progress' }, to: { name: 'In Review' } } });
+    expect(writes(1)).toEqual(['In Progress', 'In Review', 'In Progress', 'In Review']);
     expect((await factory.work.get(projectId, w.id)) as object).not.toHaveProperty('board'); // said, not kept
   });
 
-  it('a ticket in QA stays there through Start work, Start Review and Send back, unless ticked', async () => {
+  it('a ticket in QA stays there through Start work, Start Review, Create PR and Send back, unless ticked', async () => {
     ticket(2).state = stateOf('QA');
     const w = await startWork(2);
     expect(w.board).toMatchObject({ result: 'left', state: { name: 'QA' } });
     commit(w.wt, 'a.ts');
-    expect((await review(w.sessionId)).body).toMatchObject({ phase: 'review', board: { result: 'left', reason: 'it is in QA' } });
+    expect((await review(w.sessionId)).body).not.toHaveProperty('board');
+    expect((await createPr(w.id, 2)).body).toMatchObject({ item: { phase: 'pr' }, board: { result: 'left', reason: 'it is in QA' } });
     await act(w.id, 'send-back', { note: 'Again.' });
     expect([status(2), writes(2)]).toEqual(['QA', []]);
     await startWork(2, { moveTicketBack: true });
@@ -165,15 +173,17 @@ describe('the ticket follows the work', () => {
     expect([status(20), writes(20).length]).toEqual(['QA', had]);
   });
 
-  it('B3: with Linear unreachable the work still moves and says the ticket did not; Create PR is the second chance', async () => {
+  it('B3: with Linear unreachable the pull request is still created and says the ticket did not move; returning to PRs is the second chance', async () => {
     const w = await startWork(4);
     commit(w.wt, 'a.ts');
+    await review(w.sessionId);
     linear.state.unreachable = true;
-    const r = await review(w.sessionId);
-    expect(r.body).toMatchObject({ phase: 'review', board: { result: 'failed', error: expect.stringContaining('could not reach Linear') } });
+    const r = await createPr(w.id, 4);
+    expect(r.body).toMatchObject({ item: { phase: 'pr' }, board: { result: 'failed', error: expect.stringContaining('could not reach Linear') } });
     linear.state.unreachable = false;
     expect(status(4)).toBe('In Progress');
-    expect((await createPr(w.id, 4)).body).toMatchObject({ item: { phase: 'pr' }, board: { result: 'moved', to: { name: 'In Review' } } });
+    await act(w.id, 'send-back', { note: 'Again.' });
+    expect((await act(w.id, 'phase', { to: 'pr' })).body).toMatchObject({ phase: 'pr', board: { result: 'moved', to: { name: 'In Review' } } });
   });
 
   it('the status menu moves a ticket, and refuses one that was moved meanwhile', async () => {
@@ -187,8 +197,8 @@ describe('the ticket follows the work', () => {
 
 describe('Merge', () => {
   it('merges the commit shown, with the method chosen; GitHub says merged; the ticket ends where the person put it', async () => {
-    const p = await inMonitor(6);
-    const { activity } = await monitor(p.id);
+    const p = await inPrs(6);
+    const { activity } = await readActivity(p.id);
     expect(activity.merge).toMatchObject({ head: p.head, mergeable: 'yes', methods: ['squash', 'merge'] });
     // Linear's own automation moves it to QA shortly after the merge.
     const automation = setInterval(() => {
@@ -209,23 +219,23 @@ describe('Merge', () => {
   });
 
   it('B1: leaving it to Linear, and a merge on GitHub that Vactory only observes, write nothing to the ticket', async () => {
-    const p = await inMonitor(7);
+    const p = await inPrs(7);
     const before = writes(7).length;
     const r = await act(p.id, 'pr/merge', { head: p.head, method: 'squash' });
     expect(r.body.item.phase).toBe('done');
     expect(r.body.item.ticketMove).toBeUndefined();
-    const q = await inMonitor(8);
+    const q = await inPrs(8);
     onGitHub(q.url, { state: 'MERGED' });
-    expect((await monitor(q.id)).item.phase).toBe('done');
+    expect((await readActivity(q.id)).item.phase).toBe('done');
     await new Promise((ok) => setTimeout(ok, 300));
     expect([writes(7).length, writes(8)]).toEqual([before, ['In Progress', 'In Review']]);
   });
 
   it('B7: refuses when the pull request moved on since it was shown, and commits that are only here', async () => {
-    const p = await inMonitor(9);
+    const p = await inPrs(9);
     commit(p.wt, 'more.ts');
     expect((await act(p.id, 'pr/merge', { head: p.head, method: 'merge' })).body).toMatchObject({ code: 'unpushed', error: '1 commit here is not on GitHub. Push first.' });
-    expect((await act(p.id, 'monitor/push')).body.ok).toBe(true);
+    expect((await act(p.id, 'pr/push')).body.ok).toBe(true);
     const before = merges().length;
     expect((await act(p.id, 'pr/merge', { head: p.head, method: 'merge' })).body.code).toBe('changed');
     expect(merges()).toHaveLength(before); // gh was not even asked
@@ -235,7 +245,7 @@ describe('Merge', () => {
   });
 
   it('asks about what GitHub would let through, and again when there is more than the person accepted', async () => {
-    const p = await inMonitor(10);
+    const p = await inPrs(10);
     const failed = { __typename: 'CheckRun', name: 'rspec', status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-04T14:00:00Z' };
     onGitHub(p.url, { merge: { checks: [failed] } });
     const merge = (accepted?: string[]) => act(p.id, 'pr/merge', { head: p.head, method: 'merge', accepted });
@@ -248,20 +258,20 @@ describe('Merge', () => {
   });
 
   it('asks before merging when Linear cannot be reached to move the ticket, then merges without moving it', async () => {
-    const p = await inMonitor(11);
+    const p = await inPrs(11);
     linear.state.unreachable = true;
     const first = (await act(p.id, 'pr/merge', { head: p.head, method: 'merge', ticketState: STATES.Done.id })).body;
     expect(first).toMatchObject({ code: 'confirm', problems: [expect.stringContaining('ENG-11 will not be moved')] });
     const r = (await act(p.id, 'pr/merge', { head: p.head, method: 'merge', ticketState: STATES.Done.id, accepted: first.problems })).body;
     expect(r).toMatchObject({ item: { phase: 'done' }, board: { result: 'failed' } });
     expect(r.item.ticketMove).toBeUndefined();
-    const q = await (linear.state.unreachable = false, inMonitor(12));
+    const q = await (linear.state.unreachable = false, inPrs(12));
     expect((await act(q.id, 'pr/merge', { head: q.head, method: 'merge', ticketState: 'not-a-status' })).status).toBe(400);
     expect((await copy(q.id)).phase).toBe('pr'); // a status the team does not have is found before merging, not after
   });
 
   it('B6: believes GitHub, not gh: a lost answer is still merged, an accepted merge that has not happened is not', async () => {
-    const p = await inMonitor(13);
+    const p = await inPrs(13);
     const merge = () => act(p.id, 'pr/merge', { head: p.head, method: 'merge', ticketState: STATES.Done.id });
     onGitHub(p.url, { merge: { on: 'fail' } });
     expect((await merge()).body).toMatchObject({ code: 'merge', error: expect.stringContaining('Something went wrong'), item: { phase: 'pr' } });
@@ -273,7 +283,7 @@ describe('Merge', () => {
   });
 
   it('merges once when clicked twice at the same moment', async () => {
-    const p = await inMonitor(14);
+    const p = await inPrs(14);
     const before = merges().length;
     const both = await Promise.all([1, 2].map(() => act(p.id, 'pr/merge', { head: p.head, method: 'merge' })));
     expect(both.map((r) => r.body.code ?? r.body.item.phase).sort()).toEqual(['busy', 'done']);
@@ -281,7 +291,7 @@ describe('Merge', () => {
   });
 
   it('a draft is marked ready first', async () => {
-    const p = await inMonitor(15, { draft: true });
+    const p = await inPrs(15, { draft: true });
     expect((await act(p.id, 'pr/merge', { head: p.head, method: 'merge' })).body.code).toBe('draft');
     expect((await act(p.id, 'pr/ready')).body).toMatchObject({ activity: { pr: { isDraft: false } }, item: { pr: { draft: false } } });
     expect((await act(p.id, 'pr/merge', { head: p.head, method: 'merge' })).body.item.phase).toBe('done');
@@ -290,13 +300,13 @@ describe('Merge', () => {
 
 describe('a pull request that is not merged', () => {
   it('closed on GitHub, the work goes back to Review, where a new one can be made, with its own comments', async () => {
-    const p = await inMonitor(16);
+    const p = await inPrs(16);
     const note = (id: string) => ({ activity: { comments: [{ id, author: { login: 'bob', __typename: 'User' }, createdAt: '2026-12-04T14:00:00Z', url: '', body: id }] } });
     onGitHub(p.url, { state: 'CLOSED', ...note('old') });
-    // Still in Monitor as far as Vactory knows: there, only what GitHub says moves it, not Close work.
+    // Still in PRs as far as Vactory knows: there, only what GitHub says moves it, not Close work.
     expect((await act(p.id, 'close')).status).toBe(409);
     expect((await copy(p.id)).phase).toBe('pr');
-    const r = await monitor(p.id);
+    const r = await readActivity(p.id);
     expect(r.item).toMatchObject({ phase: 'review', pr: { state: 'closed' } });
     expect(r.item.history.at(-1)).toMatchObject({ phase: 'review', by: 'github', note: expect.stringMatching(/^Pull request #\d+ closed without merging$/) });
     const again = (await createPr(p.id, 16)).body;
@@ -304,11 +314,11 @@ describe('a pull request that is not merged', () => {
     expect(again.url).not.toBe(p.url);
     onGitHub(again.url, note('new'));
     // Within the minute a read is kept for: it is the new pull request's all the same.
-    expect((await monitor(p.id, false)).activity.comments.map((c: any) => c.id)).toEqual(['new']);
+    expect((await readActivity(p.id, false)).activity.comments.map((c: any) => c.id)).toEqual(['new']);
   });
 
-  it('work sent back from Monitor keeps its open pull request: it returns to Monitor, and is not closed while GitHub has it open', async () => {
-    const p = await inMonitor(17);
+  it('work sent back from PRs keeps its open pull request: it returns to PRs, and is not closed while GitHub has it open', async () => {
+    const p = await inPrs(17);
     await act(p.id, 'send-back', { note: 'One more thing.' });
     const before = writes(17).length;
     const refused = await act(p.id, 'close', { ticketState: { to: STATES.Done.id, from: ticket(17).state.id } });
@@ -322,7 +332,7 @@ describe('a pull request that is not merged', () => {
     expect(closed).toMatchObject({ phase: 'done', pr: { state: 'closed' } });
     expect(closed.history.at(-1)).toMatchObject({ by: 'you' });
     // Merged meanwhile: GitHub finished it.
-    const q = await inMonitor(18);
+    const q = await inPrs(18);
     await act(q.id, 'send-back', { note: 'Wait.' });
     onGitHub(q.url, { state: 'MERGED' });
     expect((await act(q.id, 'close')).body.history.at(-1)).toMatchObject({ phase: 'done', by: 'github' });

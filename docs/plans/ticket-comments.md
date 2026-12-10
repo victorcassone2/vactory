@@ -1,6 +1,7 @@
 # Plan: Comments, and the latest session, on a ticket's page
 
 Status: requested on 2026-12-09. The person said to carry it out the same day, which kept the defaults in §6. Implemented on branch `review-phase`, not committed. Tested against the stand-in for Linear and in a browser. Nothing was posted to a real Linear (§10). Deviations are in §12.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
 
 Before changing code, read this file, `README.md` ("Tickets", "Security"), the invariants of the earlier plans (`board-and-merge.md` §5, `create-tickets.md` §5) and `~/.claude/CLAUDE.md`. This plan changes none of those invariants.
 

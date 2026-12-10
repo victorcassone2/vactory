@@ -1,8 +1,9 @@
 # Plan: Create tickets, generate them with a skill, and edit a ticket's title
 
 Status: requested and approved by the person on 2026-12-07; implemented the same day on branch `review-phase`. Generating was run with the real Claude Code and the real skill. Creating a ticket was only run against the stand-in for Linear: the checks that write to the real one (§10) are still open. Deviations are in §12.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
 
-Before changing code, read this file, `README.md` ("Tickets", "Security"), the invariants of the earlier plans (`review-phase.md` §4, `session-kinds.md` §4, `monitor-phase.md` §4, `board-and-merge.md` §5) and `~/.claude/CLAUDE.md`. This plan changes none of those invariants.
+Before changing code, read this file, `README.md` ("Tickets", "Security"), the invariants of the earlier plans (`review-phase.md` §4, `session-kinds.md` §4, `prs-phase.md` §4, `board-and-merge.md` §5) and `~/.claude/CLAUDE.md`. This plan changes none of those invariants.
 
 ## 1. Why
 
@@ -279,7 +280,7 @@ New file: `test/createTicket.test.ts`. The cases most likely to be wrong:
 
 ## 10. Verification
 
-- The person's server runs from this repository on 4317 and serves `dist/`. Do not run `npm run build` and do not stop it. Test on **4318** in dev mode with a scratch `FACTORY_HOME` and the fakes (`monitor-phase.md` §8 has the launcher).
+- The person's server runs from this repository on 4317 and serves `dist/`. Do not run `npm run build` and do not stop it. Test on **4318** in dev mode with a scratch `FACTORY_HOME` and the fakes (`prs-phase.md` §8 has the launcher).
 - Never start sessions in the person's real projects.
 - `npm run test:integration` checks the new documents against Linear's live schema, without credentials.
 - The quality of drafts cannot be tested with a fake. Before step 4 is called done, generate three drafts with the real skill in a scratch repository (from a prompt, from a session, from one message) and let the person judge them.

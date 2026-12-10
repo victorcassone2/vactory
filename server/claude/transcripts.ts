@@ -193,9 +193,10 @@ export async function lastReplyText(path: string): Promise<string | undefined> {
 /**
  * The most recent sessions across checkouts (a project's main checkout and its worktrees): Claude
  * Code keeps each cwd's transcripts in its own folder. `include`: only sessions it accepts are read
- * and counted, so a page fills with matching sessions (K3).
+ * and counted, so a page fills with matching sessions (K3). `viewedAt` (session id → when the person
+ * last opened it): those opened come first, most recently opened first, and the rest follow by last change.
  */
-export async function listTranscripts(cwds: string | string[], limit = 60, include?: (sessionId: string) => boolean): Promise<TranscriptSummary[]> {
+export async function listTranscripts(cwds: string | string[], limit = 60, include?: (sessionId: string) => boolean, viewedAt?: Record<string, number>): Promise<TranscriptSummary[]> {
   const files: { path: string; id: string; cwd: string; m: number }[] = [];
   for (const cwd of new Set(typeof cwds === 'string' ? [cwds] : cwds)) {
     const dir = await projectTranscriptDir(cwd);
@@ -203,7 +204,8 @@ export async function listTranscripts(cwds: string | string[], limit = 60, inclu
     const names = (await readdir(dir).catch(() => [] as string[])).filter((f) => f.endsWith('.jsonl') && SESSION_ID_RE.test(f.slice(0, -6)));
     files.push(...(await Promise.all(names.map(async (f) => ({ path: join(dir, f), id: f.slice(0, -6), cwd, m: await stat(join(dir, f)).then((s) => s.mtimeMs, () => 0) })))));
   }
-  files.sort((a, b) => b.m - a.m);
+  const opened = (id: string) => viewedAt?.[id] ?? -1;
+  files.sort((a, b) => opened(b.id) - opened(a.id) || b.m - a.m);
   const out: TranscriptSummary[] = [];
   for (const f of files) {
     if (out.length >= limit) break;

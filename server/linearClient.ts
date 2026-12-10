@@ -54,6 +54,7 @@ export const DOCUMENTS = {
   update: `mutation VactoryUpdateTicket($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${DETAIL} } } }`,
   create: `mutation VactoryCreateTicket($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${DETAIL} } } }`,
   comment: 'mutation VactoryComment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }',
+  attachLink: 'mutation VactoryAttachLink($input: AttachmentCreateInput!) { attachmentCreate(input: $input) { success } }',
   upload: 'mutation VactoryUpload($contentType: String!, $filename: String!, $size: Int!) { fileUpload(contentType: $contentType, filename: $filename, size: $size) { success uploadFile { uploadUrl assetUrl headers { key value } } } }',
 };
 
@@ -464,6 +465,14 @@ export class LinearClient {
   }
 
   /** Takes an unassigned ticket. A ticket someone else holds is never taken from them. */
+  /** A Sentry issue's link on a ticket (Monitor's *Also add the Sentry link to the ticket*, S6): its URL and title only. */
+  async attachSentryLink(idOrKey: string, url: string, title: string): Promise<void> {
+    if (!/^https:\/\/([a-z0-9-]{1,63}\.)?sentry\.io\/[^\s]*$/.test(url)) throw badRequest('Only a link to sentry.io can be added from Monitor.');
+    const t = await this.issue(idOrKey);
+    const d = await this.gql<{ attachmentCreate: { success: boolean } }>(DOCUMENTS.attachLink, { input: { issueId: t.id, url, title: title.slice(0, 250) } });
+    if (!d.attachmentCreate.success) throw new HttpError(502, 'Linear did not add the link.');
+  }
+
   async assignToMe(idOrKey: string): Promise<TicketDetail> {
     const me = await this.me();
     const current = await this.issue(idOrKey);

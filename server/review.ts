@@ -134,7 +134,7 @@ export async function workItemContext(p: Project, item: WorkItem, manager: Sessi
   const head = itemHead(item);
   const mb = root && baseRef ? await mergeBase(root, baseRef, head).catch(() => null) : null;
   if (root && mb) lines.push(`Changes against ${baseRef}:\n${clip(await diffStat(root, mb, head), 2000)}`);
-  // The work as it was done before the pull request, not a later Monitor session.
+  // The work as it was done before the pull request, not a later PR session.
   const workSession = workSessionOf(item, ['work', 'follow-up']);
   if (workSession) {
     try {

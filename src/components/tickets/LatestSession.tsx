@@ -11,6 +11,7 @@ import { relativeTime, sessionTitle } from '../../lib/format';
 import { goToSession, useStore } from '../../lib/store';
 import { plainLine } from '../../lib/htmlAsText';
 import { useSessionStatus } from '../SessionLine';
+import { StatusDot } from '../StatusDot';
 
 export function LatestSession({ ticket }: { ticket: TicketDetail }) {
   const projectId = useStore((s) => s.projectId);
@@ -60,7 +61,7 @@ function LatestCard({ latest }: { latest: LatestTicketSession }) {
         <span className="latest-open">Open →</span>
       </span>
       <span className="latest-line">
-        <i className={`status-dot ${p.tone}`} />
+        <StatusDot tone={p.tone} />
         <b>{kind}</b>
         <span className="latest-when">
           {p.label} · {when}

@@ -1,4 +1,4 @@
-import { ChevronDown, ClipboardCheck, Flag, FolderOpen, GitBranch, GitPullRequest, LayoutDashboard, Layers, PanelLeftClose, PanelLeftOpen, Plus, Sparkles, SquareTerminal, Ticket } from 'lucide-react';
+import { Activity, ChevronDown, ClipboardCheck, Flag, FolderOpen, GitBranch, GitPullRequest, LayoutDashboard, Layers, PanelLeftClose, PanelLeftOpen, Plus, Sparkles, SquareTerminal, Ticket } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { SessionListItem } from '../../shared/api';
 import { api } from '../lib/api';
@@ -26,6 +26,7 @@ import {
   type AppState,
 } from '../lib/store';
 import { Column } from './Column';
+import { StatusDot } from './StatusDot';
 
 /** The list column beside the navigation: each section that has one passes its own list. One width for all of them. */
 export function ListPane({ children, ...hiding }: { children: ReactNode; hidden?: boolean; onHide?: (hidden: boolean) => void }) {
@@ -96,6 +97,7 @@ function NavList() {
   const openPrs = useStore((s) => s.work.items.filter((i) => i.phase === 'pr').length);
   // Any open pull request with comments newer than the person's last look (from authors they have not hidden).
   const newOnPrs = useStore((s) => s.work.items.some((i) => i.phase === 'pr' && newComments(s, i).length > 0));
+  const monitorFresh = useStore((s) => s.monitor.fresh.length > 0);
   const size = 15;
   return (
     <nav className="sidebar-nav" aria-label="Navigation">
@@ -113,7 +115,7 @@ function NavList() {
       <NavItem id="sessions" icon={<SquareTerminal size={size} />} label="Sessions" title="Phase 2: sessions with Claude Code" trail={<SessionSignal />} onClick={() => showList('sessions')} />
       <NavItem id="review" icon={<ClipboardCheck size={size} />} label="Review" title="Phase 3: final checks on finished work, then the pull request" trail={inReview ? <span className="item-count">{inReview}</span> : null} onClick={() => showList('review')} />
       <NavItem
-        id="monitor"
+        id="prs"
         icon={<GitPullRequest size={size} />}
         label="PRs"
         title="Phase 4: review comments on open pull requests, from people and bots; and every open pull request in the repository"
@@ -125,11 +127,18 @@ function NavList() {
             </>
           ) : null
         }
+        onClick={() => showList('prs')}
+      />
+      <NavItem
+        id="monitor"
+        icon={<Activity size={size} />}
+        label="Monitor"
+        title="Phase 5: what staging and production report: Sentry’s errors and performance issues, what shipped with them, and how the factory’s work did"
+        trail={monitorFresh ? <i className="status-dot blue" role="img" aria-label="New or regressed issues since you last looked" title="New or regressed issues since you last looked" /> : null}
         onClick={() => showList('monitor')}
       />
 
       <p className="nav-heading">System</p>
-      <NavItem id="system" icon={<Layers size={size} />} label="Production system" title="Understand the production system: instructions, skills, rules, hooks, permissions, tools" onClick={() => showList('system')} />
       <NavItem
         id="skills"
         icon={<Sparkles size={size} />}
@@ -139,6 +148,7 @@ function NavList() {
         onClick={() => showList('skills')}
       />
       <NavItem id="improve" icon={<Flag size={size} />} label="Improve" title="Investigate observations and experiment with improvements" trail={openObservations ? <span className="item-count">{openObservations}</span> : null} onClick={() => showList('improve')} />
+      <NavItem id="system" icon={<Layers size={size} />} label="Production system" title="Understand the production system: instructions, skills, rules, hooks, permissions, tools" onClick={() => showList('system')} />
     </nav>
   );
 }
@@ -271,7 +281,7 @@ function SessionRow({ s, live, active }: { s: SessionListItem; live?: AppState['
   const kind = kindLabel(s);
   return (
     <button className={`item ${active ? 'active' : ''}`} onClick={() => void openSession(s.sessionId)} title={title}>
-      <i className={`status-dot ${unread && p.tone === 'gray' ? 'blue' : p.tone}`} aria-label={unread ? 'Finished since you last looked' : undefined} />
+      <StatusDot tone={unread && (p.tone === 'gray' || p.tone === 'green') ? 'blue' : p.tone} label={unread ? 'Finished since you last looked' : undefined} />
       <span>
         <span className="item-title">{title}</span>
         <small className="small">

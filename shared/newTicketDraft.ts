@@ -52,6 +52,7 @@ export function draftKey(projectId: string, source?: TicketSource, quote?: strin
   if (source.kind === 'session') return `${projectId}/session/${source.sessionId}/${source.reply ? `reply/${source.reply}` : (quote ?? '').trim().slice(0, 200)}`;
   if (source.kind === 'finding') return `${projectId}/finding/${source.workItemId}/${source.findingId}`;
   if (source.kind === 'comments') return `${projectId}/comments/${source.workItemId}/${[...source.commentIds].sort().join(',')}`;
+  if (source.kind === 'monitor') return `${projectId}/monitor/${source.source}/${source.ref}`;
   return `${projectId}/observation/${source.observationId}`;
 }
 

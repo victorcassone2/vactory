@@ -1,6 +1,7 @@
 # Plan: Worktrees for work sessions, and the Review phase
 
 Status: approved direction, not started. Written 2026-12-05 for a fresh session to implement.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
 Read this whole file, `README.md` and `~/.claude/CLAUDE.md` before changing code.
 
 ## 1. Why: the big picture

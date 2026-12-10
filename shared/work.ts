@@ -1,5 +1,6 @@
 import type { ChangedFile } from './api';
 import { htmlToText } from './htmlText';
+import { deriveStatus, pendingRequests, type Item, type SessionState } from './session';
 import type { Tier, TierKind } from './skills';
 
 /**
@@ -11,12 +12,12 @@ import type { Tier, TierKind } from './skills';
 
 export type Phase = 'work' | 'review' | 'pr' | 'done';
 
-/** The `pr` phase is PRs (called Monitor until 2026-12-09; the ids kept that name): the pull request is open and its review comments are watched (M-D1). */
+/** The `pr` phase is PRs: the pull request is open and its review comments are watched (M-D1). */
 export const PHASE_LABEL: Record<Phase, string> = { work: 'Work', review: 'Review', pr: 'PR', done: 'Done' };
 
-/** Why a session belongs to the item. monitor: a PR session, which addresses review comments on the pull request's branch. */
-export type WorkSessionRole = 'work' | 'follow-up' | 'check' | 'improve' | 'monitor';
-export const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', monitor: 'PR', check: 'Check', improve: 'Improve' };
+/** Why a session belongs to the item. pr: a PR session, which addresses review comments on the pull request's branch. */
+export type WorkSessionRole = 'work' | 'follow-up' | 'check' | 'improve' | 'pr';
+export const ROLE_LABEL: Record<WorkSessionRole, string> = { work: 'Work', 'follow-up': 'Follow-up', pr: 'PR', check: 'Check', improve: 'Improve' };
 
 export type WorkCheckout =
   /** A worktree; baseRef is the branch it started from, e.g. "origin/staging", recorded when the item was created. */
@@ -34,6 +35,17 @@ export interface WorkTicket {
   branchName?: string;
 }
 
+/**
+ * The description of a pull request Vactory creates: a link to the work's Linear ticket first, then the
+ * person's text as it is. Text whose first line already links the ticket is left alone.
+ */
+export function withTicketLink(body: string, ticket: WorkTicket | undefined): string {
+  if (!ticket) return body;
+  if (body.trimStart().split('\n')[0].includes(ticket.url ?? ticket.identifier)) return body;
+  const link = `Linear: ${ticket.url ? `[${ticket.identifier}](${ticket.url})` : ticket.identifier}`;
+  return body.trim() ? `${link}\n\n${body}` : link;
+}
+
 export interface WorkSession {
   sessionId: string;
   role: WorkSessionRole;
@@ -41,6 +53,8 @@ export interface WorkSession {
   checkId?: string;
   /** Start Review added it to the work: it was started elsewhere (New session, a terminal), not from the work's ticket. */
   joined?: true;
+  /** Started on Monitor's page (Start work on an issue), where its role alone would not say so. */
+  startedIn?: 'monitor';
   createdAt: string;
 }
 
@@ -53,6 +67,10 @@ export interface Check {
   code: { head: string; tree: string };
   /** The person's verdict. */
   verdict?: { result: 'passed' | 'issues'; at: string; note?: string };
+  /** Which of its fixes the person sent to which session, and when (F5). */
+  sent?: { key: string; sessionId: string; at: string }[];
+  /** Fixes the person marked resolved (dealt with, or not worth doing), by key: they leave the list until reopened. */
+  resolved?: { key: string; at: string }[];
 }
 
 export type FindingStatus = 'open' | 'addressed' | 'not-fixing';
@@ -68,6 +86,10 @@ export interface Finding {
   status: FindingStatus;
   /** The Improve observation created from it. */
   observationId?: string;
+  /** A check's fix, recorded to make a ticket of it or improve the system from it: its key in the check's report. */
+  fixKey?: string;
+  /** When the person sent it to a session to fix, and which (F5). */
+  sent?: { sessionId: string; at: string }[];
 }
 
 /** Someone on GitHub who can be asked to review. */
@@ -88,6 +110,8 @@ export interface PullRequestInfo {
   url?: string;
   number?: number;
   state?: 'open' | 'merged' | 'closed';
+  /** The commit GitHub says the merge made on the base branch (absent before 2026-12-10, until it is read again). */
+  mergeCommit?: string;
   /** When Vactory last read the pull request from GitHub. */
   readAt?: string;
 }
@@ -130,7 +154,7 @@ export interface WorkItem {
   checks: Check[];
   findings: Finding[];
   pr?: PullRequestInfo;
-  monitor?: MonitorRecord;
+  prComments?: PrCommentsRecord;
   /** A skill, command, agent, plugin or MCP server moving to or from Project (docs/plans/skill-tiers.md §6.3). */
   skillChange?: SkillChange;
 }
@@ -151,9 +175,9 @@ export interface SkillChange {
   settledAt?: string;
 }
 
-/** What Monitor keeps about a pull request's comments: when the person last looked, and which comments went where (M1). */
-export interface MonitorRecord {
-  /** When the person last opened this pull request's Monitor screen: later comments are new. */
+/** What PRs keeps about a pull request's comments: when the person last looked, and which comments went where (M1). */
+export interface PrCommentsRecord {
+  /** When the person last opened this pull request in PRs: later comments are new. */
   seenAt?: string;
   /** Which comments went where; the comments themselves stay on GitHub. */
   used: CommentUse[];
@@ -190,7 +214,7 @@ export interface PrComment extends PrCommentReply {
   thread?: { path: string; line?: number; originalLine?: number; side?: 'LEFT' | 'RIGHT'; startLine?: number; startSide?: 'LEFT' | 'RIGHT'; resolved: boolean; outdated: boolean; replies: PrCommentReply[] };
 }
 
-/** GET /projects/:id/work/:item/monitor: the pull request's comments as GitHub returned them at `readAt`. */
+/** GET /projects/:id/work/:item/pr/activity: the pull request's comments as GitHub returned them at `readAt`. */
 export interface PrActivity {
   /** `branch` is the head branch, `base` the one it would merge into. */
   pr: {
@@ -208,6 +232,8 @@ export interface PrActivity {
     authorAssociation?: string;
     /** The person has a review of their own pending on GitHub (started on the website, not submitted). */
     pendingReview?: true;
+    /** Once merged: the commit the merge made on the base branch. */
+    mergeCommit?: string;
   };
   merge: PrMerge;
   /** Oldest first. */
@@ -415,11 +441,11 @@ export function inReview(item: Pick<WorkItem, 'phase' | 'history'>): boolean {
 /** Done because its pull request was merged, not closed by the person. */
 export const isMerged = (item: Pick<WorkItem, 'phase' | 'pr'>) => item.phase === 'done' && item.pr?.state === 'merged';
 
-const WORKING: WorkSessionRole[] = ['work', 'follow-up', 'monitor'];
+const WORKING: WorkSessionRole[] = ['work', 'follow-up', 'pr'];
 
 /**
  * The session doing the work now, where a note or a commit request goes: the latest work, follow-up or
- * Monitor session. `roles`: only those, e.g. ['work', 'follow-up'] for the work as it was done before
+ * PR session. `roles`: only those, e.g. ['work', 'follow-up'] for the work as it was done before
  * the pull request.
  */
 export function workSessionOf(item: Pick<WorkItem, 'sessions'>, roles: WorkSessionRole[] = WORKING): WorkSession | undefined {
@@ -434,10 +460,81 @@ export function checkIsStale(check: Check, git: WorkGitSummary | undefined): boo
 /** What Claude reported in a check session, as far as Vactory can read it. Reported by Claude, not verified. */
 export interface CheckReport {
   checkId: string;
-  /** The session's last reply, shortened. */
+  /** The session's last reply without its fixes block, shortened. */
   excerpt?: string;
-  /** Whether the session has finished a turn. */
+  /** Whether the last reply is the check's report: its turn ended normally and nothing of it still runs. */
   finished: boolean;
+  run: CheckRun;
+  /** What it proposes to fix, from its finished reply's last `fixes` block (F4); null: the reply has no valid one. */
+  fixes?: Fix[] | null;
+}
+
+/** A fix a check proposes (Reported by Claude). `key` names it across reads of the same reply. */
+export interface Fix {
+  key: string;
+  problem: string;
+  fix?: string;
+  details?: string;
+  severity?: string;
+  path?: string;
+  line?: number;
+}
+
+/**
+ * Where a check's session stands (Observed), so a check screen can tell a check at work from one that
+ * finished, waits for the person, or stopped before it finished.
+ */
+export interface CheckRun {
+  state: 'running' | 'waiting' | 'background' | 'finished' | 'interrupted' | 'error';
+  /** When it last did something: its last output while Claude Code runs, else its last entry (ISO). */
+  at?: string;
+  /** The tool call it is on (running), or asks permission for (waiting); only the input's short text fields. */
+  step?: { name: string; input: Record<string, string> };
+  /** Claude is thinking (running). */
+  thinking?: boolean;
+  /** How many tasks it runs in the background. */
+  background?: number;
+  /** The error it ended with. */
+  error?: string;
+}
+
+/**
+ * A check's run, from its session: `outputAt`, when Claude Code last wrote anything of its work. A turn
+ * Vactory saw end says how it ended; one it did not see end (the process exited, or the session was read
+ * from its transcript) is judged by what the conversation ends with: only a reply that ended its turn is a
+ * finished check.
+ */
+export function checkRunOf(s: SessionState, outputAt = 0): CheckRun {
+  const latest = s.items.reduce((m, i) => Math.max(m, Date.parse((i.kind === 'tool' && i.endedAt) || i.ts) || 0), Math.max(outputAt, Date.parse(s.lastTurn?.ts ?? '') || 0));
+  const at = latest ? { at: new Date(latest).toISOString() } : {};
+  const status = deriveStatus(s);
+  const pending = pendingRequests(s)[0];
+  if (pending) return { state: 'waiting', ...at, step: pending.kind === 'permission' ? { name: pending.toolName, input: brief(pending.input) } : { name: 'AskUserQuestion', input: {} } };
+  if (status === 'running' || status === 'starting') {
+    const tool = [...s.items].reverse().find((i): i is Extract<Item, { kind: 'tool' }> => i.kind === 'tool' && !i.parentToolUseId && i.status === 'running');
+    return { state: 'running', ...at, ...(tool ? { step: { name: tool.name, input: brief(tool.input) } } : {}), ...(s.thinking ? { thinking: true } : {}) };
+  }
+  if (s.background.length) return { state: 'background', ...at, background: s.background.length };
+  const n = s.items.findLastIndex((i) => i.kind === 'user' || i.kind === 'text' || (i.kind === 'tool' && !i.parentToolUseId));
+  const tail = s.items[n];
+  // The turn Vactory saw end is the last one: nothing of the conversation came after it.
+  if (s.lastTurn && (!tail || tail.ts <= s.lastTurn.ts)) {
+    if (s.lastTurn.interrupted) return { state: 'interrupted', ...at };
+    if (s.lastTurn.isError) return { state: 'error', ...at, error: s.lastTurn.text || `Claude Code ended the turn with ${s.lastTurn.subtype}.` };
+    return { state: 'finished', ...at };
+  }
+  const failed = s.items.slice(n + 1).findLast((i) => i.kind === 'notice' && i.level === 'error');
+  if (failed?.kind === 'notice') return { state: 'error', ...at, error: failed.text };
+  // Claude Code ran here (only a message starts it) and its turn did not end: the process stopped it.
+  if (s.process.state !== 'none') return { state: 'interrupted', ...at };
+  return { state: tail?.kind === 'text' && tail.endsTurn !== false ? 'finished' : 'interrupted', ...at };
+}
+
+/** A tool input's short text fields, enough to say what the call does. */
+function brief(input: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(input && typeof input === 'object' ? input : {})) if (typeof v === 'string') out[k] = v.length > 300 ? `${v.slice(0, 300)}…` : v;
+  return out;
 }
 
 /** A skill or command that can run as a check or a reflection. */

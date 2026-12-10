@@ -1,7 +1,8 @@
 # Plan: Reviewing other people's pull requests
 
 Status: requested by the person on 2026-12-09; decisions in §2. Built 2026-12-09, uncommitted: S1, S2 and S6–S9 were tried (§3); S3–S5 post a review and wait for a test pull request the person names. Deviations from this plan are in §11.
-Read this whole file, `README.md` ("Worktrees and Review", "PRs", "Security"), `docs/plans/review-phase.md` §4 (I1–I9), `docs/plans/session-kinds.md` (K1–K7), `docs/plans/monitor-phase.md` §4 (M1–M7) and `~/.claude/CLAUDE.md` before changing code. Those invariants must keep holding, except M2, which §2 changes on purpose.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
+Read this whole file, `README.md` ("Worktrees and Review", "PRs", "Security"), `docs/plans/review-phase.md` §4 (I1–I9), `docs/plans/session-kinds.md` (K1–K7), `docs/plans/prs-phase.md` §4 (M1–M7) and `~/.claude/CLAUDE.md` before changing code. Those invariants must keep holding, except M2, which §2 changes on purpose.
 
 ## 1. Why
 
@@ -255,4 +256,5 @@ Replies and resolving discussions (R-D6); reviewing from Mine (the person's own 
 | R1: nothing reaches GitHub except on Submit review | Also **Comment now** (2026-12-10, the person's request): one proposed comment, as edited in its box, posted at once as GitHub's single review comment, after the same checks as Submit (fresh read, open, no pending review, line in both diffs, one write at a time per pull request). Still only on the person's click, with exactly the text they saw. | They wanted to click and post a finding's comment at its line. **Add to review** keeps the batched way. |
 | — | Proposals carry `details` (the check's full explanation) beside `text` (the short comment) | The person wanted Codex's detailed explanation and a short comment to post. |
 | — | A check of someone else's pull request is given the person's latest line comments in the repository (up to 8, not replies) as examples of how they write; the prompt asks for 1–3 sentences, about 25 words, no severity label or tool name, a suggestion block only for a certain one- or two-line fix | 2026-12-10: the person's own comments (median 26 words, no suggestion blocks) are adaptations of Codex's findings; the generated ones should read like theirs. |
+| — | Later on 2026-12-10: at most two short sentences, about 30 words (one is fine when it says enough): the problem and the case that triggers it, then what it breaks or where to look; no fix steps or evidence (those stay in `details`); the person's comments set the voice, not the length. The personal `codex-review` skill says the same. | The person: a comment only has to be enough for an LLM to understand what to look for, since the author hands it to one with the code. One sentence of about 12 words proved too terse for Codex's findings. |
 | — | Review routes refuse a pull request that is a piece of Vactory's work ("it is in PRs › Mine") | R4 from the other side: such a pull request opens as in Mine, and must not get a review record whose checks would be counted as someone else's. |

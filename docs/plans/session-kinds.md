@@ -1,6 +1,7 @@
 # Plan: Session kinds, a work-floor session list, and Start Review by the composer
 
 Status: approved by the person on 2026-12-06; implemented 2026-12-06 (uncommitted), with the additions in §11.
+Names: *Monitor* in this plan is the screen now called PRs (`docs/plans/prs-phase.md`). Monitor is now a different screen (`docs/plans/monitor.md`).
 Read this whole file, `README.md` (especially "Worktrees and Review"), `docs/plans/review-phase.md` §4 (invariants I1–I9, which must keep holding) and `~/.claude/CLAUDE.md` before changing code.
 
 ## 1. Why

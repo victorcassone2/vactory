@@ -218,7 +218,9 @@ export type TicketSource =
   | { kind: 'session'; sessionId: string; reply?: string }
   | { kind: 'finding'; workItemId: string; findingId: string }
   | { kind: 'comments'; workItemId: string; commentIds: string[] }
-  | { kind: 'observation'; observationId: string };
+  | { kind: 'observation'; observationId: string }
+  /** An issue in Monitor: the source's id for it, and the short id people know it by. */
+  | { kind: 'monitor'; source: 'sentry'; ref: string; shortId: string };
 
 /** A ticket created in Vactory from something in this project. The ticket itself is in Linear. */
 export interface CreatedTicket {

@@ -114,3 +114,20 @@ export function languageFor(path: string): string | undefined {
   const map: Record<string, string> = { ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', mjs: 'javascript', json: 'json', rb: 'ruby', py: 'python', go: 'go', rs: 'rust', java: 'java', kt: 'kotlin', swift: 'swift', css: 'css', scss: 'scss', html: 'xml', xml: 'xml', yml: 'yaml', yaml: 'yaml', sh: 'bash', zsh: 'bash', sql: 'sql', md: 'markdown', diff: 'diff' };
   return ext ? map[ext] : undefined;
 }
+
+/**
+ * A report's first paragraph, and the rest. A heading alone is not a paragraph (the one under it comes
+ * with it), and a code block is never cut in two.
+ */
+export function leadParagraph(text: string): { lead: string; rest: string } {
+  const blocks = text.trim().split(/\n[ \t]*\n/);
+  let n = 0;
+  while (n < blocks.length) {
+    n++;
+    const lead = blocks.slice(0, n).join('\n\n');
+    const openFence = (lead.match(/^\s*```/gm) ?? []).length % 2 === 1;
+    const headingOnly = /^#{1,6}\s/.test(blocks[n - 1].trim()) && !blocks[n - 1].trim().includes('\n');
+    if (!openFence && !headingOnly) break;
+  }
+  return { lead: blocks.slice(0, n).join('\n\n'), rest: blocks.slice(n).join('\n\n') };
+}

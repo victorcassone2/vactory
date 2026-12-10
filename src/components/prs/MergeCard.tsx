@@ -1,5 +1,5 @@
 /**
- * Merging the pull request from Monitor, instead of on GitHub: its checks one by one, what stands in the
+ * Merging the pull request from PRs, instead of on GitHub: its checks one by one, what stands in the
  * way, how to merge, and where its ticket goes afterwards. The server applies the same rule (mergeGate) to
  * a fresh read and merges only the commit shown here.
  */
@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react';
 import { isWorking } from '../../../shared/session';
 import { mergeGate, reviewStatus, type MergeMethod, type PrActivity, type PrCheck, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { ApiError } from '../../lib/api';
-import { loadMonitor, loadTeamStates, markReady, mergePullRequest, readTicket, reloadWorkItem, toast, useStore } from '../../lib/store';
+import { loadPrActivity, loadTeamStates, markReady, mergePullRequest, readTicket, reloadWorkItem, toast, useStore } from '../../lib/store';
 import { StatusMenu } from '../TicketStatus';
 
 const METHOD: Record<MergeMethod, string> = { merge: 'a merge commit', squash: 'one squashed commit', rebase: 'rebased commits' };
@@ -74,7 +74,7 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
       const data = err instanceof ApiError ? (err.data as { problems?: string[] } | undefined) : undefined;
       setRefused({ error: (err as Error).message, problems: data?.problems ?? [] });
       if (!data?.problems) setAsking(false);
-      void loadMonitor(item.id, true).catch(() => {});
+      void loadPrActivity(item.id, true).catch(() => {});
     } finally {
       setBusy(null);
     }

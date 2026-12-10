@@ -1,6 +1,6 @@
 /**
  * A ticket's status in Linear, as a menu of its team's statuses in the order of its board. On a ticket
- * it shows the ticket on screen; on work (Review, Monitor, a session) it reads the ticket from Linear
+ * it shows the ticket on screen; on work (Review, PRs, a session) it reads the ticket from Linear
  * when the screen opens, because Vactory keeps no copy.
  */
 import { ChevronDown, LoaderCircle } from 'lucide-react';

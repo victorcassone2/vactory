@@ -5,7 +5,8 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { UPLOAD_TYPES } from '../shared/attachments';
-import type { LatestTicketSession, TicketSessionLink, TicketSkill } from '../shared/tickets';
+import type { LatestTicketSession, TicketDetail, TicketSessionLink, TicketSkill } from '../shared/tickets';
+import type { WorkItem } from '../shared/work';
 import { AttachmentsInput, checkAttachments, isType } from './attachments';
 import { ALLOWED_PERMISSION_MODES } from './claude/adapter';
 import { followWork } from './board';
@@ -54,7 +55,7 @@ const CommentInput = z
 /** How much of Claude's last reply the ticket page gets: more than its two lines show. */
 const EXCERPT = 600;
 
-const WorkInput = z
+export const WorkInput = z
   .object({
     notes: z.string().max(100_000).default(''),
     skill: SKILL_NAME.optional(),
@@ -74,7 +75,7 @@ const WorkInput = z
  * The branch `name` for work in the project's folder: whether it exists there, else the base it starts
  * from. undefined where there is nothing to start a branch from (not a git repository, or no commits yet).
  */
-async function folderBranch(projectPath: string, name: string): Promise<FolderBranch | undefined> {
+export async function folderBranch(projectPath: string, name: string): Promise<FolderBranch | undefined> {
   const base = await defaultBase(projectPath);
   if (!base || !(await refExists(projectPath, base.ref).catch(() => false))) return undefined;
   return { name, exists: await refExists(projectPath, `refs/heads/${name}`).catch(() => false), from: base.ref };
@@ -184,7 +185,7 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
 
   // ---------------------------------------------------------------- sessions from tickets (per project)
 
-  /** Sessions per ticket: refining sessions, and every session of work started from a ticket (the work, follow-ups, checks, Monitor, improving). */
+  /** Sessions per ticket: refining sessions, and every session of work started from a ticket (the work, follow-ups, checks, PR sessions, improving). */
   async function ticketLinks(projectId: string): Promise<TicketSessionLink[]> {
     const fromWork: TicketSessionLink[] = (await work.list(projectId)).flatMap((i) =>
       i.ticket
@@ -241,34 +242,51 @@ export function createTicketsApi(deps: { store: Store; manager: SessionManager; 
     const p = project(req);
     const input = body(WorkInput, req);
     if (input.skill) await skillFor(p, input.skill);
-    const attachments = checkAttachments(input.attachments);
+    checkAttachments(input.attachments); // before Linear is asked anything
     const t = await linear.issue(ticketParam(req));
-    const items = await work.list(p.id);
-    // More work on the same ticket continues where its open work is, found by the ticket: its title may have changed (T6).
-    const open = items.filter((i) => i.phase !== 'done' && i.ticket?.id === t.id).map((i) => i.checkout);
-    const openWorktree = open.find((c) => c.kind === 'worktree')?.name;
-    const fresh = ticketWorktreeName(t.identifier, t.title);
-    const wt =
-      input.checkout === 'worktree'
-        ? await newWorktreeCheckout(p.path, openWorktree ?? fresh, (name) => name === openWorktree || !items.some((i) => i.phase === 'done' && i.checkout.kind === 'worktree' && i.checkout.name === name))
-        : null;
-    // In the project's folder, the work goes on its own branch: the one its open item already has, else Linear's name for it.
-    const branch = wt ? undefined : await folderBranch(p.path, open.find((c) => c.kind === 'main')?.branch || t.branchName || fresh);
-    const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length), branch), input.mode, attachments, { worktree: wt?.name });
-    const ticket = { id: t.id, identifier: t.identifier, title: t.title, url: t.url, ...(t.branchName ? { branchName: t.branchName } : {}) };
-    // One open item per worktree; in the project's folder, one open item per ticket.
-    const item = await work.findOrCreate(
-      p.id,
-      (i) => i.phase !== 'done' && (wt ? i.checkout.kind === 'worktree' && i.checkout.path === wt.path : i.checkout.kind === 'main' && i.ticket?.id === t.id),
-      { title: t.title, ticket, checkout: wt ?? { kind: 'main' } },
-      { sessionId, role: 'work', ...(input.skill ? { skill: input.skill } : {}) },
-    );
-    // Working on it again ends a wait for someone's confirmation.
-    if (item.waiting) await work.update(p.id, item.id, (i) => movePhase(i, 'work', 'you', 'Work started again'));
-    const board = await followWork(linear, t, 'working', { back: input.moveTicketBack });
+    const { sessionId, item, board } = await startTicketWork({ manager, work, linear }, p, t, input);
     const link: TicketSessionLink & { workItemId: string } = { sessionId, ticketId: t.id, identifier: t.identifier, title: t.title, purpose: 'work', ...(input.skill ? { skill: input.skill } : {}), createdAt: new Date().toISOString(), workItemId: item.id };
     res.json({ ...link, board });
   });
 
   return api;
+}
+
+/**
+ * Start work on a ticket: in a worktree of its own or on its own branch in the project's folder, a session
+ * with the ticket and the person's notes, the work item it belongs to, and the ticket moved to In Progress.
+ * Tickets' Start work, and Monitor's on an issue linked to a ticket (with `startedIn`).
+ */
+export async function startTicketWork(
+  { manager, work, linear }: { manager: SessionManager; work: WorkStore; linear: LinearClient },
+  p: Project,
+  t: TicketDetail,
+  input: z.infer<typeof WorkInput>,
+  startedIn?: 'monitor',
+): Promise<{ sessionId: string; item: WorkItem; board: Awaited<ReturnType<typeof followWork>> }> {
+  const attachments = checkAttachments(input.attachments);
+  const items = await work.list(p.id);
+  // More work on the same ticket continues where its open work is, found by the ticket: its title may have changed (T6).
+  const open = items.filter((i) => i.phase !== 'done' && i.ticket?.id === t.id).map((i) => i.checkout);
+  const openWorktree = open.find((c) => c.kind === 'worktree')?.name;
+  const fresh = ticketWorktreeName(t.identifier, t.title);
+  const wt =
+    input.checkout === 'worktree'
+      ? await newWorktreeCheckout(p.path, openWorktree ?? fresh, (name) => name === openWorktree || !items.some((i) => i.phase === 'done' && i.checkout.kind === 'worktree' && i.checkout.name === name))
+      : null;
+  // In the project's folder, the work goes on its own branch: the one its open item already has, else Linear's name for it.
+  const branch = wt ? undefined : await folderBranch(p.path, open.find((c) => c.kind === 'main')?.branch || t.branchName || fresh);
+  const sessionId = await manager.startWith(p, workTicketPrompt(t, input.notes, input.skill, Math.min(input.ticketImages, attachments.length), branch), input.mode, attachments, { worktree: wt?.name });
+  const ticket = { id: t.id, identifier: t.identifier, title: t.title, url: t.url, ...(t.branchName ? { branchName: t.branchName } : {}) };
+  // One open item per worktree; in the project's folder, one open item per ticket.
+  const item = await work.findOrCreate(
+    p.id,
+    (i) => i.phase !== 'done' && (wt ? i.checkout.kind === 'worktree' && i.checkout.path === wt.path : i.checkout.kind === 'main' && i.ticket?.id === t.id),
+    { title: t.title, ticket, checkout: wt ?? { kind: 'main' } },
+    { sessionId, role: 'work', ...(input.skill ? { skill: input.skill } : {}), ...(startedIn ? { startedIn } : {}) },
+  );
+  // Working on it again ends a wait for someone's confirmation.
+  if (item.waiting) await work.update(p.id, item.id, (i) => movePhase(i, 'work', 'you', 'Work started again'));
+  const board = await followWork(linear, t, 'working', { back: input.moveTicketBack });
+  return { sessionId, item, board };
 }

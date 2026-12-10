@@ -94,7 +94,7 @@ describe('Now: needs you, running, new', () => {
   });
 
   it('counts new comments as the navigation does: others, after the last look, not from hidden authors (O3)', () => {
-    const pr = item('pr', { phase: 'pr', monitor: { seenAt: ago(60), used: [] } });
+    const pr = item('pr', { phase: 'pr', prComments: { seenAt: ago(60), used: [] } });
     const a = prActivity([
       comment('old', 'alice', 90), // before the last look
       comment('new', 'alice', 30),
