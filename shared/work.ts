@@ -1,6 +1,7 @@
 import type { ChangedFile } from './api';
 import type { CommentOutcome } from './fixes';
 import { htmlToText } from './htmlText';
+import type { NoteLines } from './notes';
 import { deriveStatus, pendingRequests, type Item, type SessionState } from './session';
 import type { Tier, TierKind } from './skills';
 
@@ -82,6 +83,8 @@ export interface Finding {
   checkId?: string;
   /** A file from the diff the finding is about. */
   file?: string;
+  /** The person's note on lines of `file` (Review › Changes): where, and the lines as they were when written. */
+  lines?: NoteLines;
   status: FindingStatus;
   /** The Improve observation created from it. */
   observationId?: string;
@@ -262,13 +265,15 @@ export interface PrActivity {
   comments: PrComment[];
   /** GitHub had more than the first 100 of some kind. */
   truncated: boolean;
-  /** Commits on the branch that origin does not have (origin/<branch>..refs/heads/<branch>); null when origin has no such branch. */
+  /** Commits a push would add to the pull request: on the branch here, not on origin's branch or its base; null when origin has no such branch. */
   unpushed: number | null;
+  /** The branch here already contains origin's base (as last fetched): conflicts GitHub reports on the pushed branch are resolved here, and a push resolves them there. Null when unknown. */
+  baseMerged: boolean | null;
   readAt: string;
 }
 
 /** GET /projects/:id/prs/:number: a pull request read for itself, not for a piece of work (nothing is counted in a checkout). */
-export type PrRead = Omit<PrActivity, 'unpushed'>;
+export type PrRead = Omit<PrActivity, 'unpushed' | 'baseMerged'>;
 
 /** An open pull request in the project's repository, as `gh pr list` returned it (Observed). Never stored. */
 export interface OpenPr {
@@ -370,7 +375,7 @@ export interface MergeGate {
 }
 
 /** Whether a pull request can be merged, and what to confirm first (B-D9). The page and the server use the same rule. */
-export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unpushed'>, local: { uncommitted: number; working: number }): MergeGate {
+export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unpushed'> & Partial<Pick<PrActivity, 'baseMerged'>>, local: { uncommitted: number; working: number }): MergeGate {
   const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
   const problems: string[] = [];
   const names = (state: PrCheck['state']) => a.merge.checks.filter((c) => c.state === state).map((c) => c.name);
@@ -386,7 +391,8 @@ export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unp
   const blocked = (code: string, error: string): MergeGate => ({ blocked: { code, error }, problems });
   if (a.pr.state !== 'open') return blocked('phase', `The pull request is ${a.pr.state}.`);
   if (a.pr.isDraft) return blocked('draft', 'It is a draft. Mark it ready for review first.');
-  if (a.merge.mergeable === 'conflicts' || a.merge.state === 'DIRTY') return blocked('conflicts', 'It has conflicts with its base branch. Ask the PR session to merge the base into this branch and resolve them.');
+  // GitHub judges the pushed branch: when the base is already merged in here, the push is what is left to do.
+  if ((a.merge.mergeable === 'conflicts' || a.merge.state === 'DIRTY') && !(a.unpushed && a.baseMerged)) return blocked('conflicts', 'It has conflicts with its base branch. Ask the PR session to merge the base into this branch and resolve them.');
   if (a.unpushed) return blocked('unpushed', `${n(a.unpushed, 'commit')} here ${a.unpushed === 1 ? 'is' : 'are'} not on GitHub. Push first.`);
   if (a.merge.state === 'BLOCKED') return blocked('rules', 'The base branch’s rules on GitHub do not allow it yet (a required review or check).');
   if (a.merge.state === 'BEHIND') return blocked('behind', 'The base branch’s rules require this branch to be up to date. Ask the PR session to merge the base into it.');
@@ -693,7 +699,10 @@ export interface RangeFile {
 /** GET /projects/:id/work/:item/changes: the branch against the merge-base with its base. All observed. */
 export interface WorkChanges {
   git: WorkGitSummary;
+  /** Committed since the merge-base. */
   files: RangeFile[];
+  /** What the change is now: committed and not, untracked files too, when the checkout is the work's own; else the committed files. Notes go on these. */
+  all: RangeFile[];
   commits: CommitInfo[];
   /** Why changes could not be listed. */
   error?: string;

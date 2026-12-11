@@ -461,6 +461,35 @@ describe('addressing comments (M3, M4) and pushing (M2)', () => {
     rmSync(join(p.cwd, 'scratch.txt'));
   });
 
+  it('M2: commits that came in by merging the base are not counted as unpushed, and a push gets GitHub’s new answer on conflicts', async () => {
+    const onGitHub = (merge: object) => {
+      const s = ghState();
+      const was = s.prs.find((x: { url: string }) => x.url === p.url).merge;
+      s.prs.find((x: { url: string }) => x.url === p.url).merge = merge;
+      setGh(s);
+      return was;
+    };
+    // The base moves on, on origin, by three commits from elsewhere, and conflicts with the pull request there.
+    const was = onGitHub({ mergeable: 'CONFLICTING', state: 'DIRTY' });
+    const other = join(dir, 'base-clone');
+    execFileSync('git', ['clone', '-q', '-b', 'staging', origin, other]);
+    git(other, 'config', 'user.email', 't@example.com');
+    git(other, 'config', 'user.name', 'T');
+    for (const f of ['base-1.ts', 'base-2.ts', 'base-3.ts']) commit(other, f);
+    git(other, 'push', '-q', 'origin', 'staging');
+    git(p.cwd, 'fetch', '-q', 'origin', 'staging');
+    expect((await readActivity(p.id, true)).body.activity).toMatchObject({ unpushed: 0, baseMerged: false, merge: { mergeable: 'conflicts' } });
+    git(p.cwd, 'merge', '-q', '--no-edit', 'origin/staging');
+    commit(p.cwd, 'after-merge.ts');
+    // What a push adds to the pull request: the merge and the fix. The base is in, so the conflict GitHub reports is resolved here.
+    expect((await readActivity(p.id)).body.activity).toMatchObject({ unpushed: 2, baseMerged: true, merge: { mergeable: 'conflicts' } });
+    onGitHub({}); // what GitHub works out once it has the merge
+    expect((await push(p.id)).body).toEqual({ ok: true, unpushed: 0 });
+    // Read again within the minute: the read before the push was about the old head, so GitHub is asked again.
+    expect((await readActivity(p.id)).body.activity.merge).toMatchObject({ mergeable: 'yes', head: git(p.cwd, 'rev-parse', 'HEAD') });
+    onGitHub(was);
+  });
+
   it('M2: refuses to push when origin has a commit the branch lacks, unknown here or already fetched', async () => {
     const other = join(dir, 'other-clone');
     execFileSync('git', ['clone', '-q', '-b', p.branch, origin, other]);

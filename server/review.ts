@@ -5,9 +5,10 @@
 import { createHash } from 'node:crypto';
 import type { CheckoutInfo, SessionKind, SessionKindInfo } from '../shared/api';
 import { parseFixes, withoutFixes } from '../shared/fixes';
-import { checkIsStale, checkOutcome, workSessionOf, type CheckOutcome, type CheckReport, type Finding, type Fix, type WorkGitSummary, type WorkItem } from '../shared/work';
+import type { Side } from '../shared/prReview';
+import { checkIsStale, checkOutcome, workSessionOf, type CheckOutcome, type CheckReport, type Finding, type Fix, type RangeFile, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { conflict } from './errors';
-import { baseBranchOf, branchFacts, checkoutListed, defaultBase, diffStat, gitStatus, mergeBase, refExists, treeFingerprint, type BranchFacts } from './git';
+import { baseBranchOf, branchFacts, changedFiles, checkoutListed, defaultBase, diffStat, fileAt, gitStatus, mergeBase, refExists, treeFingerprint, worktreeFile, type BranchFacts } from './git';
 import { clip } from './reviewPrompts';
 import type { SessionManager } from './sessions';
 import type { Project } from './store';
@@ -67,6 +68,44 @@ export const itemHead = (item: WorkItem) => (item.checkout.kind === 'main' && it
 
 /** Work in the project's folder that never got a branch of its own. What the folder has checked out now is not this work's change. */
 export const hasNoBranch = (item: WorkItem) => item.checkout.kind === 'main' && !item.checkout.branch;
+
+/**
+ * What the change is now, against the merge-base with its base. In the work's own checkout (its worktree, or
+ * the project's folder while the work's branch is checked out) that is the working tree: committed and not,
+ * untracked files too. Otherwise the folder holds other work, so it is the committed range, read at the
+ * work's branch. `current` is where a file's new side is read: 'worktree', or that commit.
+ */
+export interface WorkFiles {
+  root: string;
+  mb: string;
+  current: 'worktree' | string;
+  files: RangeFile[];
+}
+export async function workFiles(project: Project, item: WorkItem): Promise<WorkFiles | null> {
+  if (hasNoBranch(item)) return null;
+  const [root, base] = await Promise.all([itemRoot(project, item), itemBase(project, item)]);
+  const head = itemHead(item);
+  const mb = root && base ? await mergeBase(root, base, head) : null;
+  if (!root || !mb) return null;
+  const status = await gitStatus(root);
+  if (item.checkout.kind === 'main' && status.branch !== item.checkout.branch) return { root, mb, current: head, files: await changedFiles(root, mb, head) };
+  const tracked = await changedFiles(root, mb);
+  const untracked = status.files.filter((f) => f.status === 'untracked' && !tracked.some((t) => t.path === f.path)).map((f): RangeFile => ({ path: f.path, status: 'untracked' }));
+  return { root, mb, current: 'worktree', files: [...tracked, ...untracked] };
+}
+
+/**
+ * A changed file's lines: as the change has it now (RIGHT), or at the merge-base (LEFT, under its old name
+ * when renamed). Refused for a file outside the change, a side the file does not have, binary or huge files.
+ */
+export async function changeFileLines(w: WorkFiles, path: string, side: Side): Promise<{ lines: string[] } | { error: string; status: 404 | 409 }> {
+  const f = w.files.find((x) => x.path === path);
+  if (!f) return { error: 'That file is not part of this change.', status: 404 };
+  if (side === 'LEFT' && (f.status === 'added' || f.status === 'untracked')) return { error: 'A new file has no earlier version.', status: 404 };
+  if (side === 'RIGHT' && f.status === 'deleted') return { error: 'The file was deleted.', status: 404 };
+  const r = side === 'LEFT' ? await fileAt(w.root, w.mb, `./${f.from ?? f.path}`) : w.current === 'worktree' ? await worktreeFile(w.root, path) : await fileAt(w.root, w.current, `./${path}`);
+  return 'error' in r ? { error: r.error, status: 409 } : r;
+}
 export const NO_BRANCH = 'This work has no branch of its own in the project’s folder, so there is no change of its own to show or review.';
 
 /**

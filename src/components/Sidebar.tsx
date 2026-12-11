@@ -97,7 +97,6 @@ function NavList() {
   const openPrs = useStore((s) => s.work.items.filter((i) => i.phase === 'pr').length);
   // Any open pull request with comments newer than the person's last look (from authors they have not hidden).
   const newOnPrs = useStore((s) => s.work.items.some((i) => i.phase === 'pr' && newComments(s, i).length > 0));
-  const monitorFresh = useStore((s) => s.monitor.fresh.length > 0);
   const size = 15;
   return (
     <nav className="sidebar-nav" aria-label="Navigation">
@@ -134,7 +133,6 @@ function NavList() {
         icon={<Activity size={size} />}
         label="Monitor"
         title="Phase 5: what staging and production report: Sentry’s errors and performance issues, what shipped with them, and how the factory’s work did"
-        trail={monitorFresh ? <i className="status-dot blue" role="img" aria-label="New or regressed issues since you last looked" title="New or regressed issues since you last looked" /> : null}
         onClick={() => showList('monitor')}
       />
 

@@ -11,6 +11,7 @@ import { api, ApiError } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
 import { loadOpenPr, loadOpenPrs, loadReviewSkills, openSessionTab, setSkillPref, toast, useStore } from '../../lib/store';
 import { DiffLines, LETTER, rangePlace, rowPlace } from '../DiffView';
+import { CommentEditor } from '../CommentEditor';
 import { Markdown } from '../Markdown';
 import { CheckCard, RunCheckMenu, useCheckReports } from '../review/CheckRun';
 import { checkSkill, severityTone, suggestCheck } from '../review/ReviewChecks';
@@ -38,7 +39,7 @@ export function usePrReview(number: number) {
     [projectId, number],
   );
   useEffect(() => {
-    void load();
+    void load(true);
   }, [load]);
   const setReview = useCallback((review: PrReview | null) => setChanges((c) => (c ? { ...c, review } : c)), []);
   const base = `/projects/${projectId}/prs/${number}`;
@@ -46,60 +47,50 @@ export function usePrReview(number: number) {
 }
 export type PrReviewState = ReturnType<typeof usePrReview>;
 
-// ------------------------------------------------------------------ drafts
-
-function DraftEditor({ initial = '', place, onSave, onCancel, saveLabel = 'Save draft' }: { initial?: string; place: string; onSave: (text: string) => Promise<void>; onCancel: () => void; saveLabel?: string }) {
-  const [text, setText] = useState(initial);
-  const [preview, setPreview] = useState(false);
+/**
+ * Where the review stands against GitHub, at the top of the pull request: on its latest commit, or behind it,
+ * with Pull the latest (Update to latest, R-D5). That fetches the commit and moves the review and its checkout
+ * there, so a check run after it reads the new code. Drafts hold the review on its commit: their lines are that diff's.
+ */
+export function ReviewCommitStatus({ rv, open }: { rv: PrReviewState; open: boolean }) {
   const [busy, setBusy] = useState(false);
-  async function save() {
+  const c = rv.changes;
+  async function pull() {
     setBusy(true);
     try {
-      await onSave(text);
+      await api<PrReview>(`${rv.base}/review/update`, { method: 'POST' });
+      await rv.load(true);
     } catch (err) {
       toast((err as Error).message, 'error');
     } finally {
       setBusy(false);
     }
   }
+  if (!c) return null;
+  if (c.head === c.latest)
+    return (
+      <p className="small review-commit review-commit-top">
+        <Check size={12} className="ov-green" /> {rv.review ? 'Your review is on' : 'Showing'} <code>{short(c.head)}</code>, GitHub’s latest commit of this pull request
+      </p>
+    );
+  const drafts = rv.review?.drafts.length ?? 0;
   return (
-    <div className="draft-editor">
-      <div className="flex">
-        <span className="small">{place}</span>
-        <span className="spacer" />
-        <button className="link" onClick={() => setPreview(!preview)}>
-          {preview ? 'Edit' : 'Preview'}
+    <div className="notice review-behind">
+      <span>
+        Your review is on <code>{short(c.head)}</code>. {c.newer === null ? 'The author rewrote the pull request since' : `The author pushed ${plural(c.newer, 'commit')} since`}: GitHub’s latest is <code>{short(c.latest)}</code>. Checks run on the review’s commit.
+      </span>
+      {open ? (
+        <button className="primary tiny" disabled={busy || drafts > 0} title={drafts ? `${drafts === 1 ? 'Your draft’s' : `Your ${drafts} drafts’`} lines belong to ${short(c.head)}: submit or delete ${drafts === 1 ? 'it' : 'them'} first` : `Fetch ${short(c.latest)}, and move the review and its checkout to it`} onClick={() => void pull()}>
+          {busy ? <LoaderCircle size={11} className="spin" /> : null} Pull the latest
         </button>
-      </div>
-      {preview ? (
-        <div className="pr-preview">{text.trim() ? <Markdown text={text} /> : <p className="small">Nothing yet.</p>}</div>
-      ) : (
-        <textarea
-          className="field"
-          rows={4}
-          autoFocus
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && text.trim()) void save();
-            if (e.key === 'Escape') onCancel();
-          }}
-          placeholder="Markdown. A ```suggestion block proposes a change, as on GitHub."
-          aria-label="Comment"
-        />
-      )}
-      <div className="flex comment-actions">
-        <span className="spacer" />
-        <button className="secondary tiny" onClick={onCancel}>
-          Cancel
-        </button>
-        <button className="primary tiny" disabled={!text.trim() || busy} onClick={() => void save()}>
-          {busy ? <LoaderCircle size={11} className="spin" /> : null} {saveLabel}
-        </button>
-      </div>
+      ) : null}
     </div>
   );
 }
+
+// ------------------------------------------------------------------ drafts
+
+const GITHUB_PLACEHOLDER = 'Markdown. A ```suggestion block proposes a change, as on GitHub.';
 
 function DraftCard({ draft, rv }: { draft: DraftComment; rv: PrReviewState }) {
   const [editing, setEditing] = useState(false);
@@ -112,7 +103,8 @@ function DraftCard({ draft, rv }: { draft: DraftComment; rv: PrReviewState }) {
   }
   if (editing)
     return (
-      <DraftEditor
+      <CommentEditor
+        placeholder={GITHUB_PLACEHOLDER}
         initial={draft.body}
         place={`Draft · ${placeLabel(draft)}`}
         onCancel={() => setEditing(false)}
@@ -194,7 +186,8 @@ function PrFile({ rv, file, open, toggle, threads }: { rv: PrReviewState; file: 
   }, [open, head, file.path]);
 
   const editor = (place: CommentPlace) => (
-    <DraftEditor
+    <CommentEditor
+      placeholder={GITHUB_PLACEHOLDER}
       place={`New comment · ${placeLabel(place)}`}
       onCancel={() => setEditing(null)}
       onSave={async (body) => {
@@ -549,23 +542,6 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
           rv.error ? <p className="form-error">{rv.error}</p> : <LoaderCircle size={16} className="spin" />
         ) : (
           <>
-            <section className="card">
-              {c.head === c.latest ? (
-                <p className="small review-commit">
-                  <Check size={12} className="ov-green" /> On <code>{short(c.head)}</code>, the latest commit
-                </p>
-              ) : (
-                <>
-                  <p className="small review-commit">
-                    On <code>{short(c.head)}</code>. {c.newer === null ? 'The author rewrote the pull request since.' : `${plural(c.newer, 'newer commit')} on GitHub.`}
-                  </p>
-                  <button className="secondary bordered tiny" disabled={!!drafts.length || busy === 'update' || !open} title={drafts.length ? 'Your drafts’ lines belong to this commit: submit or delete them first. Without drafts, the review follows the latest commit by itself.' : 'Review the latest commit instead'} onClick={() => void update()}>
-                    {busy === 'update' ? <LoaderCircle size={11} className="spin" /> : null} Update to latest
-                  </button>
-                </>
-              )}
-            </section>
-
             <section className="card">
               <h3>{drafts.length ? `${plural(drafts.length, 'comment')} to post` : 'No comments yet'}</h3>
               {drafts.length ? (

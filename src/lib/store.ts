@@ -14,7 +14,7 @@ import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, T
 import type { Attachment } from '../../shared/attachments';
 import { inReview, isNewComment, workSessionOf, type MergeMethod, type OpenPrList, type PrActivity, type PrRead, type ReviewSkill, type ReviewStatus, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
-import { loadMonitor, pollMonitor } from './monitor';
+import { loadMonitor } from './monitor';
 import { EMPTY_MONITOR, type MonitorState } from './monitorState';
 
 export interface Project {
@@ -576,8 +576,6 @@ export async function boot() {
   }, 60_000);
   // New review comments show up without a click: every open pull request, every 5 minutes, while visible (M-D3).
   setInterval(() => document.visibilityState === 'visible' && pollPrs(), PR_POLL);
-  // New issues in staging and production show up the same way, while Monitor is set up (S-D5).
-  setInterval(() => document.visibilityState === 'visible' && void pollMonitor(), PR_POLL);
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refreshSessions());
 }
 
@@ -1449,7 +1447,7 @@ export async function loadReviewStatus() {
 }
 
 /** A finding: the person's note, or a check's fix recorded to make a ticket of it or improve from it (once per fix). */
-export async function addFinding(itemId: string, input: { text: string; source: 'check' | 'human-review'; checkId?: string; fixKey?: string; file?: string }): Promise<WorkItem> {
+export async function addFinding(itemId: string, input: { text: string; source: 'check' | 'human-review'; checkId?: string; fixKey?: string; file?: string; lines?: { side: 'LEFT' | 'RIGHT'; line: number; startLine?: number; seen: string[] } }): Promise<WorkItem> {
   const item = await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings`, { method: 'POST', body: input });
   upsertWorkItem(item);
   return item;
@@ -1465,6 +1463,16 @@ export async function sendFixes(itemId: string, input: { text: string; fixes: { 
 
 export async function setFindingStatus(itemId: string, findingId: string, status: 'open' | 'addressed' | 'not-fixing') {
   upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings/${findingId}`, { method: 'PATCH', body: { status } }));
+}
+
+/** The person's own note, reworded; where it is stays. */
+export async function editFinding(itemId: string, findingId: string, text: string) {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings/${findingId}`, { method: 'PATCH', body: { text } }));
+}
+
+/** Removes a note of the person's that was never sent nor investigated. */
+export async function deleteFinding(itemId: string, findingId: string) {
+  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/findings/${findingId}`, { method: 'DELETE' }));
 }
 
 /** Improve the system: the finding becomes an observation, and Claude investigates where it originated (plan mode). */

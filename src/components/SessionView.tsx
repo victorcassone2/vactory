@@ -6,6 +6,21 @@ import { Composer } from './Composer';
 import { Conversation } from './Conversation';
 import { StartReview } from './StartReview';
 
+/**
+ * Keeps --to-middle on the session: how far the window's middle is from the session's own. styles.css
+ * (.session) centres the feed there, so dragging, hiding or showing the columns beside it does not move it.
+ * Each of those, and resizing the window, changes the session's width, so watching its size is enough.
+ */
+function followWindowMiddle(el: HTMLElement | null) {
+  if (!el) return;
+  const observer = new ResizeObserver(() => {
+    const r = el.getBoundingClientRect();
+    el.style.setProperty('--to-middle', `${innerWidth / 2 - (r.left + r.width / 2)}px`);
+  });
+  observer.observe(el);
+  return () => observer.disconnect();
+}
+
 export function SessionView({ sessionId }: { sessionId: string }) {
   const state = useStore((s) => s.sessionStates[sessionId]);
   const error = useStore((s) => s.sessionErrors[sessionId]);
@@ -36,7 +51,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
 
   // Title, branch, status and session actions live in the top bar (SessionBar).
   return (
-    <div className="session">
+    <div className="session" ref={followWindowMiddle}>
       <Conversation state={state} projectName={project.name} />
       <Composer sessionId={sessionId} status={status} live={isLive(state)} model={state.info?.model} commands={state.commands} projectSkills={skills} permissionMode={state.info?.permissionMode} factoryDefault={factoryDefault} tokens={state.tokens} checkout={checkout} actions={<StartReview state={state} item={item} git={checkout} />} />
     </div>

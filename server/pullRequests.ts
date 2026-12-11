@@ -4,6 +4,7 @@
  */
 import type { OpenPr, OpenPrList, PrActivity, PrRead, WorkItem } from '../shared/work';
 import { badRequest, conflict, notFound } from './errors';
+import { git } from './git';
 import type { GitHub, PrFacts } from './github';
 import { branchVsOrigin, normalizeOpenPr, PrActivityCache } from './prActivity';
 import { itemRoot } from './review';
@@ -47,12 +48,19 @@ export function pullRequests(work: WorkStore, github: GitHub) {
    */
   async function activityOf(p: Project, item: WorkItem, refresh = false): Promise<{ activity: PrActivity; item: WorkItem }> {
     if (!item.pr?.url) throw conflict('This work has no pull request yet.');
+    const url = item.pr.url;
     const root = await itemRoot(p, item);
-    const r = await prs.read(item.pr.url, root ?? p.path, refresh).catch((err: Error) => {
-      throw conflict(`GitHub did not answer about this pull request: ${err.message}`);
-    });
-    const counted = root ? await branchVsOrigin(root, item.pr.branch).catch(() => null) : null;
-    return { activity: { ...r.read, unpushed: counted?.ahead ?? null }, item: r.fresh ? await observePr(p.id, item, r.read.pr) : item };
+    const read = (again: boolean) =>
+      prs.read(url, root ?? p.path, again).catch((err: Error) => {
+        throw conflict(`GitHub did not answer about this pull request: ${err.message}`);
+      });
+    const counted = root ? await branchVsOrigin(root, item.pr.branch, item.pr.base).catch(() => null) : null;
+    let r = await read(refresh);
+    // A read says whether the head GitHub had then can merge. Once origin's branch has moved on from it (a push from
+    // here: Push, a session or a terminal), that answer is about a commit the pull request no longer ends at.
+    const head = r.read.merge.head;
+    if (!r.fresh && root && counted && /^[0-9a-f]{40}$/.test(head) && head !== counted.originHead && (await git(root, ['merge-base', '--is-ancestor', head, counted.originHead])).ok) r = await read(true);
+    return { activity: { ...r.read, unpushed: counted?.ahead ?? null, baseMerged: counted?.baseMerged ?? null }, item: r.fresh ? await observePr(p.id, item, r.read.pr) : item };
   }
 
   /** The comments the person chose, in GitHub's order, from the last read (M4): an id that read did not return is refused. */

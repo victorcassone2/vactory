@@ -67,18 +67,37 @@ export interface ChosenFix {
   severity?: string;
   path?: string;
   line?: number;
+  /** The first line, for a note on several. */
+  startLine?: number;
+  /** On removed lines: the numbers are the base's. */
+  old?: true;
+  /** The lines as they were when the note was written. */
+  quote?: string[];
   comment?: string;
 }
 
 const indent = (s: string) => s.trim().replace(/\n/g, '\n   ');
 
+/** At most this many quoted lines go in the message; the session can read the rest. */
+const QUOTED = 20;
+
+/** A note's lines as a fenced block, one backtick longer than any run of them in the code. */
+function quoted(c: ChosenFix): string {
+  const shown = c.quote!.slice(0, QUOTED);
+  const total = c.line !== undefined ? c.line - (c.startLine ?? c.line) + 1 : c.quote!.length;
+  const fence = '`'.repeat(Math.max(3, ...shown.map((l) => Math.max(0, ...(l.match(/`+/g) ?? []).map((r) => r.length + 1)))));
+  const more = total > shown.length ? `\n   … ${total - shown.length} more line${total - shown.length === 1 ? '' : 's'}` : '';
+  return `   The lines when I wrote this:\n   ${fence}\n${shown.map((l) => `   ${l}`).join('\n')}\n   ${fence}${more}`;
+}
+
 /** The message the chosen fixes go to the session in, as the page first shows it; the person can edit it all. */
 export function fixMessage({ item, notes, chosen }: { item: Pick<WorkItem, 'ticket' | 'checkout'>; notes: string; chosen: ChosenFix[] }): string {
   const list = chosen
     .map((c, i) => {
-      const where = c.path ? `${c.path}${c.line ? `:${c.line}` : ''}` : '';
+      const lines = c.line ? `:${c.startLine ? `${c.startLine}–` : ''}${c.line}${c.old ? ' (removed lines)' : ''}` : '';
+      const where = c.path ? `${c.path}${lines}` : '';
       const head = [c.severity, where, `from ${c.from}`].filter(Boolean).join(' · ');
-      return [`${i + 1}. ${head}`, `   ${indent(c.problem)}`, c.fix ? `   Fix: ${indent(c.fix)}` : '', c.comment?.trim() ? `   My comment: ${indent(c.comment)}` : ''].filter(Boolean).join('\n');
+      return [`${i + 1}. ${head}`, `   ${indent(c.problem)}`, c.quote?.length ? quoted(c) : '', c.fix ? `   Fix: ${indent(c.fix)}` : '', c.comment?.trim() ? `   My comment: ${indent(c.comment)}` : ''].filter(Boolean).join('\n');
     })
     .join('\n\n');
   const branch = item.checkout.kind === 'main' && item.checkout.branch ? `\n\n${folderBranchNote(item.checkout.branch)}` : '';

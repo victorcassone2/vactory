@@ -179,8 +179,8 @@ describe('moving the ticket in Linear', () => {
 
 describe('what stands in the way of a merge (B-D9)', () => {
   const review = (author: string, state: string): PrComment => ({ id: `${author}${state}`, kind: 'review', author, bot: false, you: false, createdAt: '', url: '', body: '', review: { state: state as 'APPROVED' } });
-  const activity = (over: { pr?: object; merge?: object; comments?: PrComment[]; unpushed?: number | null } = {}) =>
-    ({ pr: { number: 1, url: '', title: '', author: '', branch: '', base: '', state: 'open', isDraft: false, ...over.pr }, merge: { head: 'a'.repeat(40), mergeable: 'yes', state: 'CLEAN', checks: [], checksTruncated: false, methods: ['merge'], ...over.merge }, comments: over.comments ?? [], unpushed: over.unpushed === undefined ? 0 : over.unpushed, truncated: false, readAt: '' }) as PrActivity;
+  const activity = (over: { pr?: object; merge?: object; comments?: PrComment[]; unpushed?: number | null; baseMerged?: boolean | null } = {}) =>
+    ({ pr: { number: 1, url: '', title: '', author: '', branch: '', base: '', state: 'open', isDraft: false, ...over.pr }, merge: { head: 'a'.repeat(40), mergeable: 'yes', state: 'CLEAN', checks: [], checksTruncated: false, methods: ['merge'], ...over.merge }, comments: over.comments ?? [], unpushed: over.unpushed === undefined ? 0 : over.unpushed, baseMerged: over.baseMerged ?? null, truncated: false, readAt: '' }) as PrActivity;
   const calm = { uncommitted: 0, working: 0 };
   const code = (a: PrActivity) => mergeGate(a, calm).blocked?.code ?? null;
 
@@ -193,6 +193,15 @@ describe('what stands in the way of a merge (B-D9)', () => {
     expect(code(activity({ merge: { mergeable: 'unknown', state: 'UNKNOWN' } }))).toBe('unknown');
     expect(code(activity({ unpushed: 2 }))).toBe('unpushed');
     expect(code(activity({ pr: { state: 'merged' } }))).toBe('phase');
+  });
+
+  it('a conflict GitHub reports on the pushed branch asks for a push when the base is already merged in here', () => {
+    const conflicts = { mergeable: 'conflicts', state: 'DIRTY' };
+    expect(code(activity({ merge: conflicts, unpushed: 3, baseMerged: true }))).toBe('unpushed');
+    // Not merged in here, or nothing to push (origin's base moved on since): merging the base is still the step.
+    expect(code(activity({ merge: conflicts, unpushed: 3, baseMerged: false }))).toBe('conflicts');
+    expect(code(activity({ merge: conflicts, unpushed: 3, baseMerged: null }))).toBe('conflicts');
+    expect(code(activity({ merge: conflicts, unpushed: 0, baseMerged: true }))).toBe('conflicts');
   });
 
   it('asks about checks, requested changes, and what is only here; never about unresolved threads (V8)', () => {

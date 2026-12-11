@@ -358,10 +358,109 @@ describe('Review: the change, and sending it back', () => {
     try {
       const g = (await call(`/projects/${projectId}/work/${item.id}`)).body.git;
       expect(g).toMatchObject({ branch: 'feature-away', ahead: 1, uncommitted: [], checkedOutInstead: 'staging' });
-      expect((await call(`/projects/${projectId}/work/${item.id}/changes`)).body.files.map((f: any) => f.path)).toEqual(['away.ts']);
+      const c = (await call(`/projects/${projectId}/work/${item.id}/changes`)).body;
+      expect(c.files.map((f: any) => f.path)).toEqual(['away.ts']);
+      // Notes go on the work's own change: not on what the folder holds now (unrelated.txt), and away.ts as the branch has it.
+      expect(c.all.map((f: any) => f.path)).toEqual(['away.ts']);
+      expect((await call(`/projects/${projectId}/work/${item.id}/file?path=away.ts`)).body).toEqual({ lines: ['away.ts'] });
     } finally {
       execFileSync('rm', [join(root, 'unrelated.txt')]);
     }
+  });
+});
+
+describe('Your notes on the code (Review › Changes, docs/plans/your-review.md)', () => {
+  it('lists the whole change, committed and not, untracked files too, with each file’s diff and lines', async () => {
+    const { sessionId, worktree } = await runSession();
+    const wt = worktreePath(root, worktree!);
+    commit(wt, 'notes-a.ts');
+    writeFileSync(join(wt, 'notes-a.ts'), 'notes-a.ts\nmore\n'); // committed, then edited
+    writeFileSync(join(wt, 'README.md'), '# proj\nedited\n');
+    writeFileSync(join(wt, 'fresh.ts'), 'one\ntwo\n'); // never added
+    const item = (await review(sessionId)).body;
+    const at = `/projects/${projectId}/work/${item.id}`;
+    const c = (await call(`${at}/changes`)).body;
+    expect(c.files.map((f: any) => f.path)).toEqual(['notes-a.ts']);
+    expect(c.all.map((f: any) => [f.path, f.status]).sort()).toEqual([['README.md', 'modified'], ['fresh.ts', 'untracked'], ['notes-a.ts', 'added']]);
+    expect((await call(`${at}/diff?path=notes-a.ts&all=1`)).body.diff).toContain('+more');
+    // A file git does not track yet reads like any new file: one hunk, so it has line numbers.
+    expect((await call(`${at}/diff?path=fresh.ts&all=1`)).body.diff).toBe('@@ -0,0 +1,2 @@\n+one\n+two\n');
+    expect((await call(`${at}/file?path=notes-a.ts`)).body).toEqual({ lines: ['notes-a.ts', 'more'] });
+    expect((await call(`${at}/file?path=fresh.ts`)).body).toEqual({ lines: ['one', 'two'] });
+    // Nothing outside the change, so nothing outside the checkout either.
+    expect((await call(`${at}/file?path=nope.ts`)).status).toBe(404);
+    expect((await call(`${at}/file?path=../proj-origin.git/config`)).status).toBe(404);
+    expect((await call(`${at}/diff?path=nope.ts&all=1`)).body.diff).toBe('');
+  });
+
+  it('N1, N4: a note on lines quotes them as the file has them, never as the page says; where it is never changes', async () => {
+    const { sessionId, worktree } = await runSession();
+    const wt = worktreePath(root, worktree!);
+    commit(wt, 'calc.ts');
+    writeFileSync(join(wt, 'calc.ts'), 'a\nb\nc\nd\n');
+    writeFileSync(join(wt, 'README.md'), '# project\n');
+    const item = (await review(sessionId)).body;
+    const at = `/projects/${projectId}/work/${item.id}`;
+    const add = (b: object) => call(`${at}/findings`, { method: 'POST', body: { source: 'human-review', ...b } });
+
+    const r = await add({ text: 'Use a loop', file: 'calc.ts', lines: { side: 'RIGHT', startLine: 2, line: 3, seen: ['b', 'c'] } });
+    expect(r.status).toBe(200);
+    const note = r.body.findings.at(-1);
+    expect(note).toMatchObject({ source: 'human-review', file: 'calc.ts', lines: { side: 'RIGHT', startLine: 2, line: 3, quote: ['b', 'c'] }, status: 'open' });
+    // A removed line: quoted from the merge-base.
+    expect((await add({ text: 'Keep the old title', file: 'README.md', lines: { side: 'LEFT', line: 1, seen: ['# proj'] } })).body.findings.at(-1).lines).toEqual({ side: 'LEFT', line: 1, quote: ['# proj'] });
+
+    // Refused: a quote from the page, lines the file no longer has as shown, a range past the end, the old side of a
+    // new file, lines without their file, a file outside the change, a check's finding on lines.
+    const count = () => call(`${at}`).then((x) => x.body.item.findings.length);
+    const before = await count();
+    expect((await add({ text: 'x', file: 'calc.ts', lines: { side: 'RIGHT', line: 1, seen: ['a'], quote: ['z'] } })).status).toBe(400);
+    expect((await add({ text: 'x', file: 'calc.ts', lines: { side: 'RIGHT', line: 1, seen: ['z'] } })).status).toBe(409);
+    expect((await add({ text: 'x', file: 'calc.ts', lines: { side: 'RIGHT', line: 9, seen: ['x'] } })).status).toBe(400);
+    expect((await add({ text: 'x', file: 'calc.ts', lines: { side: 'LEFT', line: 1, seen: ['calc.ts'] } })).status).toBe(400);
+    expect((await add({ text: 'x', lines: { side: 'RIGHT', line: 1, seen: ['a'] } })).status).toBe(400);
+    expect((await add({ text: 'x', file: 'nope.ts', lines: { side: 'RIGHT', line: 1, seen: ['a'] } })).status).toBe(400);
+    expect((await add({ text: 'x', file: 'calc.ts', lines: { side: 'RIGHT', startLine: 3, line: 2, seen: ['c', 'b'] } })).status).toBe(400);
+    expect((await add({ text: 'x', source: 'check', file: 'calc.ts', lines: { side: 'RIGHT', line: 1, seen: ['a'] } })).status).toBe(400);
+    expect(await count()).toBe(before);
+
+    // The quote stays what the note was written on when the file changes after (the page then says so).
+    writeFileSync(join(wt, 'calc.ts'), 'a\nB\nc\nd\n');
+    const stored = (await call(`${at}`)).body.item.findings.find((x: any) => x.id === note.id);
+    expect(stored.lines.quote).toEqual(['b', 'c']);
+    // Its words can change; where it is cannot.
+    const patch = (b: object) => call(`${at}/findings/${note.id}`, { method: 'PATCH', body: b });
+    expect((await patch({ text: 'Use reduce' })).body.findings.find((x: any) => x.id === note.id)).toMatchObject({ text: 'Use reduce', lines: { line: 3, quote: ['b', 'c'] } });
+    expect((await patch({ lines: { side: 'RIGHT', line: 1 } })).status).toBe(400);
+    expect((await patch({ file: 'README.md' })).status).toBe(400);
+    expect((await patch({})).status).toBe(400);
+  });
+
+  it('N3, N5: chosen notes go, as the message the person left, to a new session in the worktree; the work stays in Review', async () => {
+    const { sessionId, worktree } = await runSession();
+    const wt = worktreePath(root, worktree!);
+    commit(wt, 'send-notes.ts');
+    const item = (await review(sessionId)).body;
+    const at = `/projects/${projectId}/work/${item.id}`;
+    const add = (b: object) => call(`${at}/findings`, { method: 'POST', body: { source: 'human-review', ...b } });
+    const keep = (await add({ text: 'Rename this', file: 'send-notes.ts', lines: { side: 'RIGHT', line: 1, seen: ['send-notes.ts'] } })).body.findings.at(-1);
+    const drop = (await add({ text: 'A note made by mistake' })).body.findings.at(-1);
+    // A note nothing was done with yet can be removed.
+    expect((await call(`${at}/findings/${drop.id}`, { method: 'DELETE' })).body.findings.some((x: any) => x.id === drop.id)).toBe(false);
+
+    const text = 'Please fix these in this work.\n\n1. send-notes.ts:1 · from my review note\n   Rename this';
+    const r = await call(`${at}/fixes`, { method: 'POST', body: { text, findings: [keep.id], newSession: true } });
+    expect(r.status).toBe(200);
+    expect(r.body.sessionId).not.toBe(sessionId);
+    expect(r.body.item.sessions.at(-1)).toMatchObject({ sessionId: r.body.sessionId, role: 'follow-up' });
+    expect(r.body.item.phase).toBe('review');
+    expect(r.body.item.findings.find((x: any) => x.id === keep.id).sent).toEqual([{ sessionId: r.body.sessionId, at: expect.any(String) }]);
+    await waitFor(() => factory.manager.get(r.body.sessionId).state.lastTurn, TURN, 'notes turn');
+    expect((factory.manager.get(r.body.sessionId).state.items.find((i) => i.kind === 'user') as { text: string }).text).toBe(text);
+    expect(factory.manager.get(r.body.sessionId).state.info?.cwd).toBe(wt);
+    // Sent, it stays: marked not fixing, never removed.
+    expect((await call(`${at}/findings/${keep.id}`, { method: 'DELETE' })).status).toBe(409);
+    expect((await call(`${at}/findings/${keep.id}`, { method: 'PATCH', body: { status: 'not-fixing' } })).status).toBe(200);
   });
 });
 

@@ -12,14 +12,14 @@ import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { loadWork, openInPrs, showList, toast, useStore } from '../../lib/store';
 import { useReviewStatus } from '../../lib/useReviewStatus';
-import { LETTER, LoadedDiff } from '../DiffView';
 import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
 import { MonitorCard } from '../monitor/MonitorCard';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import { useCheckReports } from './CheckRun';
 import { PullRequestCard } from './PullRequestCard';
-import { ReviewChecks } from './ReviewChecks';
+import { ChangedFiles, ChangeNotes, scrollToNote } from './ChangeNotes';
+import { ReviewChecks, useChoice } from './ReviewChecks';
 import { BackToReview, DoneBanner, MoreMenu, SessionsButton } from './ReviewPanel';
 import { UncommittedFiles } from './UncommittedFiles';
 import { WaitingCard } from './WaitingCard';
@@ -41,7 +41,7 @@ export function useWorkChanges(item: WorkItemListed | undefined) {
     let alive = true;
     void api<WorkChanges>(`/projects/${projectId}/work/${item.id}/changes`).then(
       (c) => alive && setChanges(c),
-      (err: Error) => alive && setChanges({ git: { exists: false, uncommitted: [] }, files: [], commits: [], error: err.message }),
+      (err: Error) => alive && setChanges({ git: { exists: false, uncommitted: [] }, files: [], all: [], commits: [], error: err.message }),
     );
     return () => {
       alive = false;
@@ -248,12 +248,12 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
           </div>
           <div className="work-head-actions">
             <SessionsButton item={item} />
-            <MoreMenu item={item} />
             {item.phase === 'review' && !item.waiting && shown !== 'pr' ? (
               <button className={ready ? 'primary tiny' : 'secondary bordered tiny'} onClick={() => setStep('pr')}>
                 {item.pr?.url && item.pr.state !== 'closed' ? 'Pull request' : 'Create pull request…'}
               </button>
             ) : null}
+            <MoreMenu item={item} />
           </div>
         </header>
 
@@ -279,7 +279,7 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
         ) : null}
 
         {checkable ? (
-          <div className="steps" role="tablist" aria-label="Steps">
+          <div className="review-steps" role="tablist" aria-label="Steps">
             <StepTab id="changes" shown={shown} pick={setStep} title="Changes" {...changesStep(changes, uncommitted)} />
             <StepTab id="checks" shown={shown} pick={setStep} title="Checks" {...checksStep(item, outcomes, reports)} />
             <StepTab id="pr" shown={shown} pick={setStep} title="Pull request" {...prStep(item, uncommitted, git?.ahead, ready)} />
@@ -350,12 +350,11 @@ function prStep(item: WorkItemListed, uncommitted: number, ahead: number | undef
 
 /** The change as git shows it: uncommitted files (with the commit box above them), the files changed against the merge-base, and the commits. */
 function ChangesTab({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
-  const projectId = useStore((s) => s.projectId);
-  const [open, setOpen] = useState<string | null>(null);
+  // Your own review (docs/plans/your-review.md): one choice for the notes list and the notes under their lines.
+  const choice = useChoice(item.phase === 'review');
+  // Open files, by path: true shows the whole file.
+  const [open, setOpen] = useState<Record<string, boolean>>({});
   const git = changes?.git;
-  const base = git?.baseRef?.replace(/^origin\//, '');
-  const diffUrl = (path: string) => `/projects/${projectId}/work/${item.id}/diff?path=${encodeURIComponent(path)}`;
-  const totals = useMemo(() => (changes?.files ?? []).reduce((t, f) => ({ add: t.add + (f.additions ?? 0), del: t.del + (f.deletions ?? 0) }), { add: 0, del: 0 }), [changes]);
   return (
     <>
       {!changes ? <LoaderCircle size={16} className="spin" /> : null}
@@ -366,41 +365,15 @@ function ChangesTab({ item, changes, reload }: { item: WorkItemListed; changes: 
         </p>
       ) : null}
 
+      {changes && !changes.error ? <ChangeNotes item={item} choice={choice} onShow={(f) => (setOpen((o) => ({ ...o, [f.file!]: o[f.file!] ?? false })), scrollToNote(f.id))} /> : null}
+
       {git?.uncommitted.length ? (
         <section className="card">
           <UncommittedFiles key={item.id} item={item} git={git} reload={reload} />
         </section>
       ) : null}
 
-      {changes && !changes.error ? (
-        <section className={`card ${changes.files.length ? '' : 'card-quiet'}`}>
-          <h3>
-            Committed · {changes.files.length} file{changes.files.length === 1 ? '' : 's'}
-            {changes.files.length ? (
-              <span className="review-totals">
-                {' '}
-                <span className="add">+{totals.add}</span> <span className="del">−{totals.del}</span>
-              </span>
-            ) : null}
-          </h3>
-          {changes.files.length === 0 ? <p className="small">Nothing yet. Once you commit, the change against {base} shows here.</p> : null}
-          {changes.files.map((f) => (
-            <div key={f.path}>
-              <button className="file-line" onClick={() => setOpen(open === f.path ? null : f.path)} title={f.from ? `Renamed from ${f.from}` : undefined}>
-                <span className={`st ${LETTER[f.status] ?? ''}`}>{LETTER[f.status] ?? '·'}</span>
-                <span className="p">{f.path}</span>
-                {f.additions !== undefined ? (
-                  <span className="mark">
-                    <span className="add">+{f.additions}</span> <span className="del">−{f.deletions}</span>
-                  </span>
-                ) : null}
-              </button>
-              {open === f.path ? <LoadedDiff url={diffUrl(f.path)} /> : null}
-            </div>
-          ))}
-          {changes.files.length ? <p className="card-note">Against the merge-base with {git?.baseRef}. Read-only.</p> : null}
-        </section>
-      ) : null}
+      {changes && !changes.error ? <ChangedFiles item={item} changes={changes} choice={choice} open={open} setOpen={setOpen} /> : null}
 
       {changes?.commits.length ? (
         <section className="card">

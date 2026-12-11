@@ -26,8 +26,6 @@ export interface MonitorState {
   detailErrors: Record<string, string>;
   health: MonitorHealth | null;
   healthError: string | null;
-  /** Issues that appeared or regressed since the person last opened Monitor (the navigation's dot). */
-  fresh: string[];
 }
 
 export const FILTERS_KEY = 'factory.monitor';
@@ -60,6 +58,5 @@ export function EMPTY_MONITOR(): MonitorState {
     detailErrors: {},
     health: null,
     healthError: null,
-    fresh: [],
   };
 }

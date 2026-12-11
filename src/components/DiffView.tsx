@@ -53,8 +53,10 @@ const STEP = 20;
  * One file's diff with old and new line numbers. With `onPick`, a line's + (or a drag over several in one
  * hunk) picks them; `below` shows what belongs under a row (drafts, discussions, an editor). With
  * `loadFile` (the new file's lines), the unchanged lines between hunks and at either end can be shown, 20
- * at a time or all, and `whole` shows the whole file. Those lines take no comment: GitHub takes one only
- * on a line of the diff.
+ * at a time or all, and `whole` shows the whole file. Those lines take no comment on GitHub, which takes one
+ * only on a line of the diff; a note of one's own can go anywhere: with `onPickShown`, they get a + too (a drag
+ * over several stays in one stretch), in the new file's numbers, and `belowShown` shows what is under one.
+ * `onShown` hears which of them are shown (new-file ranges), as that changes.
  */
 export function DiffLines({
   diff,
@@ -64,6 +66,10 @@ export function DiffLines({
   picked,
   loadFile,
   whole = false,
+  onPickShown,
+  belowShown,
+  pickedShown,
+  onShown,
 }: {
   diff: string;
   truncated: boolean;
@@ -72,6 +78,10 @@ export function DiffLines({
   picked?: [number, number] | null;
   loadFile?: () => Promise<string[]>;
   whole?: boolean;
+  onPickShown?: (from: number, to: number) => void;
+  belowShown?: (line: number) => ReactNode;
+  pickedShown?: [number, number] | null;
+  onShown?: (ranges: [number, number][]) => void;
 }) {
   const rows = useMemo(() => diffRows(diff), [diff]);
   const [lines, setLines] = useState<string[] | null>(null);
@@ -95,6 +105,23 @@ export function DiffLines({
       setLoading(false);
     }
   }
+  // Which unchanged lines are shown now: the same reckoning as gap() below.
+  useEffect(() => {
+    if (!onShown) return;
+    const ranges: [number, number][] = [];
+    for (const g of gaps) {
+      const to = g.to ?? lines?.length;
+      if (to === undefined || !lines) continue;
+      const n = to - g.from + 1;
+      const o = whole ? { down: n, up: 0 } : (opened[g.before] ?? { down: 0, up: 0 });
+      if (o.down + o.up >= n) ranges.push([g.from, to]);
+      else {
+        if (o.down) ranges.push([g.from, g.from + o.down - 1]);
+        if (o.up) ranges.push([to - o.up + 1, to]);
+      }
+    }
+    onShown(ranges);
+  }, [gaps, opened, whole, lines]);
   // The whole file, or back to the diff alone (what was shown a stretch at a time folds too).
   useEffect(() => {
     if (whole && loadFile && !lines) void file();
@@ -116,14 +143,34 @@ export function DiffLines({
     const o = whole && n !== undefined ? { down: n, up: 0 } : (opened[g.before] ?? { down: 0, up: 0 });
     const more = (a: number, b: number) =>
       lines
-        ? Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => (
-            <div key={`m${a + i}`} className="dl k-more">
-              <span className="ln">{a + i - g.delta}</span>
-              <span className="ln">{a + i}</span>
-              <span className="dl-add-space" />
-              <span className="dl-text"> {lines[a + i - 1] || ' '}</span>
-            </div>
-          ))
+        ? Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => {
+            const n = a + i;
+            return (
+              <Fragment key={`m${n}`}>
+                <div className={`dl k-more${litShown(n) ? ' picked' : ''}`} onMouseEnter={() => draggingShown.current?.gap === g.before && setDragShown({ ...draggingShown.current, to: n })}>
+                  <span className="ln">{n - g.delta}</span>
+                  <span className="ln">{n}</span>
+                  {onPickShown ? (
+                    <button
+                      className="dl-add"
+                      title="Write a note on this line (drag for several)"
+                      aria-label={`Note on line ${n}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        startShown(g.before, n);
+                      }}
+                    >
+                      +
+                    </button>
+                  ) : (
+                    <span className="dl-add-space" />
+                  )}
+                  <span className="dl-text"> {lines[n - 1] || ' '}</span>
+                </div>
+                {belowShown?.(n)}
+              </Fragment>
+            );
+          })
         : null;
     if (n !== undefined && o.down + o.up >= n) return more(g.from, to!);
     const left = n === undefined ? undefined : n - o.down - o.up;
@@ -170,6 +217,27 @@ export function DiffLines({
     dragging.current = d;
     setDragState(d);
   };
+  // The same over shown unchanged lines, by their new-file numbers, within one stretch (`gap`).
+  const [dragShownState, setDragShownState] = useState<{ gap: number; from: number; to: number } | null>(null);
+  const draggingShown = useRef<{ gap: number; from: number; to: number } | null>(null);
+  const setDragShown = (d: { gap: number; from: number; to: number } | null) => {
+    draggingShown.current = d;
+    setDragShownState(d);
+  };
+  function startShown(gap: number, n: number) {
+    setDragShown({ gap, from: n, to: n });
+    window.addEventListener(
+      'mouseup',
+      () => {
+        const d = draggingShown.current;
+        setDragShown(null);
+        if (d) onPickShown?.(Math.min(d.from, d.to), Math.max(d.from, d.to));
+      },
+      { once: true },
+    );
+  }
+  const shownRange = dragShownState ? [dragShownState.from, dragShownState.to] : (pickedShown ?? null);
+  const litShown = (n: number) => !!shownRange && n >= Math.min(...shownRange) && n <= Math.max(...shownRange);
   function start(i: number) {
     setDrag([i, i]);
     window.addEventListener(
@@ -186,7 +254,7 @@ export function DiffLines({
   const shown = drag ?? picked ?? null;
   const lit = (i: number) => !!shown && i >= Math.min(...shown) && i <= Math.max(...shown);
   return (
-    <div className="diff-lines" onMouseLeave={() => dragging.current && setDrag(null)}>
+    <div className="diff-lines" onMouseLeave={() => (dragging.current && setDrag(null), draggingShown.current && setDragShown(null))}>
       {rows.map((r, i) => {
         const can = !!onPick && !!rowPlace(r);
         const g = r.kind === 'hunk' ? gapBefore(r.hunk) : undefined;

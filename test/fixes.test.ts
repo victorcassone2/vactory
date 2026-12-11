@@ -72,4 +72,24 @@ When you are done, say what you changed for each point, and what you verified an
     expect(folder).toContain('git switch me/eng-1');
     expect(folder.startsWith('Please fix these in this work.')).toBe(true);
   });
+
+  it('gives a note on lines its range, and the lines it was written on in a fence no backtick in them closes', () => {
+    const msg = fixMessage({ item: { checkout: worktree }, notes: '', chosen: [{ from: 'my review note', problem: 'Use a loop.', path: 'src/a.ts', startLine: 10, line: 12, quote: ['const x = 1;', 'const s = `${x}```;', 'return s;'] }] });
+    expect(msg).toContain(`1. src/a.ts:10–12 · from my review note
+   Use a loop.
+   The lines when I wrote this:
+   \`\`\`\`
+   const x = 1;
+   const s = \`\${x}\`\`\`;
+   return s;
+   \`\`\`\``);
+  });
+
+  it('says when the lines were removed, and how many more there were than it quotes', () => {
+    const quote = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`);
+    const msg = fixMessage({ item: { checkout: worktree }, notes: '', chosen: [{ from: 'my review note', problem: 'Bring this back.', path: 'b.ts', startLine: 1, line: 120, old: true, quote }] });
+    expect(msg).toContain('1. b.ts:1–120 (removed lines) · from my review note');
+    expect(msg).toContain('   line 20\n   ```\n   … 100 more lines');
+    expect(msg).not.toContain('line 21');
+  });
 });

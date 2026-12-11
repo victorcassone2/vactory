@@ -84,6 +84,8 @@ export function MergeCard({ item, activity, git, push, onAddress }: { item: Work
   const asked = changesRequestedBy(activity.comments);
   const conflicts = merge.mergeable === 'conflicts' || merge.state === 'DIRTY';
   const behind = merge.state === 'BEHIND';
+  // GitHub judges the pushed branch: when the base is already merged in here, pushing resolves it.
+  const mergedHere = !!activity.unpushed && activity.baseMerged === true;
   const bringBase = () => onAddress(`Merge origin/${pr.base} into this branch and resolve any conflicts. Where both sides changed the same thing, keep both intents and say what you chose. Then run the tests that cover what changed.`);
 
   useEffect(() => {
@@ -144,12 +146,14 @@ export function MergeCard({ item, activity, git, push, onAddress }: { item: Work
           <Item
             state="todo"
             action={
-              <button className="link" onClick={bringBase}>
-                Ask Claude to merge {pr.base} in
-              </button>
+              mergedHere ? null : (
+                <button className="link" onClick={bringBase}>
+                  Ask Claude to merge {pr.base} in
+                </button>
+              )
             }
           >
-            {conflicts ? `Conflicts with ${pr.base}` : `Behind ${pr.base}: its rules want it up to date`}
+            {mergedHere ? `${conflicts ? 'Conflicts with' : 'Behind'} ${pr.base} on GitHub: ${pr.base} is merged in here, so pushing resolves it` : conflicts ? `Conflicts with ${pr.base}` : `Behind ${pr.base}: its rules want it up to date`}
           </Item>
         ) : null}
         {uncommitted ? (

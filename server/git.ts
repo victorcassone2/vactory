@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, sep } from 'node:path';
 import type { ChangedFile } from '../shared/api';
+import { fileLines } from '../shared/notes';
 import type { CommitInfo, RangeFile } from '../shared/work';
 import { isInside, resolveInside } from './paths';
 
@@ -317,9 +318,12 @@ export async function mergeBase(root: string, baseRef: string, headRef = 'HEAD')
   return r.ok ? r.stdout.trim() : null;
 }
 
-/** Files changed between two commits, and the source of each rename. */
-async function nameStatus(root: string, from: string, to: string): Promise<RangeFile[]> {
-  const names = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--name-status', '-z', safeRef(from), safeRef(to)]);
+/** The refs a range is between: two commits, or (`to` left out) a commit and the working tree's tracked files. */
+const range = (from: string, to?: string) => (to === undefined ? [safeRef(from)] : [safeRef(from), safeRef(to)]);
+
+/** Files changed between two commits (or a commit and the working tree), and the source of each rename. */
+async function nameStatus(root: string, from: string, to?: string): Promise<RangeFile[]> {
+  const names = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--name-status', '-z', ...range(from, to)]);
   const files: RangeFile[] = [];
   const parts = names.stdout.split('\0');
   for (let i = 0; i < parts.length - 1; ) {
@@ -333,9 +337,9 @@ async function nameStatus(root: string, from: string, to: string): Promise<Range
   return files;
 }
 
-/** Files changed between two commits, with line counts (binary files have none). */
-export async function changedFiles(root: string, from: string, to: string): Promise<RangeFile[]> {
-  const [files, nums] = await Promise.all([nameStatus(root, from, to), git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--numstat', '-z', safeRef(from), safeRef(to)])]);
+/** Files changed between two commits (or, `to` left out, a commit and the working tree), with line counts (binary files have none). */
+export async function changedFiles(root: string, from: string, to?: string): Promise<RangeFile[]> {
+  const [files, nums] = await Promise.all([nameStatus(root, from, to), git(root, ['diff', ...NO_HELPERS, '--relative', '-M', '--numstat', '-z', ...range(from, to)])]);
   // numstat -z: "added\tdeleted\tpath\0", or for a rename "added\tdeleted\t\0from\0to\0".
   const n = nums.stdout.split('\0');
   for (let i = 0; i < n.length; i++) {
@@ -348,11 +352,11 @@ export async function changedFiles(root: string, from: string, to: string): Prom
   return files;
 }
 
-/** One file's diff between two commits, for a file the range changes. */
-export async function diffFile(root: string, from: string, to: string, path: string): Promise<{ diff: string; truncated: boolean }> {
+/** One file's diff between two commits (or, `to` left out, a commit and the working tree), for a file the range changes. */
+export async function diffFile(root: string, from: string, to: string | undefined, path: string): Promise<{ diff: string; truncated: boolean }> {
   const listed = (await nameStatus(root, from, to)).find((f) => f.path === path);
   if (!listed) return { diff: '', truncated: false };
-  const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', safeRef(from), safeRef(to), '--', ...(listed.from ? [listed.from] : []), path]);
+  const r = await git(root, ['diff', ...NO_HELPERS, '--relative', '-M', ...range(from, to), '--', ...(listed.from ? [listed.from] : []), path]);
   return r.stdout.length > MAX_DIFF ? { diff: r.stdout.slice(0, MAX_DIFF), truncated: true } : { diff: r.stdout, truncated: false };
 }
 
@@ -369,9 +373,23 @@ export async function fileAt(root: string, ref: string, path: string): Promise<{
   const r = await git(root, ['cat-file', 'blob', `${safeRef(ref)}:${path}`]);
   if (!r.ok) return { error: 'git could not read the file.' };
   if (r.stdout.includes('\0')) return { error: 'It is a binary file.' };
-  const lines = r.stdout.split('\n');
-  if (lines.at(-1) === '') lines.pop();
-  return { lines };
+  return { lines: fileLines(r.stdout) };
+}
+
+/** A file's lines in a checkout's working tree, with fileAt's limits. `path` is relative to `root` and must stay inside it. */
+export async function worktreeFile(root: string, path: string): Promise<{ lines: string[] } | { error: string }> {
+  const abs = await resolveInside(root, path);
+  const st = await stat(abs).catch(() => null);
+  if (!st?.isFile()) return { error: 'The working tree does not have this file.' };
+  if (st.size > MAX_FILE) return { error: 'The file is too big to show whole.' };
+  const text = await readFile(abs, 'utf8');
+  if (text.includes('\0')) return { error: 'It is a binary file.' };
+  return { lines: fileLines(text) };
+}
+
+/** A new file's lines as a diff with one hunk, as git would print it, so it reads like any other file's. */
+export function addedDiff(lines: string[]): string {
+  return lines.length ? `@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}\n` : '';
 }
 
 /** Commits reachable from `to` but not `from`, newest first (at most 200). */

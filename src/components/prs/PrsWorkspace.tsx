@@ -8,7 +8,7 @@
  * the repository, whoever opened it; one that is not Vactory's work opens read-only.
  */
 import { Check, GitPullRequest, LoaderCircle, RefreshCw, X } from 'lucide-react';
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { isBotSummary, isMerged, isNewComment, newestFirst, PHASE_LABEL, prNextStep, reviewStatus, type CommentUse, type OpenPr, type AddressedReport, type CommitInfo, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItem, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { useClock } from '../../lib/clock';
@@ -27,7 +27,7 @@ import type { DraftComment, PrReview } from '../../../shared/prReview';
 import { Discussion, outcomeFor, type Feedback } from './Discussion';
 import { MergeCard, MergedCard } from './MergeCard';
 import { MonitorCard } from '../monitor/MonitorCard';
-import { FilesChanged, PrChecks, usePrReview, YourReview } from './ReviewOthers';
+import { FilesChanged, PrChecks, ReviewCommitStatus, usePrReview, YourReview } from './ReviewOthers';
 
 /** Where a pull request's review stands (shared/work.ts reviewStatus): approved by whom, changes requested by whom, or who it waits on. */
 export function ReviewState({ pr, tag = false }: { pr: Parameters<typeof reviewStatus>[0]; tag?: boolean }) {
@@ -333,6 +333,17 @@ function PrScreen({ item, bar }: { item: WorkItemListed; bar: ReactNode }) {
   useEffect(() => {
     void loadPrActivity(item.id);
   }, [item.id, turns]);
+  // Just after a push GitHub is still working out whether the new head can merge: ask again shortly, a few times.
+  const unknownReads = useRef(0);
+  useEffect(() => {
+    if (activity?.merge.mergeable !== 'unknown' || activity.pr.state !== 'open') return void (unknownReads.current = 0);
+    if (unknownReads.current >= 5) return;
+    const t = setTimeout(() => {
+      unknownReads.current++;
+      void loadPrActivity(item.id, true).catch(() => {});
+    }, 4000);
+    return () => clearTimeout(t);
+  }, [activity?.readAt]);
   // Each read the person sees makes its comments no longer new.
   useEffect(() => {
     if (activity && document.visibilityState === 'visible') void markPrSeen(item.id).catch(() => {});
@@ -808,6 +819,7 @@ function OpenPrScreen({ number, bar }: { number: number; bar: ReactNode }) {
                 </a>
               ) : null}
             </div>
+            <ReviewCommitStatus rv={rv} open={state === 'open'} />
             {read?.pr.pendingReview ? <p className="notice">You have a review of this pull request pending on GitHub, started on the website. Submit or discard it there before you submit one from here.</p> : null}
             <div className="tabs pr-tabs" role="tablist" aria-label="The pull request">
               {(

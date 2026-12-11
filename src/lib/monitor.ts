@@ -3,7 +3,7 @@
  * project, the issues of the tab shown, one issue's page, Factory health, and the links the person made.
  * What Sentry returned is kept only in memory (S1).
  */
-import { DEFAULT_FILTERS, MONITOR_ENVS, type MonitorHealth, type MonitorLink, type MonitorTab, type MonitorView, type SentryConnection, type SentryIssue, type SentryIssueDetail, type SentryIssueList, type SentrySettings } from '../../shared/monitor';
+import { MONITOR_ENVS, type MonitorHealth, type MonitorLink, type MonitorTab, type MonitorView, type SentryConnection, type SentryIssue, type SentryIssueDetail, type SentryIssueList, type SentrySettings } from '../../shared/monitor';
 import type { TicketSource } from '../../shared/tickets';
 import type { WorkItem } from '../../shared/work';
 import { api } from './api';
@@ -26,7 +26,6 @@ export async function loadMonitor() {
     const r = await api<{ settings: SentrySettings | null; seenAt?: string; links: MonitorLink[] }>(`/projects/${projectId}/monitor`);
     if (getState().projectId !== projectId) return;
     set({ settings: r.settings, seenAt: r.seenAt ?? null, links: r.links });
-    if (r.settings) void pollMonitor();
   } catch {
     if (getState().projectId === projectId) set({ settings: null });
   }
@@ -54,7 +53,7 @@ export async function saveSettings(settings: SentrySettings) {
 
 export async function removeSettings() {
   await api(`${base()}/sentry/settings`, { method: 'DELETE' });
-  set({ settings: null, list: null, listKey: null, health: null, details: {}, fresh: [] });
+  set({ settings: null, list: null, listKey: null, health: null, details: {} });
 }
 
 const keyOf = (tab: MonitorView, f: Filters) => JSON.stringify({ tab, ...f });
@@ -112,20 +111,11 @@ export function isFresh(i: SentryIssue, seenAt: string | null): boolean {
   return MONITOR_ENVS.some((e) => after(i.envs[e]?.firstSeen) || (i.substatus === 'regressed' && after(i.envs[e]?.lastSeen)));
 }
 
-/** Both tabs' unresolved issues of the last day, for the navigation's dot (S-D5). */
-export async function pollMonitor() {
-  const { settings, seenAt } = slice();
-  if (!settings || !getState().projectId) return;
-  const f: Filters = { ...DEFAULT_FILTERS, period: '24h' };
-  const lists = await Promise.all((['errors', 'performance'] as const).map((tab) => api<SentryIssueList>(`${base()}/sentry/issues?${query(tab, f)}`).catch(() => null)));
-  set({ fresh: lists.flatMap((l) => l?.issues ?? []).filter((i) => isFresh(i, seenAt)).map((i) => i.id) });
-}
-
 /** Opening Monitor is looking: what came before is no longer new. The page keeps what was new for this visit. */
 export async function markMonitorSeen(): Promise<string | null> {
   const before = slice().seenAt;
   const r = await api<{ seenAt: string }>(`${base()}/seen`, { method: 'POST' }).catch(() => null);
-  if (r) set({ seenAt: r.seenAt, fresh: [] });
+  if (r) set({ seenAt: r.seenAt });
   return before;
 }
 

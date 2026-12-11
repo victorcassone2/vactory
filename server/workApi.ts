@@ -12,20 +12,21 @@ import type { BoardResult, BoardTarget } from '../shared/board';
 import { deriveStatus, isWorking } from '../shared/session';
 import { canCommit, closedByYou, inReview, latestChecks, mergeGate, withTicketLink, workSessionOf, type AddressedReport, type PrActivity, type PrRun, type ReviewStatus, type ReviewSkill, type TicketMove, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
 import { parseAddressed } from '../shared/fixes';
+import { MAX_RANGE, quoteOf } from '../shared/notes';
 import { requestCheckout } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
 import { SESSION_ID_RE } from './claude/transcripts';
 import { followWork, pickedStatus, type AfterMerge } from './board';
 import { badRequest, conflict, HttpError, parseBody as body } from './errors';
-import { baseBranchOf, changeDiff, changedFiles, checkoutListed, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, ownCommitMessages, projectCheckouts, refExists, safeRef } from './git';
+import { addedDiff, baseBranchOf, changeDiff, changedFiles, checkoutListed, commits, defaultBase, diffFile, diffStat, fetchBranch, forgetCheckouts, gitDiff, gitStatus, mergeBase, ownCommitMessages, projectCheckouts, refExists, safeRef } from './git';
 import { commitFiles, isPublished, LOGIN, remoteBranches, removeWorktree, renameBranch, unpushedCommits, type GitHub, type PrFacts } from './github';
 import type { ImproveStore } from './improve';
 import type { LinearClient } from './linearClient';
 import { branchVsOrigin } from './prActivity';
 import type { PullRequests } from './pullRequests';
 import type { ReviewStore } from './prReviews';
-import { checkOutcomes, checkReports, hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, outcomeText, requireCheckout, reviewBranch, reviewFacts, reviewRefusal } from './review';
+import { changeFileLines, checkOutcomes, checkReports, hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, outcomeText, requireCheckout, reviewBranch, reviewFacts, reviewRefusal, workFiles } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
 import { addressedReportPrompt, checkPrompt, clip, commitDraftPrompt, learnEvidence, addressPrompt, parseCommitDraft, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { MonitorStore } from './monitor';
@@ -257,17 +258,18 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   api.get('/projects/:projectId/work/:item/changes', async (req, res) => {
     const p = project(req);
     const item = await work.get(p.id, itemParam(req));
-    if (hasNoBranch(item)) return res.json({ git: { exists: true, uncommitted: [] }, files: [], commits: [], error: NO_BRANCH } satisfies WorkChanges);
+    if (hasNoBranch(item)) return res.json({ git: { exists: true, uncommitted: [] }, files: [], all: [], commits: [], error: NO_BRANCH } satisfies WorkChanges);
     const head = itemHead(item);
     // With the fingerprint: checks' staleness and Commit are about the code as shown. The range is read at the same time.
-    const [{ root, git }, range] = await Promise.all([
+    const [{ root, git }, range, now] = await Promise.all([
       itemCheckout(p, item, { tree: true }),
       Promise.all([itemRoot(p, item), itemBase(p, item)]).then(async ([r, base]) => {
         const mb = r && base ? await mergeBase(r, base, head) : null;
         return mb ? Promise.all([changedFiles(r!, mb, head), commits(r!, mb, head)]) : null;
       }),
+      workFiles(p, item),
     ]);
-    const out: WorkChanges = { git, files: range?.[0] ?? [], commits: range?.[1] ?? [] };
+    const out: WorkChanges = { git, files: range?.[0] ?? [], all: now?.files ?? range?.[0] ?? [], commits: range?.[1] ?? [] };
     if (!root || !git.exists) return res.json({ ...out, error: 'This work’s checkout no longer exists.' });
     if (!git.baseRef) return res.json({ ...out, error: 'There is no base branch to compare with.' });
     if (!range) return res.json({ ...out, error: `This branch and ${git.baseRef} share no history.` });
@@ -281,6 +283,15 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const path = String(req.query.path ?? '');
     if (!path || path.length > 4096) throw badRequest('path is required');
     if (hasNoBranch(item)) throw conflict(NO_BRANCH);
+    if (req.query.all === '1') {
+      // The file's whole change now (WorkChanges.all): what notes are written on.
+      const w = await workFiles(p, item);
+      const file = w?.files.find((f) => f.path === path);
+      if (!w || !file) return res.json({ diff: '', truncated: false });
+      if (file.status !== 'untracked') return res.json(await diffFile(w.root, w.mb, w.current === 'worktree' ? undefined : w.current, path));
+      const r = await changeFileLines(w, path, 'RIGHT');
+      return res.json('error' in r ? { diff: '', truncated: false, error: r.error } : { diff: addedDiff(r.lines), truncated: false });
+    }
     const [root, base] = await Promise.all([itemRoot(p, item), itemBase(p, item)]);
     if (!root) throw conflict('This work’s checkout no longer exists.');
     if (req.query.uncommitted === '1') {
@@ -463,32 +474,100 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   // ---------------------------------------------------------------- findings and the improvement loop
 
   /** A finding: from a check (Found issues), or the person's own review note. The person sets its status. */
+  /** A changed file's lines as the change has it now: to show more of it, or all of it, and write notes there. */
+  api.get('/projects/:projectId/work/:item/file', async (req, res) => {
+    const p = project(req);
+    const item = await work.get(p.id, itemParam(req));
+    const path = String(req.query.path ?? '');
+    if (!path || path.length > 4096) throw badRequest('path is required');
+    const w = await workFiles(p, item);
+    if (!w) throw conflict('This work has no change to read.');
+    const r = await changeFileLines(w, path, 'RIGHT');
+    if ('error' in r) throw new HttpError(r.status, r.error);
+    res.json(r);
+  });
+
   api.post('/projects/:projectId/work/:item/findings', async (req, res) => {
     const p = project(req);
     const input = body(
-      z.object({ text: z.string().trim().min(1, 'Describe the finding').max(20_000), source: z.enum(['check', 'human-review']), checkId: z.string().max(40).optional(), fixKey: z.string().max(40).optional(), file: z.string().max(4096).optional() }).strict(),
+      z
+        .object({
+          text: z.string().trim().min(1, 'Describe the finding').max(20_000),
+          source: z.enum(['check', 'human-review']),
+          checkId: z.string().max(40).optional(),
+          fixKey: z.string().max(40).optional(),
+          file: z.string().max(4096).optional(),
+          // The person's note on lines: where, and the lines as the page showed them. The quote is read here.
+          lines: z.object({ side: z.enum(['LEFT', 'RIGHT']), line: z.number().int().min(1), startLine: z.number().int().min(1).optional(), seen: z.array(z.string().max(100_000)).max(MAX_RANGE) }).strict().optional(),
+        })
+        .strict(),
       req,
     );
     if (input.fixKey && !input.checkId) throw badRequest('A fix belongs to a check');
+    const lines = input.lines ? await noteLines(p, await work.get(p.id, itemParam(req)), input.source, input.file, input.lines) : undefined;
     res.json(
       await work.update(p.id, itemParam(req), (i) => {
         if (input.checkId && !i.checks.some((c) => c.id === input.checkId)) throw badRequest('No such check');
         // A check's fix is recorded once, however many times it is made a ticket of or improved from.
         if (input.fixKey && i.findings.some((f) => f.checkId === input.checkId && f.fixKey === input.fixKey)) return;
-        i.findings.push({ id: randomUUID().slice(0, 8), createdAt: new Date().toISOString(), text: input.text, source: input.source, ...(input.checkId ? { checkId: input.checkId } : {}), ...(input.fixKey ? { fixKey: input.fixKey } : {}), ...(input.file ? { file: input.file } : {}), status: 'open' });
+        i.findings.push({ id: randomUUID().slice(0, 8), createdAt: new Date().toISOString(), text: input.text, source: input.source, ...(input.checkId ? { checkId: input.checkId } : {}), ...(input.fixKey ? { fixKey: input.fixKey } : {}), ...(input.file ? { file: input.file } : {}), ...(lines ? { lines } : {}), status: 'open' });
       }),
     );
   });
 
+  /**
+   * Where a note on lines is, with its quote read from the file now (never taken from the page): the file must
+   * be part of the change, the side one it has, the range inside it, and the lines what the page showed.
+   */
+  async function noteLines(p: Project, item: WorkItem, source: string, file: string | undefined, at: { side: 'LEFT' | 'RIGHT'; line: number; startLine?: number; seen: string[] }) {
+    if (source !== 'human-review') throw badRequest('Only your own notes go on lines');
+    if (!file) throw badRequest('A note on lines needs its file');
+    const start = at.startLine ?? at.line;
+    if (start > at.line) throw badRequest('The range starts after it ends');
+    if (at.line - start + 1 > MAX_RANGE) throw badRequest(`A note can cover at most ${MAX_RANGE} lines`);
+    if (at.seen.length !== at.line - start + 1) throw badRequest('Send the lines the page showed, one per line of the range');
+    const w = await workFiles(p, item);
+    if (!w) throw conflict('This work has no change to write notes on.');
+    const r = await changeFileLines(w, file, at.side);
+    if ('error' in r) throw new HttpError(r.status === 404 ? 400 : r.status, r.error);
+    if (at.line > r.lines.length) throw badRequest(`The file has ${r.lines.length} lines`);
+    if (r.lines.slice(start - 1, at.line).some((l, k) => l !== at.seen[k])) throw conflict('The file changed since the page read it. Look at it again, then write the note.');
+    return { side: at.side, line: at.line, ...(start < at.line ? { startLine: start } : {}), quote: quoteOf(r.lines, start, at.line) };
+  }
+
   api.patch('/projects/:projectId/work/:item/findings/:finding', async (req, res) => {
     const p = project(req);
-    const { status } = body(z.object({ status: z.enum(['open', 'addressed', 'not-fixing']) }).strict(), req);
+    const input = body(
+      z
+        .object({ status: z.enum(['open', 'addressed', 'not-fixing']).optional(), text: z.string().trim().min(1, 'Write the note').max(20_000).optional() })
+        .strict()
+        .refine((x) => x.status !== undefined || x.text !== undefined, 'Nothing to change'),
+      req,
+    );
     const fid = String(req.params.finding);
     res.json(
       await work.update(p.id, itemParam(req), (i) => {
         const f = i.findings.find((x) => x.id === fid);
         if (!f) throw badRequest('No such finding');
-        f.status = status;
+        // Only the person's own words are theirs to edit; where a note is stays as written (it quotes those lines).
+        if (input.text !== undefined && f.source !== 'human-review') throw badRequest('Only your own notes can be edited');
+        if (input.status) f.status = input.status;
+        if (input.text !== undefined) f.text = input.text;
+      }),
+    );
+  });
+
+  /** Removes a note of the person's that nothing was done with yet; one sent to a session or investigated stays, to mark not fixing. */
+  api.delete('/projects/:projectId/work/:item/findings/:finding', async (req, res) => {
+    const p = project(req);
+    const fid = String(req.params.finding);
+    res.json(
+      await work.update(p.id, itemParam(req), (i) => {
+        const f = i.findings.find((x) => x.id === fid);
+        if (!f) throw badRequest('No such finding');
+        if (f.source !== 'human-review') throw badRequest('Only your own notes can be removed');
+        if (f.sent?.length || f.observationId) throw conflict('It was sent to a session or investigated, so it stays: mark it not fixing instead.');
+        i.findings = i.findings.filter((x) => x.id !== fid);
       }),
     );
   });
@@ -929,12 +1008,12 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const root = await itemRoot(p, item);
     if (!root) throw conflict('This work’s checkout no longer exists.');
     const branch = item.pr.branch;
-    const before = await branchVsOrigin(root, branch);
+    const before = await branchVsOrigin(root, branch, item.pr.base);
     if (before?.ahead === 0) return refuse(res, 'nothing', `Nothing to push: origin already has every commit on ${branch}.`);
     if (before && before.behind > 0) return refuse(res, 'behind', BEHIND);
     const r = await github.pushBranch(root, branch);
     if (!r.ok) return refuse(res, 'push', `git push was refused: ${r.stderr.trim().slice(-600)}${/non-fast-forward|fetch first|\[rejected\]/i.test(r.stderr) ? `\n\n${BEHIND}` : ''}`);
-    res.json({ ok: true, unpushed: (await branchVsOrigin(root, branch))?.ahead ?? null });
+    res.json({ ok: true, unpushed: (await branchVsOrigin(root, branch, item.pr.base))?.ahead ?? null });
   });
 
   /** Mark a draft ready for review, so it can be reviewed and merged. Read back from GitHub. */

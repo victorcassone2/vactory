@@ -8,10 +8,12 @@
 import { LoaderCircle, Plus, RotateCw, TriangleAlert } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fixMessage, type ChosenFix } from '../../../shared/fixes';
+import { placeLabel } from '../../../shared/prReview';
 import { checkIsStale, checkOutcome, latestChecks, workSessionOf, type Check, type CheckReport, type Finding, type Fix, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
-import { addFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, presentStatus, resolveFix, runCheck, sendFixes, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { addFinding, deleteFinding, editFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, presentStatus, resolveFix, runCheck, sendFixes, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { CommentEditor } from '../CommentEditor';
 import { IndexMore } from '../IndexPage';
 import { Markdown } from '../Markdown';
 import { CreatedTickets } from '../NewTicket';
@@ -30,27 +32,53 @@ export const severityTone = (severity: string) => (/blocker|critical|major|high|
 
 /** What can be ticked: a check's fix, or one of the person's notes (a finding). */
 const fixId = (checkId: string, key: string) => `fix:${checkId}:${key}`;
-const noteId = (findingId: string) => `note:${findingId}`;
+export const noteId = (findingId: string) => `note:${findingId}`;
 
 /** What is ticked and commented on, kept while the tab is open. */
-interface Choice {
+export interface Choice {
   chosen: string[];
   comments: Record<string, string>;
   toggle: (id: string, on: boolean) => void;
   comment: (id: string, text: string) => void;
+  clear: () => void;
+  /** After sending: nothing ticked, no comments left. */
+  reset: () => void;
   /** Ticking is for work in Review; elsewhere the tab only shows. */
   editable: boolean;
 }
 
-type Picked = { id: string; fix: ChosenFix; ref: { checkId: string; key: string } | { findingId: string } };
+export function useChoice(editable: boolean): Choice {
+  const [chosen, setChosen] = useState<string[]>([]);
+  const [comments, setComments] = useState<Record<string, string>>({});
+  return {
+    chosen,
+    comments,
+    editable,
+    toggle: (id, on) => setChosen((c) => (on ? [...c.filter((x) => x !== id), id] : c.filter((x) => x !== id))),
+    comment: (id, text) => setComments((c) => ({ ...c, [id]: text })),
+    clear: () => setChosen([]),
+    reset: () => (setChosen([]), setComments({})),
+  };
+}
+
+export type Picked = { id: string; fix: ChosenFix; ref: { checkId: string; key: string } | { findingId: string } };
+
+/** A note as it goes in the message, from either tab (N3): whose it is, where, and on lines, the lines as they were. */
+export function notePick(item: WorkItemListed, n: Finding, comment?: string): Picked {
+  const check = n.checkId ? item.checks.find((c) => c.id === n.checkId) : undefined;
+  const l = n.lines;
+  const lines = l ? { line: l.line, ...(l.startLine ? { startLine: l.startLine } : {}), ...(l.side === 'LEFT' ? { old: true as const } : {}), quote: l.quote } : {};
+  return { id: noteId(n.id), ref: { findingId: n.id }, fix: { from: check ? `/${check.skill}` : 'my review note', problem: n.text, path: n.file, ...lines, comment } };
+}
+
+/** Where a note is: "src/a.ts:10–12", "src/a.ts:4 (old)", a file, or none. */
+export const notePlaceLabel = (n: Finding) => (n.file ? placeLabel({ path: n.file, ...(n.lines ? { line: n.lines.line, side: n.lines.side, startLine: n.lines.startLine } : {}) }) : undefined);
 
 /** `reports`: the checks' reports as the work's page read them (its steps count from the same ones). */
 export function ReviewChecks({ item, changes, reports }: { item: WorkItemListed; changes: WorkChanges | null; reports: Record<string, CheckReport> }) {
   const projectId = useStore((s) => s.projectId);
   const skills = useStore((s) => s.reviewSkillList);
   const pref = useStore((s) => s.reviewSkills);
-  const [chosen, setChosen] = useState<string[]>([]);
-  const [comments, setComments] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [earlierShown, setEarlierShown] = useState(false);
   useEffect(() => {
@@ -59,13 +87,8 @@ export function ReviewChecks({ item, changes, reports }: { item: WorkItemListed;
 
   const done = item.phase === 'done';
   const editable = item.phase === 'review';
-  const choice: Choice = {
-    chosen,
-    comments,
-    editable,
-    toggle: (id, on) => setChosen((c) => (on ? [...c.filter((x) => x !== id), id] : c.filter((x) => x !== id))),
-    comment: (id, text) => setComments((c) => ({ ...c, [id]: text })),
-  };
+  const choice = useChoice(editable);
+  const { chosen, comments } = choice;
   const latest = useMemo(() => latestChecks(item.checks), [item.checks]);
   const earlier = useMemo(() => [...item.checks].filter((c) => !latest.includes(c)).sort((a, b) => b.startedAt.localeCompare(a.startedAt)), [item.checks, latest]);
   const notes = item.findings.filter((f) => !f.fixKey);
@@ -84,11 +107,7 @@ export function ReviewChecks({ item, changes, reports }: { item: WorkItemListed;
         const id = fixId(c.id, f.key);
         if (chosen.includes(id) && !c.resolved?.some((r) => r.key === f.key)) out.push({ id, ref: { checkId: c.id, key: f.key }, fix: { from: `/${c.skill}`, problem: f.problem, fix: f.fix, severity: f.severity, path: f.path, line: f.line, comment: comments[id] } });
       }
-    for (const n of notes) {
-      const id = noteId(n.id);
-      const check = n.checkId ? item.checks.find((c) => c.id === n.checkId) : undefined;
-      if (chosen.includes(id) && n.status === 'open') out.push({ id, ref: { findingId: n.id }, fix: { from: check ? `/${check.skill}` : 'my review note', problem: n.text, path: n.file, comment: comments[id] } });
-    }
+    for (const n of notes) if (chosen.includes(noteId(n.id)) && n.status === 'open') out.push(notePick(item, n, comments[noteId(n.id)]));
     return out;
   }, [latest, earlier, reports, notes, chosen, comments, item.checks]);
 
@@ -125,7 +144,7 @@ export function ReviewChecks({ item, changes, reports }: { item: WorkItemListed;
       ) : null}
       <YourNotes item={item} notes={notes} changes={changes} choice={choice} />
       {editable ? (
-        <SelectionBar count={picked.length} noun={['chosen to fix', 'chosen to fix']} onClear={() => setChosen([])}>
+        <SelectionBar count={picked.length} noun={['chosen to fix', 'chosen to fix']} onClear={choice.clear}>
           <button className="primary tiny" onClick={() => setSending(true)}>
             Send to {workSessionOf(item) ? 'work session' : 'a new session'}…
           </button>
@@ -137,8 +156,7 @@ export function ReviewChecks({ item, changes, reports }: { item: WorkItemListed;
           picked={picked}
           onClose={() => setSending(false)}
           onSent={() => {
-            setChosen([]);
-            setComments({});
+            choice.reset();
             setSending(false);
           }}
         />
@@ -346,7 +364,7 @@ function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; not
   const [file, setFile] = useState('');
   const [busy, setBusy] = useState(false);
   const done = item.phase === 'done';
-  const files = changes?.files.map((f) => f.path) ?? [];
+  const files = changes?.all.map((f) => f.path) ?? [];
   const open = notes.filter((f) => f.status === 'open').length;
 
   async function save() {
@@ -410,18 +428,23 @@ function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; not
 
 const STATUS_WORD: Record<Finding['status'], string> = { open: 'Open', addressed: 'Addressed', 'not-fixing': 'Not fixing' };
 
-function NoteRow({ item, finding, choice }: { item: WorkItemListed; finding: Finding; choice: Choice }) {
+/** One note in a list: Checks' "Your notes", or Changes' (`onShow`: go to it in its file). */
+export function NoteRow({ item, finding, choice, onShow }: { item: WorkItemListed; finding: Finding; choice: Choice; onShow?: () => void }) {
   const id = noteId(finding.id);
   const ticked = choice.chosen.includes(id);
   const check = finding.checkId ? item.checks.find((c) => c.id === finding.checkId) : undefined;
   const open = finding.status === 'open';
   const comment = choice.comments[id] ?? '';
+  const [editing, setEditing] = useState(false);
   const actions = useFindingActions(item, async () => finding, finding.text);
   const status = (to: Finding['status']) => () => {
     if (to !== 'open') choice.toggle(id, false);
     void setFindingStatus(item.id, finding.id, to).catch((err: Error) => toast(err.message, 'error'));
   };
+  const own = finding.source === 'human-review' && item.phase !== 'done';
+  const removable = own && !finding.sent?.length && !finding.observationId;
   const menu: MenuItem[] = [
+    ...(own ? [{ label: 'Edit', run: () => setEditing(true) }] : []),
     ...(item.phase !== 'done'
       ? open
         ? [
@@ -431,7 +454,17 @@ function NoteRow({ item, finding, choice }: { item: WorkItemListed; finding: Fin
         : [{ label: 'Reopen', run: status('open') }]
       : []),
     ...actions.items(finding),
+    ...(removable ? [{ label: 'Delete', hint: 'Nothing was done with it yet', separated: true, run: () => (choice.toggle(id, false), void deleteFinding(item.id, finding.id).catch((err: Error) => toast(err.message, 'error'))) }] : []),
   ];
+  const where = notePlaceLabel(finding);
+  if (editing)
+    return (
+      <div className="fix-row">
+        <div className="fix-row-body">
+          <CommentEditor initial={finding.text} place={`Edit · ${where ?? 'your note'}`} placeholder="What should change, and why?" saveLabel="Save" onCancel={() => setEditing(false)} onSave={async (text) => (await editFinding(item.id, finding.id, text), setEditing(false))} />
+        </div>
+      </div>
+    );
   return (
     <div className={`fix-row ${ticked ? 'chosen' : ''} ${open ? '' : 'resolved'}`}>
       {choice.editable && open ? <input type="checkbox" className="fix-check" checked={ticked} onChange={(e) => choice.toggle(id, e.target.checked)} aria-label={`Fix: ${finding.text.slice(0, 80)}`} /> : null}
@@ -442,10 +475,16 @@ function NoteRow({ item, finding, choice }: { item: WorkItemListed; finding: Fin
         </span>
         <span className="fix-row-meta small">
           {check ? `From /${check.skill}` : 'Your note'}
-          {finding.file ? (
+          {where ? (
             <>
               {' · '}
-              <code>{finding.file}</code>
+              {onShow ? (
+                <button className="link" onClick={onShow} title="Show it in its file">
+                  <code>{where}</code>
+                </button>
+              ) : (
+                <code>{where}</code>
+              )}
             </>
           ) : (
             ' · no particular file'
@@ -453,6 +492,7 @@ function NoteRow({ item, finding, choice }: { item: WorkItemListed; finding: Fin
           <SentLabel sent={finding.sent} />
           <CreatedTickets match={(s) => s.kind === 'finding' && s.workItemId === item.id && s.findingId === finding.id} />
         </span>
+        {finding.lines?.quote.length ? <code className="note-quote small">{finding.lines.quote[0].trim() || ' '}{finding.lines.quote.length > 1 ? ' …' : ''}</code> : null}
         {choice.editable && ticked ? <input className="field fix-comment" value={comment} onChange={(e) => choice.comment(id, e.target.value)} placeholder="Comment for Claude, sent with this note (optional)" aria-label="Your comment" /> : null}
       </div>
       <div className="fix-row-tools">{actions.busy ? <LoaderCircle size={13} className="spin" /> : <MenuButton icon label="More for this note" items={menu} />}</div>
@@ -467,10 +507,10 @@ function NoteRow({ item, finding, choice }: { item: WorkItemListed; finding: Fin
  * edit. What they see is what the session gets; Reset makes it again from the choice. Where it goes: the work
  * session, resumed, or a new follow-up session in the checkout (always, when the work has none).
  */
-function SendSheet({ item, picked, onClose, onSent }: { item: WorkItemListed; picked: Picked[]; onClose: () => void; onSent: () => void }) {
+export function SendSheet({ item, picked, onClose, onSent, prefer = 'work' }: { item: WorkItemListed; picked: Picked[]; onClose: () => void; onSent: () => void; prefer?: 'work' | 'new' }) {
   const made = useMemo(() => fixMessage({ item, notes: '', chosen: picked.map((p) => p.fix) }), [item, picked]);
   const [text, setText] = useState(made);
-  const [newSession, setNewSession] = useState(false);
+  const [newSession, setNewSession] = useState(prefer === 'new');
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const work = workSessionOf(item);

@@ -793,7 +793,17 @@ body.resizing .column {
   display: flex;
   flex-direction: column;
 }
+/* The feed (messages, message box) keeps its full width and moves toward the window's middle as far as the
+   session leaves room: on a wide window it stays put while the columns beside it change width, and where the
+   room is short it is centred in the session as before. SessionView sets --to-middle, how far the window's
+   middle is from the session's; the padding on one side grows by twice that, up to the room the full feed
+   leaves. In padding (and in the slash menu's left and right) 100% is the session's width. */
 .session {
+  --feed: 760px;
+  --feed-pad: 35px;
+  --feed-room: max(0px, 100% - 2 * var(--feed-pad) - var(--feed));
+  --feed-left: calc(var(--feed-pad) + clamp(0px, 2 * var(--to-middle, 0px), var(--feed-room)));
+  --feed-right: calc(var(--feed-pad) + clamp(0px, -2 * var(--to-middle, 0px), var(--feed-room)));
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -803,7 +813,7 @@ body.resizing .column {
 .thread {
   flex: 1;
   overflow: auto;
-  padding: 19px 35px 25px;
+  padding: 19px var(--feed-right) 25px var(--feed-left);
   scrollbar-width: thin;
 }
 .to-latest {
@@ -826,7 +836,7 @@ body.resizing .column {
   color: var(--ink);
 }
 .thread > div {
-  max-width: 760px;
+  max-width: var(--feed);
   margin-left: auto;
   margin-right: auto;
 }
@@ -1189,12 +1199,12 @@ pre.raw {
 
 /* composer */
 .compose {
-  padding: 12px 35px 17px;
+  padding: 12px var(--feed-right) 17px var(--feed-left);
   background: var(--paper);
   position: relative;
 }
 .compose > * {
-  max-width: 760px;
+  max-width: var(--feed);
   margin-left: auto;
   margin-right: auto;
 }
@@ -1386,9 +1396,9 @@ pre.raw {
 .slash-menu {
   position: absolute;
   bottom: calc(100% - 8px);
-  left: 35px;
-  right: 35px;
-  max-width: 760px;
+  left: var(--feed-left);
+  right: var(--feed-right);
+  max-width: var(--feed);
   margin: 0 auto;
   padding: 5px;
   list-style: none;
@@ -3607,10 +3617,8 @@ button.ov-pill:hover {
     position: static;
     max-height: 420px;
   }
-  .thread,
-  .compose {
-    padding-left: 23px;
-    padding-right: 23px;
+  .session {
+    --feed-pad: 23px;
   }
   .panel {
     padding: 12px 14px;
@@ -5516,6 +5524,25 @@ textarea.field.mono {
   font: 13px/1.5 var(--font);
   background: var(--paper);
 }
+/* Your notes on the code (Review › Changes, docs/plans/your-review.md): a note's first quoted line, and why a
+   note is not under its line (its lines changed, or are outside the changes). */
+.note-quote {
+  display: block;
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.change-note-why {
+  margin: 8px 0 2px;
+  color: var(--muted);
+}
+.change-file > .change-note,
+.change-file > .draft-editor {
+  margin: 6px 0;
+}
 .dl-below > * + * {
   margin-top: 6px;
 }
@@ -6128,7 +6155,7 @@ button.index-chip {
 .work-page .review-meta {
   margin-bottom: 18px;
 }
-.steps {
+.review-steps {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
@@ -6740,6 +6767,22 @@ dl.kv dd {
 .popover-text {
   max-width: 280px;
   margin: 6px 4px;
+}
+/* Open PRs: where the review stands against GitHub's latest commit, under the title (ReviewCommitStatus). */
+.review-commit.review-commit-top {
+  margin: 10px 0 0;
+}
+.review-behind {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+.review-behind > span {
+  flex: 1;
+}
+.review-behind > button {
+  flex: none;
 }
 .review-commit {
   display: flex;

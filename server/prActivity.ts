@@ -167,14 +167,25 @@ export class PrActivityCache {
 }
 
 /**
- * The branch against origin's copy of it, as this repository last saw origin: commits origin does not
- * have (ahead) and the reverse (behind). Measured by name, never by what is checked out, so it holds
- * for work in the project's folder on another branch (K5). Null when origin has no such branch.
+ * The branch against origin's copy of it, as this repository last saw origin: the commits a push would add
+ * to the pull request (ahead) and the commits origin's branch has that this one lacks (behind). Commits
+ * origin's copy of the pull request's `base` has are not counted as ahead: merging the base in brings them,
+ * and GitHub has them already. `baseMerged`: the branch here already contains origin's base, so a conflict
+ * GitHub reports on the pushed branch is resolved here; null when origin's base is not known here. `originHead`:
+ * the commit origin's branch is at, as this repository last saw it. Measured by name, never by what is checked
+ * out, so it holds for work in the project's folder on another branch (K5). Null when origin has no such branch.
  */
-export async function branchVsOrigin(root: string, branch: string): Promise<{ ahead: number; behind: number } | null> {
+export async function branchVsOrigin(root: string, branch: string, base: string): Promise<{ ahead: number; behind: number; baseMerged: boolean | null; originHead: string } | null> {
   const b = safeRef(branch);
   if (!(await refExists(root, `refs/remotes/origin/${b}`).catch(() => false))) return null;
-  const r = await git(root, ['rev-list', '--left-right', '--count', `refs/heads/${b}...refs/remotes/origin/${b}`]);
-  const [ahead, behind] = r.stdout.trim().split(/\s+/).map(Number);
-  return r.ok && Number.isFinite(ahead) && Number.isFinite(behind) ? { ahead, behind } : null;
+  const originBase = `refs/remotes/origin/${safeRef(base)}`;
+  const hasBase = await refExists(root, originBase).catch(() => false);
+  const count = (...refs: string[]) => git(root, ['rev-list', '--count', ...refs]).then((r) => (r.ok ? Number(r.stdout.trim()) : NaN));
+  const [ahead, behind, baseMerged, head] = await Promise.all([
+    count(`refs/heads/${b}`, `^refs/remotes/origin/${b}`, ...(hasBase ? [`^${originBase}`] : [])),
+    count(`refs/remotes/origin/${b}`, `^refs/heads/${b}`),
+    hasBase ? git(root, ['merge-base', '--is-ancestor', originBase, `refs/heads/${b}`]).then((r) => r.ok) : null,
+    git(root, ['rev-parse', `refs/remotes/origin/${b}`]),
+  ]);
+  return Number.isFinite(ahead) && Number.isFinite(behind) && head.ok ? { ahead, behind, baseMerged, originHead: head.stdout.trim() } : null;
 }
