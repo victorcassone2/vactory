@@ -2,13 +2,16 @@
  * How a check stands, the same on both check screens (Review's, and an open pull request's): at work and
  * on what, waiting for the person, finished, or stopped before it finished, with a way to go on from there.
  */
-import { useEffect, useState } from 'react';
+import { Check as CheckIcon, Clock, LoaderCircle, Pause, Play, RotateCw, SquareArrowOutUpRight, X } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { CheckRun } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { describeToolInProgress, leadParagraph, relativeTime } from '../../lib/format';
-import { openSessionTab, toast, useStore } from '../../lib/store';
+import { openSessionTab, sessionHref, toast, useStore } from '../../lib/store';
 import { Markdown } from '../Markdown';
+import { MenuButton, Sheet } from '../Sheet';
+import { SkillChooser, type ChoosableSkill } from '../SkillChooser';
 import type { StatusTone } from '../StatusDot';
 
 const STATE: Record<CheckRun['state'], { label: string; tone: StatusTone }> = {
@@ -142,5 +145,153 @@ export function ReportText({ text }: { text: string }) {
         </button>
       ) : null}
     </div>
+  );
+}
+
+// ------------------------------------------------------------------ a check, as a card (design-pass.md)
+
+/** The check's state as an icon whose colour and shape agree with its words. */
+function CheckIconOf({ run, quiet }: { run?: CheckRun; quiet: boolean }) {
+  const state = run?.state;
+  const [Icon, tone, spin] =
+    state === 'finished'
+      ? [CheckIcon, 'green', false]
+      : state === 'running' || state === 'background'
+        ? quiet
+          ? [Clock, 'amber', false]
+          : [LoaderCircle, 'blue', true]
+        : state === 'waiting'
+          ? [null, 'amber', false]
+          : state === 'interrupted'
+            ? [Pause, 'amber', false]
+            : state === 'error'
+              ? [X, 'red', false]
+              : [null, '', false];
+  return (
+    <span className={`check-icon ${tone}`} aria-hidden>
+      {Icon ? <Icon size={11} strokeWidth={2.6} className={spin ? 'spin' : ''} /> : state === 'waiting' ? '?' : null}
+    </span>
+  );
+}
+
+const QUIET = 10 * 60_000;
+
+/**
+ * One check: its state, whether its code changed since (`staleText`), the way to run it again and to open its
+ * session; then where it stands if it has not finished, Claude's report, and what it proposes (`children`).
+ * The same on Review and on someone else's pull request.
+ */
+export function CheckCard({ skill, sessionId, startedAt, run, excerpt, finished, stale, staleText, meta, again, children }: { skill: string; sessionId: string; startedAt: string; run?: CheckRun; excerpt?: string; finished: boolean; stale: boolean; staleText: string; meta?: ReactNode; again?: () => Promise<void>; children?: ReactNode }) {
+  useClock();
+  const href = useStore((s) => sessionHref(s, sessionId));
+  const [busy, setBusy] = useState(false);
+  const label = checkRunLabel(run).label;
+  const at = run?.at ? Date.parse(run.at) : 0;
+  const quiet = !!run && (run.state === 'running' || run.state === 'background') && at > 0 && Date.now() - at > QUIET;
+  const stopped = run?.state === 'interrupted' || run?.state === 'error';
+  const runAgain = async () => {
+    if (!again) return;
+    setBusy(true);
+    try {
+      await again();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="check-card" aria-label={`/${skill}`}>
+      <div className="check-card-head">
+        <CheckIconOf run={run} quiet={quiet} />
+        <b className="check-card-name">{skill}</b>
+        <span className="check-card-state">
+          {finished ? `Finished ${relativeTime(at || Date.parse(startedAt)).toLowerCase()}` : `${label ? `${label} · started` : 'Started'} ${relativeTime(Date.parse(startedAt)).toLowerCase()}`}
+          {meta}
+        </span>
+        {stale ? (
+          <span className="pill amber" title={staleText}>
+            Out of date
+          </span>
+        ) : null}
+        <span className="spacer" />
+        {again && (finished || stale) && !stopped ? (
+          <button className={stale ? 'secondary bordered tiny' : 'link'} disabled={busy} onClick={() => void runAgain()} title="Start the skill again as a new check">
+            {busy ? <LoaderCircle size={12} className="spin" /> : <RotateCw size={12} />} Run again
+          </button>
+        ) : null}
+        <a className="icon-button" href={href} target="_blank" rel="noopener" title="Open its session" aria-label={`Open the session of /${skill}`}>
+          <SquareArrowOutUpRight size={13} />
+        </a>
+      </div>
+      {run && !finished ? <CheckRunDetail run={run} excerpt={excerpt} sessionId={sessionId} stale={stale} again={again} /> : null}
+      {!run ? (
+        <p className="check-card-body small">
+          <LoaderCircle size={11} className="spin" /> Reading its session…
+        </p>
+      ) : null}
+      {finished && excerpt ? (
+        <div className="check-card-report">
+          <span className="check-card-claude" title="What Claude reported in the check's session. Not verified by Vactory.">
+            Claude’s report
+          </span>
+          <ReportText text={excerpt} />
+        </div>
+      ) : null}
+      {children}
+    </section>
+  );
+}
+
+/**
+ * Run a check (V3): a session starts only from a choice in this menu. It lists the skills chosen for checks
+ * (or, until the person chooses, the suggested ones) with when each last ran here; its last item chooses them.
+ */
+export function RunCheckMenu({ skills, pref, suggest, lastRun, onChoose, run, primary = false }: { skills: ChoosableSkill[]; pref: string[] | null; suggest: (s: ChoosableSkill) => boolean; lastRun: (skill: string) => string | undefined; onChoose: (names: string[]) => Promise<void>; run: (skill: string) => Promise<void>; primary?: boolean }) {
+  const [choosing, setChoosing] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const chosen = pref ? skills.filter((s) => pref.includes(s.name)) : skills.filter(suggest);
+  async function start(skill: string) {
+    setBusy(skill);
+    try {
+      await run(skill);
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  }
+  return (
+    <>
+      <MenuButton
+        className={primary ? 'primary tiny' : 'secondary bordered tiny'}
+        label={
+          <>
+            {busy ? <LoaderCircle size={12} className="spin" /> : <Play size={11} />} Run a check
+          </>
+        }
+        items={[
+          ...chosen.map((s) => {
+            const last = lastRun(s.name);
+            return { label: s.name, hint: last ? `Ran ${last}` : s.description || 'Not run here yet', disabled: !!busy, run: () => void start(s.name) };
+          }),
+          { label: chosen.length ? 'Choose which skills appear…' : 'Choose the skills for checks…', run: () => setChoosing(true), separated: chosen.length > 0 },
+        ]}
+      />
+      {choosing ? (
+        <Sheet
+          title="Skills in Run a check"
+          subtitle="The skills that verify or review a change. Each runs in its own Claude Code session when you choose it."
+          onClose={() => setChoosing(false)}
+          actions={
+            <button className="primary" onClick={() => setChoosing(false)}>
+              Done
+            </button>
+          }
+        >
+          <SkillChooser skills={skills} chosen={chosen.map((s) => s.name)} onChange={onChoose} />
+        </Sheet>
+      ) : null}
+    </>
   );
 }

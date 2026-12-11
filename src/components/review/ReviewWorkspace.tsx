@@ -1,23 +1,26 @@
 /**
  * Review: the third phase of the work. The work is done; it gets its final checks before a pull
- * request. The index page lists it, in review or waiting for someone. Opened, the main column is the
- * change itself (as git shows it) and the panel holds what the person does with it.
+ * request. The index page lists it with its next step (shared/work.ts reviewNextStep). Opened, it is one
+ * column (design-pass.md D3): a header with its actions, then three steps, each saying where it stands:
+ * Changes (commit them), Checks (what they found, and what to fix), Pull request.
  */
-import { ClipboardCheck, GitBranch, GitCommitHorizontal, LoaderCircle, RefreshCw } from 'lucide-react';
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { inReview, PHASE_LABEL, type WorkChanges, type WorkItemListed } from '../../../shared/work';
+import { Check as CheckIcon, ClipboardCheck, GitCommitHorizontal, LoaderCircle, RefreshCw } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { checkIsStale, checkOutcome, inReview, latestChecks, reviewNextStep, type CheckReport, type NextStep, type ReviewStatus, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { api } from '../../lib/api';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
-import { checkCounts, openFindings } from '../../lib/overview';
 import { loadWork, openInPrs, showList, toast, useStore } from '../../lib/store';
+import { useReviewStatus } from '../../lib/useReviewStatus';
 import { LETTER, LoadedDiff } from '../DiffView';
 import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
+import { MonitorCard } from '../monitor/MonitorCard';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
-import { EvidenceLabel } from '../viz/Evidence';
+import { useCheckReports } from './CheckRun';
+import { PullRequestCard } from './PullRequestCard';
 import { ReviewChecks } from './ReviewChecks';
-import { ReviewPanel } from './ReviewPanel';
+import { BackToReview, DoneBanner, MoreMenu, SessionsButton } from './ReviewPanel';
 import { UncommittedFiles } from './UncommittedFiles';
 import { WaitingCard } from './WaitingCard';
 
@@ -27,6 +30,12 @@ export function useWorkChanges(item: WorkItemListed | undefined) {
   const turns = useStore((s) => (item ? item.sessions.map((x) => s.statuses[x.sessionId]?.turnEndedAt ?? '').join('|') : ''));
   const [changes, setChanges] = useState<WorkChanges | null>(null);
   const [n, setN] = useState(0);
+  // A commit or an edit made outside Vactory (a terminal, an editor) ends no session's turn: coming back to the window reads git again.
+  useEffect(() => {
+    const again = () => document.visibilityState === 'visible' && setN((x) => x + 1);
+    window.addEventListener('focus', again);
+    return () => window.removeEventListener('focus', again);
+  }, []);
   useEffect(() => {
     if (!item || !projectId) return setChanges(null);
     let alive = true;
@@ -57,12 +66,11 @@ export function ReviewWorkspace() {
   const list = useReviewList();
   if (!item) return opening ? <IndexOpening /> : <ReviewIndex list={list} />;
   return (
-    <div className="layout page" style={{ '--inspector-width': '372px' } as CSSProperties}>
+    <div className="layout page inspector-hidden">
       <main className="main">
         <DetailBar list="review" ids={list.shown.map((i) => i.id)} id={item.id} />
         <ReviewMain key={item.id} item={item} changes={changes} reload={reload} />
       </main>
-      <ReviewPanel key={item.id} item={item} changes={changes} reload={reload} />
     </div>
   );
 }
@@ -80,16 +88,14 @@ function useReviewList() {
   return { reviewing, waiting, shown: [...reviewing, ...waiting] };
 }
 
-const COLUMNS = { id: 'Ticket', title: 'Work', branch: 'Branch', checks: 'Checks', findings: 'Findings', time: 'Updated' };
+const COLUMNS = { id: 'Ticket', title: 'Work', next: 'Next step', checks: 'Checks', time: 'Updated' };
 
 function ReviewIndex({ list: { reviewing, waiting } }: { list: ReturnType<typeof useReviewList> }) {
   const loaded = useStore((s) => s.work.loaded);
   const error = useStore((s) => s.work.error);
+  useReviewStatus();
   return (
-    <IndexPage
-      list="review"
-      lead="Final checks on finished work, before its pull request"
-    >
+    <IndexPage list="review" lead="Finished work, before its pull request">
       {error ? <p className="form-error">{error}</p> : null}
       {!loaded ? (
         error ? null : <IndexLoading />
@@ -122,73 +128,81 @@ function ReviewIndex({ list: { reviewing, waiting } }: { list: ReturnType<typeof
   );
 }
 
-/** How far the review has come; for work that waits, what for. */
-function WorkRow({ item }: { item: WorkItemListed }) {
-  const title = item.title || 'Untitled work';
-  const where = item.checkout.kind === 'worktree' ? item.checkout.name : (item.checkout.branch ?? 'project folder');
-  const findings = openFindings(item);
+/** One next step, in its colour, with a spinner while it is under way. */
+export function NextStepText({ step }: { step: NextStep | null }) {
+  if (!step) return <span className="muted">…</span>;
   return (
-    <IndexRow list="review" id={item.id} title={[`${item.ticket ? `${item.ticket.identifier} · ` : ''}${title}`, where, item.waiting?.on].filter(Boolean).join('\n')}>
+    <span className={`next-step ${step.tone ? `ov-${step.tone}` : ''}`}>
+      {step.busy ? <LoaderCircle size={11} className="spin" /> : step.tone && step.tone !== 'green' ? <i className={`status-dot ${step.tone}`} /> : step.tone === 'green' ? <CheckIcon size={12} /> : null}
+      {step.label}
+    </span>
+  );
+}
+
+function WorkRow({ item }: { item: WorkItemListed }) {
+  const status = useStore((s) => s.reviewStatus[item.id]);
+  const title = item.title || 'Untitled work';
+  return (
+    <IndexRow list="review" id={item.id} title={[`${item.ticket ? `${item.ticket.identifier} · ` : ''}${title}`, item.waiting?.on].filter(Boolean).join('\n')}>
       <span className="c-id">{item.ticket?.identifier}</span>
       <span className="c-title">
         <b>{title}</b>
       </span>
-      <span className="c-branch">
-        <GitBranch size={11} /> <span>{where}</span>
+      <span className="c-next">
+        <NextStepText step={reviewNextStep(item, status)} />
       </span>
-      {item.waiting ? (
-        <span className="c-outcome">{item.waiting.on}</span>
-      ) : (
-        <>
-          <span className="c-checks">
-            <Checks item={item} />
-          </span>
-          <span className="c-findings">{findings ? <span className="ov-amber">{findings} open</span> : null}</span>
-        </>
-      )}
+      <span className="c-checks">{item.waiting ? null : <ChecksSummary item={item} status={status} />}</span>
       <span className="c-time">{relativeTime(Date.parse(item.waiting?.since ?? item.updatedAt))}</span>
     </IndexRow>
   );
 }
 
-function Checks({ item }: { item: WorkItemListed }) {
-  const c = checkCounts(item);
-  if (!item.checks.length) return <>None yet</>;
+/** How the item's checks came out, in a few words: how many ran, and whether any is out of date. */
+function ChecksSummary({ item, status }: { item: WorkItemListed; status: ReviewStatus | undefined }) {
+  const latest = latestChecks(item.checks);
+  if (!latest.length) return <span className="muted">None yet</span>;
+  const outcomes = status?.checks ?? [];
+  const passed = outcomes.filter((o) => o.verdict === 'passed').length;
+  const stale = outcomes.some((o) => o.stale);
   return (
     <>
-      {/* The words go when there is no room for them. */}
-      {c.passed ? (
-        <span className="ov-green" title={`${c.passed} passed`}>
-          ✓ {c.passed} <i>passed</i>
-        </span>
-      ) : null}
-      {c.issues ? (
-        <span className="ov-amber" title={`${c.issues} with issues`}>
-          ⚠ {c.issues} <i>with issues</i>
-        </span>
-      ) : null}
-      {c.pending ? (
-        <span title={`${c.pending} without your verdict`}>
-          ○ {c.pending} <i>undecided</i>
-        </span>
-      ) : null}
+      {latest.length} run{passed ? ` · ${passed} passed` : ''}
+      {stale ? <span className="ov-amber"> · out of date</span> : null}
     </>
   );
 }
 
-// ------------------------------------------------------------------ the change itself
+// ------------------------------------------------------------------ one piece of work
+
+type Step = 'changes' | 'checks' | 'pr';
 
 function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
   const projectId = useStore((s) => s.projectId);
-  const [open, setOpen] = useState<string | null>(null);
+  const reports = useCheckReports<CheckReport>(`/projects/${projectId}/work/${item.id}/checks`, item.checks);
+  const [step, setStep] = useState<Step>('changes');
   const [fetching, setFetching] = useState(false);
-  const [tab, setTab] = useState<'changes' | 'checks'>('changes');
   const git = changes?.git;
-  // Work that waits with no code has nothing to check; what it has is kept in view either way.
-  const hasChange = !!changes && (changes.files.length > 0 || changes.git.uncommitted.length > 0);
-  const checkable = !item.waiting || hasChange || item.checks.length > 0 || item.findings.length > 0;
-  const shown = checkable ? tab : 'changes';
   const base = git?.baseRef?.replace(/^origin\//, '');
+  const hasChange = !!changes && (changes.files.length > 0 || changes.git.uncommitted.length > 0);
+  // Work that waits with no code has nothing to check; what it has is kept in view either way.
+  const checkable = !item.waiting || hasChange || item.checks.length > 0 || item.findings.length > 0;
+  const shown: Step = checkable ? step : 'changes';
+  const uncommitted = git && !git.checkedOutInstead ? git.uncommitted.length : 0;
+
+  // The page and its Checks step count from the same reports and the same read of git.
+  const latest = useMemo(() => latestChecks(item.checks), [item.checks]);
+  const outcomes = latest.map((c) => checkOutcome(c, reports[c.id], checkIsStale(c, git)));
+  const status: ReviewStatus | undefined = changes && !changes.error ? { itemId: item.id, uncommitted, ...(git?.ahead !== undefined ? { ahead: git.ahead } : {}), checks: outcomes } : undefined;
+  const next = reviewNextStep(item, status);
+  const ready = next?.tone === 'green' && item.phase === 'review';
+
+  // Opened, it shows the step that needs the person: Changes while there is something to commit, else Checks.
+  const opened = useRef(false);
+  useEffect(() => {
+    if (opened.current || !changes) return;
+    opened.current = true;
+    if (!uncommitted && git?.ahead && item.phase === 'review') setStep(ready ? 'pr' : 'checks');
+  }, [changes]);
 
   async function updateBase() {
     setFetching(true);
@@ -204,73 +218,140 @@ function ReviewMain({ item, changes, reload }: { item: WorkItemListed; changes: 
 
   return (
     <div className="system-scroll">
-      <article className="system-inner review-view">
-        <div className="eyebrow muted ticket-eyebrow">
-          <span>
-            {item.waiting ? 'Waiting for confirmation' : PHASE_LABEL[item.phase]}
-            {item.checkout.kind === 'worktree' ? ` · worktree ${item.checkout.name}` : ' · project folder'}
-          </span>
-          <span className="spacer" />
-          <button className="icon-button" title="Read the change from git again" aria-label="Reload" onClick={reload}>
-            <RefreshCw size={13} />
-          </button>
-        </div>
-        <h1 className="ticket-title">{item.title || 'Untitled work'}</h1>
-        <div className="review-meta">
-          {item.ticket ? <TicketButton ticket={item.ticket} /> : null}
-          <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
-          {git?.branch ? (
-            <span className="review-branches">
-              <code>{git.branch}</code> → <code>{base ?? '?'}</code>
-            </span>
-          ) : null}
-          {git?.exists ? (
-            <span className="small">
-              {git.ahead ?? '?'} commit{git.ahead === 1 ? '' : 's'} ahead
-              {git.behind ? `, ${git.behind} behind` : ''}
-            </span>
-          ) : null}
-          {git?.baseRef?.startsWith('origin/') ? (
-            <button className="link" disabled={fetching} onClick={() => void updateBase()} title={`Fetch ${base} from origin (git fetch origin ${base})`}>
-              {fetching ? 'Updating…' : 'Update base'}
-            </button>
-          ) : null}
-          <EvidenceLabel evidence="observed" source={{ kind: 'git' }} />
-        </div>
-
-        {item.waiting ? <WaitingCard key={item.waiting.since} item={item} /> : null}
-        {item.phase === 'pr' ? (
-          <p className="notice">
-            Its pull request is open. Review comments, Push and the PR sessions are in{' '}
-            <button className="link" onClick={() => openInPrs(item.id)}>
-              PRs
-            </button>
-            .
-          </p>
-        ) : null}
-        {checkable ? (
-          <div className="tabs pr-tabs" role="tablist" aria-label="The work">
-            {(
-              [
-                ['changes', `Changes${changes && !changes.error ? ` (${changes.files.length})` : ''}`],
-                ['checks', `Checks${item.checks.length ? ` (${item.checks.length})` : ''}`],
-              ] as const
-            ).map(([id, label]) => (
-              <button key={id} role="tab" aria-selected={shown === id} className={`tab ${shown === id ? 'active' : ''}`} onClick={() => setTab(id)}>
-                {label}
+      <article className="system-inner review-view work-page">
+        <header className="work-head">
+          <div className="work-head-text">
+            <h1 className="ticket-title">{item.title || 'Untitled work'}</h1>
+            <div className="review-meta">
+              {item.ticket ? <TicketButton ticket={item.ticket} /> : null}
+              <WorkTicketStatus ticket={item.ticket} refresh={item.phase} />
+              {git?.branch ? (
+                <span className="review-branches" title={`${item.checkout.kind === 'worktree' ? `Worktree ${item.checkout.name}` : 'The project’s folder'} · Observed · git`}>
+                  <code>{git.branch}</code> → <code>{base ?? '?'}</code>
+                </span>
+              ) : null}
+              {git?.exists ? (
+                <span className="small">
+                  {git.ahead ? `${git.ahead} commit${git.ahead === 1 ? '' : 's'} ahead` : 'Nothing committed yet'}
+                  {git.behind ? ` · ${git.behind} behind` : ''}
+                </span>
+              ) : null}
+              {git?.baseRef?.startsWith('origin/') && git.behind ? (
+                <button className="link" disabled={fetching} onClick={() => void updateBase()} title={`Fetch ${base} from origin (git fetch origin ${base})`}>
+                  {fetching ? 'Updating…' : 'Update base'}
+                </button>
+              ) : null}
+              <button className="icon-button" title="Read the change from git again" aria-label="Reload" onClick={reload}>
+                <RefreshCw size={12} />
               </button>
-            ))}
+            </div>
+          </div>
+          <div className="work-head-actions">
+            <SessionsButton item={item} />
+            <MoreMenu item={item} />
+            {item.phase === 'review' && !item.waiting && shown !== 'pr' ? (
+              <button className={ready ? 'primary tiny' : 'secondary bordered tiny'} onClick={() => setStep('pr')}>
+                {item.pr?.url && item.pr.state !== 'closed' ? 'Pull request' : 'Create pull request…'}
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        {item.phase === 'done' ? <DoneBanner item={item} /> : null}
+        {item.waiting ? (
+          <>
+            <WaitingCard key={item.waiting.since} item={item} />
+            {hasChange ? (
+              <div className="banner-line">
+                <span>The answer came, and the code is right?</span>
+                <BackToReview item={item} />
+              </div>
+            ) : null}
+          </>
+        ) : null}
+        {item.phase === 'pr' ? (
+          <div className="banner-line" role="status">
+            <span>Its pull request is open. Review comments, Push and Merge are in PRs.</span>
+            <button className="secondary bordered tiny" onClick={() => openInPrs(item.id)}>
+              Open in PRs
+            </button>
           </div>
         ) : null}
-        {shown === 'checks' ? <ReviewChecks item={item} changes={changes} /> : <ChangesTab item={item} changes={changes} reload={reload} open={open} setOpen={setOpen} />}
+
+        {checkable ? (
+          <div className="steps" role="tablist" aria-label="Steps">
+            <StepTab id="changes" shown={shown} pick={setStep} title="Changes" {...changesStep(changes, uncommitted)} />
+            <StepTab id="checks" shown={shown} pick={setStep} title="Checks" {...checksStep(item, outcomes, reports)} />
+            <StepTab id="pr" shown={shown} pick={setStep} title="Pull request" {...prStep(item, uncommitted, git?.ahead, ready)} />
+          </div>
+        ) : null}
+
+        {shown === 'checks' ? (
+          <ReviewChecks item={item} changes={changes} reports={reports} />
+        ) : shown === 'pr' ? (
+          <>
+            <PullRequestCard item={item} changes={changes} reload={reload} onCommit={() => setStep('changes')} />
+            <MonitorCard itemId={item.id} phase={item.phase} />
+          </>
+        ) : (
+          <ChangesTab item={item} changes={changes} reload={reload} />
+        )}
       </article>
     </div>
   );
 }
 
-/** The change as git shows it: uncommitted files, the files changed against the merge-base, and the commits. */
-function ChangesTab({ item, changes, reload, open, setOpen }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void; open: string | null; setOpen: (path: string | null) => void }) {
+type StepState = { mark: ReactNode; tone: '' | 'blue' | 'amber' | 'green' | 'red'; status: string };
+
+function StepTab({ id, shown, pick, title, mark, tone, status }: { id: Step; shown: Step; pick: (s: Step) => void; title: string } & StepState) {
+  return (
+    <button role="tab" aria-selected={shown === id} className={`step ${shown === id ? 'active' : ''}`} onClick={() => pick(id)}>
+      <span className={`step-mark ${tone}`} aria-hidden>
+        {mark}
+      </span>
+      <span className="step-text">
+        <b>{title}</b>
+        <span>{status}</span>
+      </span>
+    </button>
+  );
+}
+
+const done: ReactNode = <CheckIcon size={11} strokeWidth={3} />;
+
+function changesStep(changes: WorkChanges | null, uncommitted: number): StepState {
+  if (!changes) return { mark: <LoaderCircle size={11} className="spin" />, tone: '', status: 'Reading git…' };
+  if (changes.error) return { mark: '!', tone: 'red', status: 'Could not be read' };
+  if (uncommitted) return { mark: uncommitted, tone: 'blue', status: `${uncommitted} file${uncommitted === 1 ? '' : 's'} to commit` };
+  if (changes.files.length) return { mark: done, tone: 'green', status: `All committed · ${changes.files.length} file${changes.files.length === 1 ? '' : 's'}` };
+  return { mark: null, tone: '', status: 'No changes yet' };
+}
+
+function checksStep(item: WorkItemListed, outcomes: ReturnType<typeof checkOutcome>[], reports: Record<string, CheckReport>): StepState {
+  const notes = item.findings.filter((f) => !f.fixKey && f.status === 'open').length;
+  if (!outcomes.length) return notes ? { mark: notes, tone: 'amber', status: `None run yet · ${notes} note${notes === 1 ? '' : 's'} open` } : { mark: null, tone: '', status: 'None run yet' };
+  if (outcomes.some((o) => !reports[o.checkId])) return { mark: <LoaderCircle size={11} className="spin" />, tone: '', status: 'Reading…' };
+  const asking = outcomes.some((o) => o.state === 'waiting');
+  if (asking) return { mark: '?', tone: 'amber', status: 'A check asks you something' };
+  if (outcomes.some((o) => o.state === 'running' || o.state === 'background')) return { mark: <LoaderCircle size={11} className="spin" />, tone: 'blue', status: 'Running' };
+  const open = outcomes.reduce((n, o) => n + (o.fixes?.open ?? 0), 0) + notes;
+  const stale = outcomes.some((o) => o.stale);
+  if (open) return { mark: open, tone: 'amber', status: `${open} to decide${stale ? ' · out of date' : ''}` };
+  if (stale) return { mark: '!', tone: 'amber', status: 'Out of date' };
+  if (outcomes.every((o) => o.verdict === 'passed')) return { mark: done, tone: 'green', status: 'Nothing to fix' };
+  return { mark: '!', tone: 'amber', status: 'See what they reported' };
+}
+
+function prStep(item: WorkItemListed, uncommitted: number, ahead: number | undefined, ready: boolean): StepState {
+  if (item.pr?.url && item.pr.state !== 'closed') return { mark: done, tone: 'green', status: `${item.pr.number ? `#${item.pr.number} ` : ''}${item.pr.state === 'merged' ? 'merged' : 'open'}` };
+  if (!ahead && uncommitted) return { mark: null, tone: '', status: 'Needs a commit first' };
+  return { mark: null, tone: ready ? 'green' : '', status: ready ? 'Ready to create' : 'Not created yet' };
+}
+
+/** The change as git shows it: uncommitted files (with the commit box above them), the files changed against the merge-base, and the commits. */
+function ChangesTab({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
   const projectId = useStore((s) => s.projectId);
+  const [open, setOpen] = useState<string | null>(null);
   const git = changes?.git;
   const base = git?.baseRef?.replace(/^origin\//, '');
   const diffUrl = (path: string) => `/projects/${projectId}/work/${item.id}/diff?path=${encodeURIComponent(path)}`;
@@ -292,9 +373,9 @@ function ChangesTab({ item, changes, reload, open, setOpen }: { item: WorkItemLi
       ) : null}
 
       {changes && !changes.error ? (
-        <section className="card">
+        <section className={`card ${changes.files.length ? '' : 'card-quiet'}`}>
           <h3>
-            Changes · {changes.files.length} file{changes.files.length === 1 ? '' : 's'}
+            Committed · {changes.files.length} file{changes.files.length === 1 ? '' : 's'}
             {changes.files.length ? (
               <span className="review-totals">
                 {' '}
@@ -302,7 +383,7 @@ function ChangesTab({ item, changes, reload, open, setOpen }: { item: WorkItemLi
               </span>
             ) : null}
           </h3>
-          {changes.files.length === 0 ? <p className="small">No committed changes against {base} yet.</p> : null}
+          {changes.files.length === 0 ? <p className="small">Nothing yet. Once you commit, the change against {base} shows here.</p> : null}
           {changes.files.map((f) => (
             <div key={f.path}>
               <button className="file-line" onClick={() => setOpen(open === f.path ? null : f.path)} title={f.from ? `Renamed from ${f.from}` : undefined}>
@@ -317,7 +398,7 @@ function ChangesTab({ item, changes, reload, open, setOpen }: { item: WorkItemLi
               {open === f.path ? <LoadedDiff url={diffUrl(f.path)} /> : null}
             </div>
           ))}
-          <p className="notice">Against the merge-base with {git?.baseRef}. Read-only.</p>
+          {changes.files.length ? <p className="card-note">Against the merge-base with {git?.baseRef}. Read-only.</p> : null}
         </section>
       ) : null}
 

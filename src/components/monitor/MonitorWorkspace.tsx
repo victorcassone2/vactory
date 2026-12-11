@@ -4,14 +4,15 @@
  * own work did once it shipped. An issue opens on its own page (MonitorIssue). What Sentry returned is
  * Observed and kept only in the page; what releases and git suggest is Inferred.
  */
-import { LoaderCircle, RefreshCw, Settings } from 'lucide-react';
+import { ChevronDown, LoaderCircle, RefreshCw, Search, Settings } from 'lucide-react';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { ENV_LABEL, ERROR_LEVELS, issueKind, MONITOR_ENVS, MONITOR_PERIODS, MONITOR_SORTS, MONITOR_STATUSES, MONITOR_TABS, MONITOR_VIEWS, type MonitorEnv, type MonitorHealth, type MonitorLink, type SentryIssue, type SentryLevel } from '../../../shared/monitor';
+import { dailyEvents, ENV_LABEL, ERROR_LEVELS, issueKind, MONITOR_ENVS, MONITOR_PERIODS, MONITOR_SORTS, MONITOR_STATUSES, MONITOR_TABS, MONITOR_VIEWS, SHOWN_ENVS, splitTitle, type MonitorEnv, type MonitorHealth, type MonitorLink, type SentryIssue, type SentryLevel } from '../../../shared/monitor';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
 import { isFresh, learnFromIssues, loadHealth, loadIssues, loadMonitor, markMonitorSeen, setFilters, showMonitorTab } from '../../lib/monitor';
 import { monitorHref, openInPrs, toast, useStore } from '../../lib/store';
 import { IndexGroup, IndexLoading, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
+import { MenuButton, Popover, SelectionBar, Sheet } from '../Sheet';
 import { MonitorIssue } from './MonitorIssue';
 import { MonitorSetup } from './MonitorSetup';
 
@@ -42,8 +43,7 @@ export function MonitorWorkspace() {
 
 // ------------------------------------------------------------------ the index
 
-const COLUMNS = { pick: '', level: 'Level', title: 'Issue', envs: 'Where', events: 'Events', links: 'Linked', time: 'Last seen', first: 'First seen' };
-const PERF_COLUMNS = { ...COLUMNS, level: 'Kind' };
+const COLUMNS = { pick: '', title: 'Issue', trend: '14 days', events: 'Events', time: 'Last seen', first: 'First seen' };
 
 const lastSeen = (i: SentryIssue) => Math.max(...Object.values(i.envs).map((e) => Date.parse(e.lastSeen) || 0));
 const firstSeen = (i: SentryIssue) => Math.min(...Object.values(i.envs).map((e) => Date.parse(e.firstSeen) || Infinity));
@@ -88,16 +88,10 @@ function HealthPage({ onSettings }: { onSettings: () => void }) {
       list="monitor"
       lead={MONITOR_VIEWS.find((v) => v.id === 'health')!.lead}
       filters={
-        <>
+        <div className="monitor-bar">
           <MonitorTabs />
-          <select className="mini-select" value={period} aria-label="Period" onChange={(e) => setFilters({ period: e.target.value as typeof period })}>
-            {MONITOR_PERIODS.map((p) => (
-              <option key={p} value={p}>
-                Last {p.replace('h', ' hours').replace('d', ' days')}
-              </option>
-            ))}
-          </select>
-        </>
+          <MenuButton className="token" label={`Last ${period.replace('h', ' hours').replace('d', ' days')}`} align="left" items={MONITOR_PERIODS.map((p) => ({ label: `Last ${p.replace('h', ' hours').replace('d', ' days')}`, checked: p === period, run: () => setFilters({ period: p }) }))} />
+        </div>
       }
       actions={<Actions refresh={() => loadHealth(true)} onSettings={onSettings} />}
     >
@@ -106,14 +100,16 @@ function HealthPage({ onSettings }: { onSettings: () => void }) {
   );
 }
 
+type Scope = 'new' | 'all' | 'linked';
+
 function IssueList({ tab, seenBefore, onSettings }: { tab: 'errors' | 'performance'; seenBefore: string | null; onSettings: () => void }) {
   const list = useStore((s) => s.monitor.list);
   const loading = useStore((s) => s.monitor.loading);
   const error = useStore((s) => s.monitor.listError);
   const links = useStore((s) => s.monitor.links);
-  const [onlyNew, setOnlyNew] = useState(false);
-  const [onlyLinked, setOnlyLinked] = useState(false);
+  const [scope, setScope] = useState<Scope>('all');
   const [chosen, setChosen] = useState<string[]>([]);
+  const [learning, setLearning] = useState(false);
 
   useEffect(() => {
     void loadIssues();
@@ -121,34 +117,45 @@ function IssueList({ tab, seenBefore, onSettings }: { tab: 'errors' | 'performan
   }, [tab]);
 
   const linked = new Set(links.map((l) => l.ref));
-  const rows = (list?.issues ?? []).filter((i) => (!onlyNew || isFresh(i, seenBefore)) && (!onlyLinked || linked.has(i.id)));
+  const all = list?.issues ?? [];
+  const counts: Record<Scope, number> = { new: all.filter((i) => isFresh(i, seenBefore)).length, all: all.length, linked: all.filter((i) => linked.has(i.id)).length };
+  const rows = all.filter((i) => (scope === 'new' ? isFresh(i, seenBefore) : scope === 'linked' ? linked.has(i.id) : true));
   const lead = MONITOR_TABS.find((t) => t.id === tab)!.lead;
 
   return (
     <IndexPage
       list="monitor"
       table={tab === 'performance' ? 'monitor performance' : 'monitor'}
-      lead={`${lead}, in staging and production`}
+      lead={lead}
       filters={
         <>
-          <MonitorTabs />
-          <FilterBar onlyNew={onlyNew} setOnlyNew={setOnlyNew} onlyLinked={onlyLinked} setOnlyLinked={setOnlyLinked} />
+          <div className="monitor-bar">
+            <MonitorTabs />
+            <div className="segmented" role="radiogroup" aria-label="Which issues">
+              {(['new', 'all', 'linked'] as const).map((s) => (
+                <button key={s} role="radio" aria-checked={scope === s} className={scope === s ? 'active' : ''} onClick={() => setScope(s)}>
+                  {s === 'new' ? 'New since you looked' : s === 'all' ? 'All' : 'Linked'} <span className={s === 'new' && counts.new ? 'ov-blue' : 'muted'}>{list ? counts[s] : ''}</span>
+                </button>
+              ))}
+            </div>
+            <SearchField />
+          </div>
+          <FilterTokens />
         </>
       }
       actions={<Actions refresh={() => loadIssues(true)} onSettings={onSettings} />}
     >
-      {chosen.length ? <LearnBar chosen={chosen} clear={() => setChosen([])} /> : null}
       {error ? <p className="form-error index-note">{error}</p> : null}
       {!list && loading ? (
         <IndexLoading />
       ) : rows.length ? (
-        <IndexGroup name={tab === 'errors' ? 'Errors' : 'Performance'} columns={tab === 'performance' ? PERF_COLUMNS : COLUMNS}>
+        <IndexGroup name={tab === 'errors' ? 'Errors' : 'Performance'} columns={COLUMNS}>
           {rows.map((i) => (
             <IssueRow key={i.id} issue={i} fresh={isFresh(i, seenBefore)} links={links.filter((l) => l.ref === i.id)} chosen={chosen.includes(i.id)} toggle={() => setChosen((c) => (c.includes(i.id) ? c.filter((x) => x !== i.id) : [...c, i.id]))} />
           ))}
         </IndexGroup>
       ) : list ? (
-        <p className="index-note">{tab === 'errors' ? 'No errors' : 'No performance issues'} for these filters in the environments Monitor reads.</p>
+        <p className="index-note">{scope === 'new' ? 'Nothing new since you last looked.' : scope === 'linked' ? 'No linked issues for these filters.' : `${tab === 'errors' ? 'No errors' : 'No performance issues'} for these filters in the environments Monitor reads.`}</p>
       ) : null}
       {list ? (
         <p className="index-note">
@@ -158,6 +165,21 @@ function IssueList({ tab, seenBefore, onSettings }: { tab: 'errors' | 'performan
             Open this search in Sentry ↗
           </a>
         </p>
+      ) : null}
+      <SelectionBar count={chosen.length} noun={['issue chosen', 'issues chosen']} onClear={() => setChosen([])}>
+        <button className="primary tiny" onClick={() => setLearning(true)} title="An observation in Improve, investigated with Claude in Plan mode: where in the line this should have been caught">
+          Learn from these…
+        </button>
+      </SelectionBar>
+      {learning ? (
+        <LearnSheet
+          ids={chosen}
+          onClose={() => setLearning(false)}
+          onDone={() => {
+            setLearning(false);
+            setChosen([]);
+          }}
+        />
       ) : null}
     </IndexPage>
   );
@@ -178,99 +200,53 @@ function MonitorTabs() {
 
 const LEVEL_LABEL: Record<SentryLevel, string> = { fatal: 'Fatal', error: 'Error', warning: 'Warning', info: 'Info', debug: 'Debug' };
 
-function FilterBar({ onlyNew, setOnlyNew, onlyLinked, setOnlyLinked }: { onlyNew: boolean; setOnlyNew: (v: boolean) => void; onlyLinked: boolean; setOnlyLinked: (v: boolean) => void }) {
+/** Sentry's own search, sent on Return (or on leaving the field). */
+function SearchField() {
+  const f = useStore((s) => s.monitor.filters);
+  const [q, setQ] = useState(f.q);
+  return (
+    <label className="monitor-search">
+      <Search size={13} />
+      <input value={q} placeholder="Search, or a Sentry query" aria-label="Sentry search" onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && setFilters({ q })} onBlur={() => q !== f.q && setFilters({ q })} />
+    </label>
+  );
+}
+
+/** The filters as tokens that each say what they are set to and open a menu to change it. */
+function FilterTokens() {
   const tab = useStore((s) => s.monitor.tab);
   const f = useStore((s) => s.monitor.filters);
   const settings = useStore((s) => s.monitor.settings);
-  const [q, setQ] = useState(f.q);
   const toggleLevel = (l: SentryLevel) => setFilters({ levels: f.levels.includes(l) ? f.levels.filter((x) => x !== l) : [...f.levels, l] });
+  const period = (p: string) => `Last ${p.replace('h', ' hours').replace('d', ' days')}`;
+  const levels = ERROR_LEVELS.filter((l) => f.levels.includes(l));
   return (
-    <div className="monitor-filters">
-      <select className="mini-select" value={f.env} aria-label="Environment" onChange={(e) => setFilters({ env: e.target.value as typeof f.env })}>
-        <option value="both">Staging and production</option>
-        {MONITOR_ENVS.filter((e) => settings?.environments[e].length).map((e) => (
-          <option key={e} value={e}>
-            {ENV_LABEL[e]}
-          </option>
-        ))}
-      </select>
-      {tab === 'errors' ? (
-        <span className="monitor-levels" role="group" aria-label="Levels">
-          {ERROR_LEVELS.map((l) => (
-            <button key={l} className={`chip ${f.levels.includes(l) ? 'on' : ''}`} aria-pressed={f.levels.includes(l)} onClick={() => toggleLevel(l)}>
-              {LEVEL_LABEL[l]}
-            </button>
-          ))}
-        </span>
-      ) : null}
-      <select className="mini-select" value={f.status} aria-label="Status" onChange={(e) => setFilters({ status: e.target.value as typeof f.status })}>
-        {MONITOR_STATUSES.map((s) => (
-          <option key={s.id} value={s.id}>
-            {s.label}
-          </option>
-        ))}
-      </select>
-      <select className="mini-select" value={f.period} aria-label="Period" onChange={(e) => setFilters({ period: e.target.value as typeof f.period })}>
-        {MONITOR_PERIODS.map((p) => (
-          <option key={p} value={p}>
-            Last {p.replace('h', ' hours').replace('d', ' days')}
-          </option>
-        ))}
-      </select>
-      <select className="mini-select" value={f.sort} aria-label="Sort" onChange={(e) => setFilters({ sort: e.target.value as typeof f.sort })}>
-        {MONITOR_SORTS.map((s) => (
-          <option key={s.id} value={s.id}>
-            By {s.label.toLowerCase()}
-          </option>
-        ))}
-      </select>
-      <input
-        className="mini-select monitor-search"
-        value={q}
-        placeholder="Sentry search, then Return"
-        aria-label="Sentry search"
-        onChange={(e) => setQ(e.target.value)}
-        onKeyDown={(e) => e.key === 'Enter' && setFilters({ q })}
-        onBlur={() => q !== f.q && setFilters({ q })}
+    <div className="monitor-tokens" role="group" aria-label="Filters">
+      <MenuButton
+        className="token"
+        align="left"
+        label={f.env === 'both' ? 'Staging and production' : ENV_LABEL[f.env]}
+        items={[{ label: 'Staging and production', checked: f.env === 'both', run: () => setFilters({ env: 'both' }) }, ...SHOWN_ENVS.filter((e) => settings?.environments[e].length).map((e) => ({ label: ENV_LABEL[e], checked: f.env === e, run: () => setFilters({ env: e }) }))]}
       />
-      <label className="check-line">
-        <input type="checkbox" checked={onlyNew} onChange={(e) => setOnlyNew(e.target.checked)} /> New since I looked
-      </label>
-      <label className="check-line">
-        <input type="checkbox" checked={onlyLinked} onChange={(e) => setOnlyLinked(e.target.checked)} /> Linked
-      </label>
+      {tab === 'errors' ? (
+        <Popover className="token" align="left" label={<>{levels.length === ERROR_LEVELS.length ? 'All levels' : levels.length ? levels.map((l) => LEVEL_LABEL[l]).join(', ') : 'No level'} <ChevronDown size={11} /></>} title="Levels">
+          <span className="monitor-levels" role="group" aria-label="Levels">
+            {ERROR_LEVELS.map((l) => (
+              <button key={l} className={`chip ${f.levels.includes(l) ? 'on' : ''}`} aria-pressed={f.levels.includes(l)} onClick={() => toggleLevel(l)}>
+                {LEVEL_LABEL[l]}
+              </button>
+            ))}
+          </span>
+        </Popover>
+      ) : null}
+      <MenuButton className="token" align="left" label={MONITOR_STATUSES.find((s) => s.id === f.status)?.label ?? f.status} items={MONITOR_STATUSES.map((s) => ({ label: s.label, checked: s.id === f.status, run: () => setFilters({ status: s.id }) }))} />
+      <MenuButton className="token" align="left" label={period(f.period)} items={MONITOR_PERIODS.map((p) => ({ label: period(p), checked: p === f.period, run: () => setFilters({ period: p }) }))} />
+      <MenuButton className="token quiet" align="left" label={`Sorted by ${MONITOR_SORTS.find((s) => s.id === f.sort)?.label.toLowerCase() ?? f.sort}`} items={MONITOR_SORTS.map((s) => ({ label: `By ${s.label.toLowerCase()}`, checked: s.id === f.sort, run: () => setFilters({ sort: s.id }) }))} />
     </div>
   );
 }
 
 const LEVEL_TONE: Partial<Record<SentryLevel, string>> = { fatal: 'red', error: 'red', warning: 'amber' };
-
-/** Where it was seen in the period, as Sentry counted it: Staging 5 · Production 2, or (`counts={false}`) the environments alone. */
-export function EnvCounts({ issue, counts = true }: { issue: SentryIssue; counts?: boolean }) {
-  return (
-    <>
-      {MONITOR_ENVS.filter((e) => issue.envs[e]).map((e) => (
-        <span key={e} className={`index-chip env-${e}`} title={`${ENV_LABEL[e]}: ${issue.envs[e]!.count} events`}>
-          {ENV_LABEL[e]}
-          {counts ? ` ${issue.envs[e]!.count}` : ''}
-        </span>
-      ))}
-    </>
-  );
-}
-
-/** Each environment's count, on the line of its chip in Where. */
-function EventCounts({ issue }: { issue: SentryIssue }) {
-  return (
-    <>
-      {MONITOR_ENVS.filter((e) => issue.envs[e]).map((e) => (
-        <span key={e} title={`${ENV_LABEL[e]}: ${issue.envs[e]!.count} events in the period`}>
-          {issue.envs[e]!.count.toLocaleString()}
-        </span>
-      ))}
-    </>
-  );
-}
 
 /** Recorded links, by what they are: a ticket's key, Work, Learned. */
 export function linkLabels(links: MonitorLink[]): string[] {
@@ -280,16 +256,33 @@ export function linkLabels(links: MonitorLink[]): string[] {
   return [...new Set(out)];
 }
 
+/** Events per day over 14 days (V6: Sentry's own counts), drawn only when Sentry sent them. */
+export function Sparkline({ counts }: { counts: number[] }) {
+  if (!counts.length) return null;
+  const max = Math.max(1, ...counts);
+  const total = counts.reduce((a, n) => a + n, 0);
+  const recent = counts.slice(-3).reduce((a, n) => a + n, 0);
+  return (
+    <span className="monitor-bars small-bars" role="img" aria-label={`${total.toLocaleString()} events over 14 days, ${recent.toLocaleString()} in the last 3`}>
+      {counts.map((n, k) => (
+        <i key={k} style={{ height: `${Math.max(n ? 14 : 6, (n / max) * 100)}%` }} className={n ? '' : 'none'} />
+      ))}
+    </span>
+  );
+}
+
 function IssueRow({ issue: i, fresh, links, chosen, toggle }: { issue: SentryIssue; fresh: boolean; links: MonitorLink[]; chosen: boolean; toggle: () => void }) {
   const to = useStore((s) => monitorHref(s, i.id));
   const performance = i.category !== 'error';
+  const { name, message } = performance ? { name: i.culprit ?? i.title, message: '' } : splitTitle(i.title);
+  const labels = linkLabels(links);
   return (
     <IndexRow list="monitor" id={i.id} to={to} title={i.title}>
       <span className="c-pick">
         <span
           role="checkbox"
           aria-checked={chosen}
-          aria-label={`Choose ${i.shortId} to learn from`}
+          aria-label={`Choose ${i.shortId}`}
           tabIndex={0}
           className={`pick ${chosen ? 'on' : ''}`}
           onClick={(e) => {
@@ -305,58 +298,68 @@ function IssueRow({ issue: i, fresh, links, chosen, toggle }: { issue: SentryIss
           }}
         />
       </span>
-      <span className="c-level">
-        <span className={`tag ${performance ? '' : (LEVEL_TONE[i.level] ?? '')}`}>{performance ? issueKind(i) : LEVEL_LABEL[i.level]}</span>
-      </span>
       <span className="c-title">
-        {fresh ? <i className="status-dot blue" role="img" aria-label={i.substatus === 'regressed' ? 'Regressed since you last looked' : 'New since you last looked'} /> : null}
-        <b>{performance ? (i.culprit ?? i.title) : i.title}</b>
+        <span className="monitor-title-line">
+          {fresh ? <i className="status-dot blue" role="img" aria-label={i.substatus === 'regressed' ? 'Regressed since you last looked' : 'New since you last looked'} /> : null}
+          {performance ? <span className="pill">{issueKind(i)}</span> : i.level === 'fatal' || i.level === 'warning' ? <span className={`pill ${LEVEL_TONE[i.level]}`}>{LEVEL_LABEL[i.level]}</span> : null}
+          <b>{name}</b>
+          {message ? <span className="monitor-message">{message}</span> : null}
+        </span>
         <span className="small monitor-sub">
           {i.shortId}
           {!performance && i.culprit ? ` · ${i.culprit}` : ''}
-          {i.substatus === 'regressed' ? ' · regressed' : i.substatus === 'new' ? ' · new' : ''}
+          {i.substatus === 'regressed' ? ' · regressed' : ''}
+          {labels.length ? <span className="ov-blue"> · linked to {labels.join(', ')}</span> : null}
         </span>
       </span>
-      <span className="c-envs">
-        <EnvCounts issue={i} counts={false} />
+      <span className="c-trend">
+        <Sparkline counts={dailyEvents(i)} />
       </span>
       <span className="c-events">
-        <EventCounts issue={i} />
+        {SHOWN_ENVS.filter((e) => i.envs[e]).map((e) => (
+          <span key={e} className={e === 'production' ? 'events-production' : 'muted'} title={`${ENV_LABEL[e]}: ${i.envs[e]!.count} events in the period`}>
+            {e === 'production' ? <b>{i.envs[e]!.count.toLocaleString()}</b> : i.envs[e]!.count.toLocaleString()} {ENV_LABEL[e].toLowerCase()}
+          </span>
+        ))}
       </span>
-      <span className="c-links">{linkLabels(links).join(' · ')}</span>
       <span className="c-time">{relativeTime(lastSeen(i))}</span>
       <span className="c-first">{relativeTime(firstSeen(i))}</span>
     </IndexRow>
   );
 }
 
-function LearnBar({ chosen, clear }: { chosen: string[]; clear: () => void }) {
+/** Learn from the chosen issues: an observation in Improve, investigated in Plan mode, with the person's question. */
+function LearnSheet({ ids, onClose, onDone }: { ids: string[]; onClose: () => void; onDone: () => void }) {
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   async function learn() {
     setBusy(true);
     try {
-      await learnFromIssues(chosen, notes);
-      clear();
+      await learnFromIssues(ids, notes);
+      onDone();
     } catch (err) {
       toast((err as Error).message, 'error');
-    } finally {
       setBusy(false);
     }
   }
   return (
-    <section className="monitor-learn card">
-      <b>
-        {chosen.length} issue{chosen.length === 1 ? '' : 's'} chosen
-      </b>
-      <input className="field" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What do you want to understand? (optional)" aria-label="Notes for the investigation" />
-      <button className="primary" disabled={busy} onClick={() => void learn()} title="An observation in Improve, investigated with Claude in Plan mode: where in the line this should have been caught">
-        {busy ? <LoaderCircle size={13} className="spin" /> : null} Learn from these
-      </button>
-      <button className="link-button" onClick={clear}>
-        Clear
-      </button>
-    </section>
+    <Sheet
+      title={`Learn from ${ids.length} issue${ids.length === 1 ? '' : 's'}`}
+      subtitle="An observation in Improve, investigated with Claude in Plan mode: where in the line this should have been caught, and the smallest change that would catch it."
+      onClose={onClose}
+      actions={
+        <>
+          <button className="secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" disabled={busy} onClick={() => void learn()}>
+            {busy ? <LoaderCircle size={12} className="spin" /> : null} Learn
+          </button>
+        </>
+      }
+    >
+      <textarea className="field" rows={4} autoFocus value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What do you want to understand? (optional)" aria-label="Notes for the investigation" />
+    </Sheet>
   );
 }
 

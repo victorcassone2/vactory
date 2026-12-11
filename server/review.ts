@@ -2,8 +2,10 @@
  * What git says about a work item's checkout: where its code is, what it is measured against, and
  * whether there is anything to review. All observed; nothing here changes the repository.
  */
+import { createHash } from 'node:crypto';
 import type { CheckoutInfo, SessionKind, SessionKindInfo } from '../shared/api';
-import { workSessionOf, type Check, type Finding, type WorkGitSummary, type WorkItem } from '../shared/work';
+import { parseFixes, withoutFixes } from '../shared/fixes';
+import { checkIsStale, checkOutcome, workSessionOf, type CheckOutcome, type CheckReport, type Finding, type Fix, type WorkGitSummary, type WorkItem } from '../shared/work';
 import { conflict } from './errors';
 import { baseBranchOf, branchFacts, checkoutListed, defaultBase, diffStat, gitStatus, mergeBase, refExists, treeFingerprint, type BranchFacts } from './git';
 import { clip } from './reviewPrompts';
@@ -11,6 +13,43 @@ import type { SessionManager } from './sessions';
 import type { Project } from './store';
 import { skillsUsedIn } from './system/detail';
 import type { TicketStore } from './tickets';
+
+/** A fix's name across reads of the same reply: its place and its problem. */
+export const fixKey = (f: Omit<Fix, 'key'>) => createHash('sha256').update(JSON.stringify([f.path ?? '', f.line ?? 0, f.problem])).digest('hex').slice(0, 12);
+
+/** What each check's session reported (Reported by Claude), and what its finished report proposes to fix (F4). */
+export function checkReports(p: Project, item: Pick<WorkItem, 'checks'>, manager: SessionManager): Promise<CheckReport[]> {
+  return Promise.all(
+    item.checks.map(async (c) => {
+      const r = await manager.lastReply(p, c.sessionId);
+      const fixes = r.text && r.finished ? { fixes: parseFixes(r.text)?.map((f): Fix => ({ key: fixKey(f), ...f })) ?? null } : {};
+      return { checkId: c.id, finished: r.finished, run: r.run, ...(r.text ? { excerpt: clip(withoutFixes(r.text), 30_000) } : {}), ...fixes };
+    }),
+  );
+}
+
+/** How each check came out (V1), against the checkout as `git` read it (stale, I5). */
+export async function checkOutcomes(p: Project, item: Pick<WorkItem, 'checks'>, manager: SessionManager, git: WorkGitSummary | undefined): Promise<CheckOutcome[]> {
+  const reports = await checkReports(p, item, manager);
+  return item.checks.map((c) => checkOutcome(c, reports.find((r) => r.checkId === c.id), checkIsStale(c, git)));
+}
+
+/** A check's outcome in words, for a prompt or a warning: what Vactory counted from its fix list. */
+export function outcomeText(o: CheckOutcome): string {
+  const base =
+    o.fixes === undefined
+      ? o.state === 'interrupted' || o.state === 'error'
+        ? 'stopped before it finished'
+        : 'not finished'
+      : o.fixes === null
+        ? 'no fix list in its report'
+        : o.fixes.open
+          ? `${o.fixes.open} of ${o.fixes.total} fixes still open`
+          : o.fixes.total
+            ? `all ${o.fixes.total} fixes resolved`
+            : 'nothing to fix';
+  return `${base}${o.stale ? ', on older code' : ''}`;
+}
 
 /** The folder an item's code is in, while it exists. */
 export async function itemRoot(project: Project, item: WorkItem): Promise<string | null> {
@@ -119,7 +158,7 @@ export async function reviewFacts(project: Project, checkoutPath: string, item: 
 /**
  * What an investigation needs to know about the work an observation came from, from the ticket to
  * Review (M5): the ticket (the intent) and the sessions that refined it; what the work session was
- * asked and what it said it did, and the skills it used; the diff stat; each check with my verdict;
+ * asked and what it said it did, and the skills it used; the diff stat; each check with its open fixes;
  * the findings in Review; the pull request.
  */
 export async function workItemContext(p: Project, item: WorkItem, manager: SessionManager, tickets: TicketStore): Promise<string> {
@@ -150,8 +189,8 @@ export async function workItemContext(p: Project, item: WorkItem, manager: Sessi
       lines.push(`Work session ${workSession.sessionId}: could not be read`);
     }
   }
-  const verdict = (c: Check) => (c.verdict ? `${c.verdict.result === 'passed' ? 'passed' : 'found issues'} (my decision)` : 'no verdict');
-  lines.push(item.checks.length ? `Checks run in Review:\n${item.checks.map((c) => `- /${c.skill}: ${verdict(c)}, session ${c.sessionId}`).join('\n')}` : 'No checks were run in Review.');
+  const outcomes = item.checks.length ? await checkOutcomes(p, item, manager, undefined) : [];
+  lines.push(item.checks.length ? `Checks run in Review (fixes counted by Vactory from each report's fix list):\n${item.checks.map((c, n) => `- /${c.skill}: ${outcomeText(outcomes[n])}, session ${c.sessionId}`).join('\n')}` : 'No checks were run in Review.');
   if (item.findings.length) {
     const from = (f: Finding) => (f.source === 'human-review' ? 'my review note' : `from /${item.checks.find((c) => c.id === f.checkId)?.skill ?? 'a check'}`);
     lines.push(`Findings in Review:\n${item.findings.map((f) => `- [${f.status}] ${clip(f.text.trim(), 600)} (${from(f)}${f.file ? `, ${f.file}` : ''})`).join('\n')}`);

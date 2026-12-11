@@ -1,4 +1,5 @@
 import type { ChangedFile } from './api';
+import type { CommentOutcome } from './fixes';
 import { htmlToText } from './htmlText';
 import { deriveStatus, pendingRequests, type Item, type SessionState } from './session';
 import type { Tier, TierKind } from './skills';
@@ -65,8 +66,6 @@ export interface Check {
   startedAt: string;
   /** The code the check saw when it started: HEAD, and a fingerprint of uncommitted changes and untracked files. */
   code: { head: string; tree: string };
-  /** The person's verdict. */
-  verdict?: { result: 'passed' | 'issues'; at: string; note?: string };
   /** Which of its fixes the person sent to which session, and when (F5). */
   sent?: { key: string; sessionId: string; at: string }[];
   /** Fixes the person marked resolved (dealt with, or not worth doing), by key: they leave the list until reopened. */
@@ -155,6 +154,8 @@ export interface WorkItem {
   findings: Finding[];
   pr?: PullRequestInfo;
   prComments?: PrCommentsRecord;
+  /** What Vactory asked PR sessions to do for the pull request, oldest first (design-pass.md V10). */
+  prRuns?: PrRun[];
   /** A skill, command, agent, plugin or MCP server moving to or from Project (docs/plans/skill-tiers.md §6.3). */
   skillChange?: SkillChange;
 }
@@ -175,6 +176,18 @@ export interface SkillChange {
   settledAt?: string;
 }
 
+/**
+ * One request Vactory sent a PR session (V10): what it was for (address comments, bring the base branch in, or
+ * say what became of comments), which comments went with it (ids), and the first line of the person's note.
+ */
+export interface PrRun {
+  sessionId: string;
+  at: string;
+  kind: 'address' | 'merge-base' | 'report';
+  comments: string[];
+  note?: string;
+}
+
 /** What PRs keeps about a pull request's comments: when the person last looked, and which comments went where (M1). */
 export interface PrCommentsRecord {
   /** When the person last opened this pull request in PRs: later comments are new. */
@@ -189,6 +202,15 @@ export interface CommentUse {
   purpose: 'address' | 'learn';
   observationId?: string;
   at: string;
+}
+
+/**
+ * What became of the comments sent to PR sessions (GET …/pr/addressed, design-pass.md V7): each session's
+ * state now, and by comment link, the latest outcome a session reported (Reported by Claude).
+ */
+export interface AddressedReport {
+  sessions: { sessionId: string; run: CheckRun }[];
+  outcomes: Record<string, CommentOutcome & { sessionId: string }>;
 }
 
 export interface PrCommentReply {
@@ -357,8 +379,7 @@ export function mergeGate(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unp
   if (a.merge.checksTruncated) problems.push('GitHub has more checks than Vactory read.');
   const asked = changesRequestedBy(a.comments);
   if (asked.length) problems.push(`Changes requested by ${asked.join(', ')}.`);
-  const threads = a.comments.filter((c) => c.thread && !c.thread.resolved).length;
-  if (threads) problems.push(`${n(threads, 'unresolved thread')}.`);
+  // Unresolved review threads are not a reason to hold Merge (design-pass.md V8): the person decides what to answer.
   if (a.unpushed === null) problems.push('Vactory cannot tell whether every commit here is on GitHub.');
   if (local.uncommitted) problems.push(`${n(local.uncommitted, 'uncommitted file')} here will not be in the merge.`);
   if (local.working) problems.push(`${n(local.working, 'session')} of this work ${local.working === 1 ? 'is' : 'are'} still running.`);
@@ -478,6 +499,112 @@ export interface Fix {
   severity?: string;
   path?: string;
   line?: number;
+}
+
+/**
+ * How a check came out (design-pass.md V1, D1): its verdict follows from its fixes, and is never set or
+ * stored. `fixes`: once it finished, how many of its report's fixes are still open (not resolved), of how
+ * many; null when its reply has no fix list; absent while it has not finished. `verdict`: issues while a
+ * fix is open, passed once a fix list has none open, otherwise null. `stale`: it checked older code (I5).
+ */
+export interface CheckOutcome {
+  checkId: string;
+  skill: string;
+  /** Its session's state, once its report was read. */
+  state?: CheckRun['state'];
+  fixes?: { open: number; total: number } | null;
+  verdict: 'passed' | 'issues' | null;
+  stale: boolean;
+}
+
+export function checkOutcome(check: Pick<Check, 'id' | 'skill' | 'resolved'>, report: Pick<CheckReport, 'finished' | 'run' | 'fixes'> | undefined, stale: boolean): CheckOutcome {
+  const resolved = new Set((check.resolved ?? []).map((r) => r.key));
+  const fixes = report?.finished ? (report.fixes ? { open: report.fixes.filter((f) => !resolved.has(f.key)).length, total: report.fixes.length } : null) : undefined;
+  return { checkId: check.id, skill: check.skill, ...(report ? { state: report.run.state } : {}), ...(fixes !== undefined ? { fixes } : {}), verdict: fixes ? (fixes.open ? 'issues' : 'passed') : null, stale };
+}
+
+/**
+ * The newest run of each skill, newest first. A check run again replaces its earlier runs in every count and
+ * next step; the earlier ones stay listed, folded, as history.
+ */
+export function latestChecks<T extends Pick<Check, 'skill' | 'startedAt'>>(checks: T[]): T[] {
+  const newest = [...checks].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  return newest.filter((c, n) => newest.findIndex((x) => x.skill === c.skill) === n);
+}
+
+/** What Review's list needs of one item (GET /projects/:id/review/status): its checkout's counts, and how each check came out. */
+export interface ReviewStatus {
+  itemId: string;
+  /** Uncommitted and untracked files; absent when git could not be read. */
+  uncommitted?: number;
+  /** Commits its branch has that the base does not. */
+  ahead?: number;
+  checks: CheckOutcome[];
+  error?: string;
+}
+
+export interface NextStep {
+  label: string;
+  tone: '' | 'blue' | 'amber' | 'green' | 'red';
+  /** It is under way: drawn with a spinner. */
+  busy?: true;
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const AT_WORK: CheckRun['state'][] = ['running', 'background'];
+
+/**
+ * The one thing work in Review needs next, in the order it should be done: commit, let checks finish or
+ * answer them, run them again when the code changed since, decide on the fixes and notes still open, look at
+ * a report with no fix list, run a first check; else it is ready for its pull request. null until read.
+ */
+export function reviewNextStep(item: Pick<WorkItem, 'checks' | 'findings' | 'waiting'>, status: ReviewStatus | undefined): NextStep | null {
+  if (item.waiting) return { label: `Waiting: ${item.waiting.on}`, tone: '' };
+  if (!status) return null;
+  if (status.uncommitted) return { label: `Commit ${plural(status.uncommitted, 'file')}`, tone: 'blue' };
+  const outcomes = status.checks;
+  const asking = outcomes.filter((c) => c.state === 'waiting').length;
+  if (asking) return { label: asking === 1 ? 'A check asks you something' : `${asking} checks ask you something`, tone: 'amber' };
+  const working = outcomes.filter((c) => c.state && AT_WORK.includes(c.state)).length;
+  if (working) return { label: `Checks running, ${working} of ${outcomes.length}`, tone: '', busy: true };
+  if (outcomes.some((c) => c.stale)) return { label: 'Run the checks again', tone: 'amber' };
+  const open = outcomes.reduce((n, c) => n + (c.fixes?.open ?? 0), 0) + item.findings.filter((f) => !f.fixKey && f.status === 'open').length;
+  if (open) return { label: `Decide on ${plural(open, 'fix', 'fixes')}`, tone: 'amber' };
+  const stopped = outcomes.filter((c) => c.state === 'interrupted' || c.state === 'error').length;
+  if (stopped) return { label: stopped === 1 ? 'A check stopped before it finished' : `${stopped} checks stopped before they finished`, tone: 'amber' };
+  const unlisted = outcomes.filter((c) => c.fixes === null).length;
+  if (unlisted) return { label: unlisted === 1 ? 'Read a report with no fix list' : `Read ${unlisted} reports with no fix list`, tone: '' };
+  if (!item.checks.length) return { label: 'Run a check', tone: 'blue' };
+  if (status.ahead === 0) return { label: 'Nothing committed yet', tone: '' };
+  return { label: 'Ready for a pull request', tone: 'green' };
+}
+
+/**
+ * The one thing an open pull request of the person's work needs next, as PRs lists it: what to do about
+ * comments, the code and the checks first, then whom it waits on, then Merge. `local`: uncommitted files and
+ * running sessions, when known.
+ */
+export function prNextStep(a: Pick<PrActivity, 'pr' | 'merge' | 'comments' | 'unpushed'>, local: { uncommitted: number; working: number; sent?: string[] } = { uncommitted: 0, working: 0 }): NextStep {
+  if (a.pr.state !== 'open') return { label: a.pr.state === 'merged' ? 'Merged' : 'Closed', tone: '' };
+  // Comments already sent to Claude wait on its session, not on the person (V7); unresolved ones never hold Merge (V8).
+  const threads = a.comments.filter((c) => c.thread && !c.thread.resolved && !local.sent?.includes(c.id)).length;
+  if (threads) return { label: `Address ${plural(threads, 'comment')}`, tone: 'blue' };
+  const asked = changesRequestedBy(a.comments);
+  if (asked.length) return { label: `${asked.join(', ')} asked for changes`, tone: 'amber' };
+  if (local.uncommitted) return { label: `Commit ${plural(local.uncommitted, 'file')}`, tone: 'blue' };
+  if (a.unpushed) return { label: `Push ${plural(a.unpushed, 'commit')}`, tone: 'blue' };
+  const failed = a.merge.checks.filter((c) => c.state === 'failed').length;
+  if (failed) return { label: `Fix ${plural(failed, 'failing check')}`, tone: 'red' };
+  if (a.merge.mergeable === 'conflicts' || a.merge.state === 'DIRTY') return { label: `Resolve conflicts with ${a.pr.base}`, tone: 'amber' };
+  if (a.merge.state === 'BEHIND') return { label: `Update from ${a.pr.base}`, tone: 'amber' };
+  if (a.merge.checks.some((c) => c.state === 'running')) return { label: 'CI running', tone: '', busy: true };
+  if (local.working) return { label: 'A session is working on it', tone: '', busy: true };
+  if (a.pr.isDraft) return { label: 'Mark ready for review', tone: 'blue' };
+  const review = reviewStatus(a.pr);
+  if (review && review.tone !== 'green' && a.merge.state === 'BLOCKED') return { label: review.label, tone: '' };
+  const gate = mergeGate(a, local);
+  if (!gate.blocked) return { label: `Merge into ${a.pr.base}`, tone: 'green' };
+  return { label: review && review.tone !== 'green' ? review.label : gate.blocked.error.replace(/\..*$/, ''), tone: '' };
 }
 
 /**

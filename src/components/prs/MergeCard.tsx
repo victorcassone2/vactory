@@ -3,10 +3,10 @@
  * way, how to merge, and where its ticket goes afterwards. The server applies the same rule (mergeGate) to
  * a fresh read and merges only the commit shown here.
  */
-import { Check, Circle, GitMerge, LoaderCircle, Minus, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Check, Circle, CircleAlert, GitMerge, LoaderCircle, Minus, Upload, X } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { isWorking } from '../../../shared/session';
-import { mergeGate, reviewStatus, type MergeMethod, type PrActivity, type PrCheck, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { changesRequestedBy, mergeGate, reviewStatus, type MergeMethod, type PrActivity, type PrCheck, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
 import { ApiError } from '../../lib/api';
 import { loadPrActivity, loadTeamStates, markReady, mergePullRequest, readTicket, reloadWorkItem, toast, useStore } from '../../lib/store';
 import { StatusMenu } from '../TicketStatus';
@@ -40,7 +40,26 @@ function CheckLine({ check }: { check: PrCheck }) {
   );
 }
 
-export function MergeCard({ item, activity, git }: { item: WorkItemListed; activity: PrActivity; git: WorkGitSummary | null }) {
+/** One line of the checklist: done (green check), to do (amber), or waiting on something else (grey ring). */
+function Item({ state, children, action }: { state: 'ok' | 'todo' | 'wait'; children: ReactNode; action?: ReactNode }) {
+  const Icon = state === 'ok' ? Check : state === 'todo' ? CircleAlert : Circle;
+  return (
+    <li className={`merge-item ${state}`}>
+      <Icon size={14} className={state === 'ok' ? 'ov-green' : state === 'todo' ? 'ov-amber' : 'muted'} aria-label={state === 'ok' ? 'Done' : state === 'todo' ? 'To do' : 'Waiting'} />
+      <span className="merge-item-text">
+        {children}
+        {action ? <span className="merge-item-action">{action}</span> : null}
+      </span>
+    </li>
+  );
+}
+
+/**
+ * Before it can merge (design-pass.md): what stands between the pull request and Merge, one line each, with
+ * the way to deal with it where there is one (Push, Mark ready, ask Claude to bring the base in); then Merge,
+ * the primary button only once nothing blocks it. `onAddress`: hand a note to the PR session (Address).
+ */
+export function MergeCard({ item, activity, git, push, onAddress }: { item: WorkItemListed; activity: PrActivity; git: WorkGitSummary | null; push: { run: () => Promise<void>; busy: boolean }; onAddress: (notes: string) => void }) {
   const ticket = useStore((s) => (item.ticket ? s.tickets.read[item.ticket.id] : undefined));
   const states = useStore((s) => (ticket ? s.tickets.states[ticket.team.key] : undefined));
   const working = useStore((s) => item.sessions.filter((x) => x.role !== 'improve' && s.statuses[x.sessionId] && (isWorking(s.statuses[x.sessionId].status) || s.statuses[x.sessionId].background)).length);
@@ -48,17 +67,24 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
   // Always starts on leaving it to Linear: where it belongs differs from ticket to ticket.
   const [to, setTo] = useState('');
   const [asking, setAsking] = useState(false);
+  const [checksShown, setChecksShown] = useState(false);
   const [busy, setBusy] = useState<'merge' | 'ready' | null>(null);
   /** What the server found at its own read, when that differs from what was shown here. */
   const [refused, setRefused] = useState<{ error: string; problems: string[] } | null>(null);
   const { merge, pr } = activity;
-  const gate = mergeGate(activity, { uncommitted: git?.uncommitted.length ?? 0, working });
+  const uncommitted = git && !git.checkedOutInstead ? git.uncommitted.length : 0;
+  const gate = mergeGate(activity, { uncommitted, working });
   const problems = [...new Set([...gate.problems, ...(refused?.problems ?? [])])];
   const how = method && merge.methods.includes(method) ? method : merge.methods[0];
   const target = states?.find((s) => s.id === to);
-  // Branch rules that wait on a review say whose.
   const review = reviewStatus(pr);
   const why = gate.blocked?.code === 'rules' && review && review.tone !== 'green' ? `${review.label}: the base branch requires an approved review.` : gate.blocked?.error;
+  const n = (count: number, one: string) => `${count} ${one}${count === 1 ? '' : 's'}`;
+  const names = (state: PrCheck['state']) => merge.checks.filter((c) => c.state === state).map((c) => c.name);
+  const asked = changesRequestedBy(activity.comments);
+  const conflicts = merge.mergeable === 'conflicts' || merge.state === 'DIRTY';
+  const behind = merge.state === 'BEHIND';
+  const bringBase = () => onAddress(`Merge origin/${pr.base} into this branch and resolve any conflicts. Where both sides changed the same thing, keep both intents and say what you chose. Then run the tests that cover what changed.`);
 
   useEffect(() => {
     if (ticket) void loadTeamStates(ticket.team.key);
@@ -88,37 +114,83 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
 
   return (
     <section className="card merge-card">
-      <h3>Merge</h3>
-      {merge.checks.length ? (
-        <ul className="merge-checks">
-          {merge.checks.map((c, i) => (
-            <CheckLine key={`${c.name}${i}`} check={c} />
-          ))}
-        </ul>
-      ) : (
-        <p className="small">
-          <Circle size={10} /> No checks on its latest commit.
-        </p>
-      )}
-      {gate.blocked?.code === 'draft' ? (
-        <button className="secondary bordered wide" disabled={!!busy} onClick={() => void ready()} title="gh pr ready: its reviewers are asked on GitHub">
-          {busy === 'ready' ? <LoaderCircle size={12} className="spin" /> : null} Mark ready for review
-        </button>
-      ) : null}
-      {problems.length && !asking ? (
-        <ul className="merge-problems">
-          {problems.map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-        </ul>
-      ) : null}
+      <h3>Before it can merge</h3>
+      <ul className="merge-list">
+        {!merge.checks.length ? (
+          <Item state="wait">No CI checks on its latest commit</Item>
+        ) : (
+          <Item
+            state={names('failed').length ? 'todo' : names('running').length ? 'wait' : 'ok'}
+            action={
+              <button className="link" aria-expanded={checksShown} onClick={() => setChecksShown(!checksShown)}>
+                {checksShown ? 'Hide checks' : 'Show checks'}
+              </button>
+            }
+          >
+            {names('failed').length ? `CI failed: ${names('failed').join(', ')}` : names('running').length ? `CI running: ${names('running').join(', ')}` : `CI passed · ${n(merge.checks.length, 'check')}`}
+          </Item>
+        )}
+        {checksShown && merge.checks.length ? (
+          <li>
+            <ul className="merge-checks">
+              {merge.checks.map((c, i) => (
+                <CheckLine key={`${c.name}${i}`} check={c} />
+              ))}
+            </ul>
+          </li>
+        ) : null}
+        {asked.length ? <Item state="todo">{asked.join(', ')} asked for changes</Item> : review ? <Item state={review.tone === 'green' ? 'ok' : 'wait'}>{review.label}</Item> : null}
+        {conflicts || behind ? (
+          <Item
+            state="todo"
+            action={
+              <button className="link" onClick={bringBase}>
+                Ask Claude to merge {pr.base} in
+              </button>
+            }
+          >
+            {conflicts ? `Conflicts with ${pr.base}` : `Behind ${pr.base}: its rules want it up to date`}
+          </Item>
+        ) : null}
+        {uncommitted ? (
+          <Item state="todo">{n(uncommitted, 'uncommitted file')}: commit them above</Item>
+        ) : activity.unpushed ? (
+          <Item
+            state="todo"
+            action={
+              <button className="secondary bordered tiny" disabled={push.busy} onClick={() => void push.run()} title={`git push origin ${item.pr!.branch}, never with force`}>
+                {push.busy ? <LoaderCircle size={11} className="spin" /> : <Upload size={11} />} Push
+              </button>
+            }
+          >
+            {n(activity.unpushed, 'commit')} not pushed
+          </Item>
+        ) : activity.unpushed === null ? (
+          <Item state="wait">Vactory cannot tell whether every commit is on GitHub</Item>
+        ) : (
+          <Item state="ok">Everything is pushed</Item>
+        )}
+        {pr.isDraft ? (
+          <Item
+            state="todo"
+            action={
+              <button className="secondary bordered tiny" disabled={!!busy} onClick={() => void ready()} title="gh pr ready: its reviewers are asked on GitHub">
+                {busy === 'ready' ? <LoaderCircle size={11} className="spin" /> : null} Mark ready for review
+              </button>
+            }
+          >
+            It is a draft
+          </Item>
+        ) : null}
+        {working ? <Item state="wait">{n(working, 'session')} of this work still running</Item> : null}
+      </ul>
       {refused && !asking ? <p className="form-error">{refused.error}</p> : null}
       {gate.blocked ? (
         <>
-          <button className="primary wide" style={{ marginTop: 10 }} disabled title={why}>
+          <button className="secondary bordered wide merge-button" disabled title={why}>
             <GitMerge size={13} /> Merge into {item.pr!.base}
           </button>
-          <p className="merge-blocked">{why}</p>
+          {gate.blocked.code !== 'conflicts' && gate.blocked.code !== 'unpushed' && gate.blocked.code !== 'draft' && gate.blocked.code !== 'behind' ? <p className="merge-blocked">{why}</p> : null}
         </>
       ) : (
         <>
@@ -180,7 +252,7 @@ export function MergeCard({ item, activity, git }: { item: WorkItemListed; activ
               </div>
             </div>
           ) : (
-            <button className="primary wide" style={{ marginTop: 10 }} onClick={() => (setRefused(null), setAsking(true))}>
+            <button className="primary wide merge-button" onClick={() => (setRefused(null), setAsking(true))}>
               <GitMerge size={13} /> Merge into {item.pr!.base}
               {target ? `, then ${target.name}` : ''}…
             </button>

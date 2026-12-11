@@ -201,6 +201,13 @@ async function turn(text) {
     record(reply, 'assistant', mid);
     return finish();
   }
+  if (process.env.FAKE_CLAUDE_ADDRESSED && text.includes('fenced `addressed` block')) {
+    // Review comments sent by Address, or the question what became of them: the report ($FAKE_CLAUDE_ADDRESSED, JSON).
+    const reply = `Done with the comments.\n\n\`\`\`addressed\n${process.env.FAKE_CLAUDE_ADDRESSED}\n\`\`\``;
+    await streamText(mid, reply);
+    record(reply, 'assistant', mid);
+    return finish();
+  }
   if (text.includes('```review-comments')) {
     // A check of someone else's pull request: a report, then the proposals ($FAKE_CLAUDE_REVIEW, JSON; default none).
     if (process.env.FAKE_CLAUDE_LOG) appendFileSync(`${process.env.FAKE_CLAUDE_LOG}.drafts`, `${JSON.stringify(text)}\n`);

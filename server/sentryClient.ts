@@ -58,7 +58,14 @@ const str = (s: unknown): string => (typeof s === 'string' ? s : '');
 const LEVELS: SentryLevel[] = ['fatal', 'error', 'warning', 'info', 'debug'];
 
 /** One issue from Sentry's list, with its numbers in one environment group. */
+/** Sentry's events per day over 14 days (`groupStatsPeriod=14d`), as [unix seconds, count] pairs; empty when it sent none. */
+function trendOf(raw: any): { at: string; count: number }[] {
+  const series: unknown[] = Array.isArray(raw?.stats?.['14d']) ? raw.stats['14d'] : [];
+  return series.flatMap((p) => (Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number' ? [{ at: new Date(p[0] * 1000).toISOString(), count: p[1] }] : []));
+}
+
 function issueOf(raw: any, env: MonitorEnv | null): SentryIssue {
+  const trend = env ? trendOf(raw) : [];
   const level = LEVELS.includes(raw?.level) ? raw.level : 'error';
   const status = raw?.status === 'resolved' || raw?.status === 'ignored' ? raw.status : 'unresolved';
   return {
@@ -73,7 +80,7 @@ function issueOf(raw: any, env: MonitorEnv | null): SentryIssue {
     ...(raw.issueType ? { type: clip(raw.issueType, 100) } : {}),
     status,
     ...(raw.substatus ? { substatus: clip(raw.substatus, 50) } : {}),
-    envs: env ? { [env]: { count: Number(raw.count) || 0, firstSeen: str(raw.firstSeen), lastSeen: str(raw.lastSeen) } } : {},
+    envs: env ? { [env]: { count: Number(raw.count) || 0, firstSeen: str(raw.firstSeen), lastSeen: str(raw.lastSeen), ...(trend.length ? { trend } : {}) } } : {},
   };
 }
 
@@ -265,7 +272,7 @@ export class SentryClient {
     const envs = MONITOR_ENVS.filter((e) => (f.env === 'both' || f.env === e) && s.environments[e].length);
     const query = sentryQuery(f);
     const reads = await Promise.all(
-      envs.map((env) => this.cached(this.url(s, `organizations/${s.org}/issues/`, [...this.scope(s, env), ['query', query], ['statsPeriod', f.period], ['sort', f.sort], ['limit', String(PAGE)]]), refresh).then((r) => ({ env, ...r }))),
+      envs.map((env) => this.cached(this.url(s, `organizations/${s.org}/issues/`, [...this.scope(s, env), ['query', query], ['statsPeriod', f.period], ['groupStatsPeriod', '14d'], ['sort', f.sort], ['limit', String(PAGE)]]), refresh).then((r) => ({ env, ...r }))),
     );
     const byId = new Map<string, SentryIssue>();
     for (const r of reads) {
@@ -323,8 +330,7 @@ export class SentryClient {
     const row = (Array.isArray(body) ? body : []).find((r: any) => String(r?.id) === issue.id);
     if (!row || !(Number(row.count) > 0)) return null;
     const [firstRelease, lastRelease] = await Promise.all([this.envRelease(s, issue.id, env, 'oldest', refresh), this.envRelease(s, issue.id, env, 'latest', refresh)]);
-    const series: unknown[] = Array.isArray(row.stats?.['14d']) ? row.stats['14d'] : [];
-    const trend = series.flatMap((p) => (Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number' ? [{ at: new Date(p[0] * 1000).toISOString(), count: p[1] }] : []));
+    const trend = trendOf(row);
     return { count: Number(row.count), firstSeen: str(row.firstSeen), lastSeen: str(row.lastSeen), ...(trend.length ? { trend } : {}), ...(firstRelease ? { firstRelease } : {}), ...(lastRelease ? { lastRelease } : {}) };
   }
 

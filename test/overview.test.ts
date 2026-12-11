@@ -142,9 +142,12 @@ describe('the board', () => {
     expect(b.mergedThisWeek.map((i) => i.id)).toEqual(['merged']);
   });
 
-  it('counts checks by the person’s verdict', () => {
-    const check = (id: string, result?: 'passed' | 'issues') => ({ id, skill: 's', sessionId: id, startedAt: ago(5), code: { head: 'h', tree: 't' }, ...(result ? { verdict: { result, at: ago(1) } } : {}) });
-    expect(checkCounts({ checks: [check('a', 'passed'), check('b', 'issues'), check('c'), check('d', 'passed')] })).toEqual({ passed: 2, issues: 1, pending: 1 });
+  it('counts checks by how they came out, not read counting as pending', () => {
+    const check = (id: string) => ({ id, skill: id, sessionId: id, startedAt: ago(5), code: { head: 'h', tree: 't' } });
+    const o = (checkId: string, verdict: 'passed' | 'issues' | null) => ({ checkId, skill: 's', verdict, stale: false });
+    const checks = [check('a'), check('b'), check('c'), check('d'), check('e')];
+    expect(checkCounts({ checks }, { checks: [o('a', 'passed'), o('b', 'issues'), o('c', null), o('d', 'passed')] })).toEqual({ passed: 2, issues: 1, pending: 2 });
+    expect(checkCounts({ checks }, undefined)).toEqual({ passed: 0, issues: 0, pending: 5 });
   });
 });
 

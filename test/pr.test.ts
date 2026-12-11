@@ -48,8 +48,8 @@ async function inReview(n: number, opts: { check?: boolean } = {}) {
   await call(`/projects/${projectId}/sessions/${r.sessionId}/review`, { method: 'POST' });
   if (opts.check !== false) {
     const c = (await call(`/projects/${projectId}/work/${item.id}/checks`, { method: 'POST', body: { skill: 'run-specs' } })).body;
+    // It proposes no fixes, so it passed (design-pass.md V1).
     await waitFor(() => factory.manager.get(c.sessionId).state.lastTurn, TURN, 'check');
-    await call(`/projects/${projectId}/work/${item.id}/checks/${c.checkId}/verdict`, { method: 'POST', body: { result: 'passed' } });
   }
   return { id: item.id as string, wt, sessionId: r.sessionId as string, branch: `worktree-eng-${n}-ticket-${n}` };
 }
@@ -174,16 +174,44 @@ describe('Create PR', () => {
     expect((await create(id, { branch: 'me/eng-4-ticket-4', confirm: true })).status).toBe(200);
   });
 
-  it('D7: asks before creating when checks are missing, failed or stale; never blocks once confirmed', async () => {
+  it('D7: asks before creating when checks are missing, have open fixes or are stale; never blocks once confirmed', async () => {
     const { id, wt } = await inReview(5, { check: false });
     const r = await create(id, { branch: 'me/eng-5-ticket-5' });
     expect(r.body).toMatchObject({ code: 'confirm', problems: ['No checks were run.'] });
-    const c = (await call(`/projects/${projectId}/work/${id}/checks`, { method: 'POST', body: { skill: 'run-specs' } })).body;
-    await waitFor(() => factory.manager.get(c.sessionId).state.lastTurn, TURN, 'check');
-    await call(`/projects/${projectId}/work/${id}/checks/${c.checkId}/verdict`, { method: 'POST', body: { result: 'issues' } });
+    // A check whose report proposes a fix: its verdict follows from that fix while it is open (V1).
+    process.env.FAKE_CLAUDE_FIXES = JSON.stringify([{ problem: 'Totals round per cart.', severity: 'major' }]);
+    try {
+      const c = (await call(`/projects/${projectId}/work/${id}/checks`, { method: 'POST', body: { skill: 'run-specs' } })).body;
+      await waitFor(() => factory.manager.get(c.sessionId).state.lastTurn, TURN, 'check');
+    } finally {
+      delete process.env.FAKE_CLAUDE_FIXES;
+    }
     commit(wt, 'after-check.ts');
-    expect((await create(id, { branch: 'me/eng-5-ticket-5' })).body.problems).toEqual(['/run-specs found issues.', '/run-specs checked older code.']);
+    expect((await create(id, { branch: 'me/eng-5-ticket-5' })).body.problems).toEqual(['/run-specs: 1 of 1 fixes still open.', '/run-specs checked older code.']);
     expect((await create(id, { branch: 'me/eng-5-ticket-5', confirm: true })).status).toBe(200);
+  });
+
+  it('V1: a check passes once its open fixes are resolved, and the newest run of a skill is the one that counts', async () => {
+    const { id } = await inReview(27, { check: false });
+    process.env.FAKE_CLAUDE_FIXES = JSON.stringify([{ problem: 'One thing.' }, { problem: 'Another.' }]);
+    let first: { checkId: string; sessionId: string };
+    try {
+      first = (await call(`/projects/${projectId}/work/${id}/checks`, { method: 'POST', body: { skill: 'run-specs' } })).body;
+      await waitFor(() => factory.manager.get(first.sessionId).state.lastTurn, TURN, 'check');
+    } finally {
+      delete process.env.FAKE_CLAUDE_FIXES;
+    }
+    const outcome = async () => (await call(`/projects/${projectId}/review/status`)).body.find((s: any) => s.itemId === id).checks;
+    expect(await outcome()).toEqual([expect.objectContaining({ checkId: first.checkId, fixes: { open: 2, total: 2 }, verdict: 'issues' })]);
+    const keys = (await call(`/projects/${projectId}/work/${id}/checks`)).body[0].fixes.map((f: any) => f.key);
+    await call(`/projects/${projectId}/work/${id}/checks/${first.checkId}/resolved`, { method: 'POST', body: { key: keys[0], resolved: true } });
+    expect(await outcome()).toEqual([expect.objectContaining({ fixes: { open: 1, total: 2 }, verdict: 'issues' })]);
+    await call(`/projects/${projectId}/work/${id}/checks/${first.checkId}/resolved`, { method: 'POST', body: { key: keys[1], resolved: true } });
+    expect(await outcome()).toEqual([expect.objectContaining({ fixes: { open: 0, total: 2 }, verdict: 'passed' })]);
+    // Run again, with nothing to fix: only the new run counts.
+    const again = (await call(`/projects/${projectId}/work/${id}/checks`, { method: 'POST', body: { skill: 'run-specs' } })).body;
+    await waitFor(() => factory.manager.get(again.sessionId).state.lastTurn, TURN, 'check again');
+    expect(await outcome()).toEqual([expect.objectContaining({ checkId: again.checkId, fixes: { open: 0, total: 0 }, verdict: 'passed' })]);
   });
 
   it('says how to sign in when gh is not signed in, and refuses an unusable branch name', async () => {

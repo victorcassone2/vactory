@@ -12,7 +12,7 @@ import type { SessionKind, SessionKindInfo, SessionListItem } from '../../shared
 import type { Attention, SessionStatus } from '../../shared/session';
 import type { Observation } from '../../shared/system';
 import type { TicketSummary } from '../../shared/tickets';
-import { isMerged, isNewComment, type PrActivity, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { isMerged, isNewComment, latestChecks, type PrActivity, type ReviewStatus, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { sessionTitle } from './format';
 
 /** What Vactory reports live about a session it holds (the store's `statuses`). */
@@ -138,27 +138,25 @@ export function board(items: WorkItemListed[], tickets: TicketSummary[] | null, 
   };
 }
 
-/** Checks by the person's verdict: passed, found issues, or no verdict yet. */
-export function checkCounts(item: Pick<WorkItem, 'checks'>) {
+/** Checks by how they came out (V1): passed, with open fixes, or neither yet (at work, stopped, no fix list, or not read). */
+export function checkCounts(item: Pick<WorkItem, 'checks'>, status: Pick<ReviewStatus, 'checks'> | undefined) {
   const c = { passed: 0, issues: 0, pending: 0 };
-  for (const k of item.checks) c[k.verdict ? k.verdict.result : 'pending']++;
+  for (const k of latestChecks(item.checks)) c[status?.checks.find((o) => o.checkId === k.id)?.verdict ?? 'pending']++;
   return c;
 }
 
-export const openFindings = (item: Pick<WorkItem, 'findings'>) => item.findings.filter((f) => f.status === 'open').length;
 
 // ------------------------------------------------------------------ activity
 
 export type ActivityTarget = { kind: 'session'; sessionId: string } | { kind: 'work'; item: Pick<WorkItem, 'id' | 'phase' | 'history' | 'sessions'> } | { kind: 'observation'; id: string };
 
-export type ActivityType = 'run' | 'phase' | 'check' | 'verdict' | 'finding' | 'review' | 'comments' | 'observation';
+export type ActivityType = 'run' | 'phase' | 'check' | 'finding' | 'review' | 'comments' | 'observation';
 
 /** What kind of thing each entry is about, said first on its second line. */
 export const ACTIVITY_LABEL: Record<ActivityType, string> = {
   run: 'Session',
   phase: 'Work',
   check: 'Check',
-  verdict: 'Check',
   finding: 'Finding',
   review: 'Pull request',
   comments: 'Pull request',
@@ -217,7 +215,6 @@ export function activity(input: { items: WorkItemListed[]; prActivity: Record<st
     i.history.forEach((h, n) => add({ key: `${i.id}:phase:${n}`, at: Date.parse(h.at), type: 'phase', ...phaseTitle(i, n), detail: name, target: work }));
     for (const c of i.checks) {
       add({ key: `${c.id}:start`, at: Date.parse(c.startedAt), type: 'check', title: `/${c.skill} started`, detail: name, target: { kind: 'session', sessionId: c.sessionId } });
-      if (c.verdict) add({ key: `${c.id}:verdict`, at: Date.parse(c.verdict.at), type: 'verdict', title: c.verdict.result === 'passed' ? `/${c.skill} passed` : `/${c.skill} found issues`, tone: c.verdict.result === 'passed' ? 'green' : 'amber', detail: name, target: work });
     }
     for (const f of i.findings) add({ key: `${f.id}:finding`, at: Date.parse(f.createdAt), type: 'finding', title: f.text, tone: f.status === 'open' ? 'amber' : undefined, detail: name, target: work });
 

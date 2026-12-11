@@ -247,3 +247,48 @@ export function releaseCommit(version: string | undefined): string | null {
   const m = /(?:^|[@+:/-])([0-9a-f]{40})$/.exec(version) ?? /^([0-9a-f]{40})(?:$|[@+])/.exec(version);
   return m ? m[1] : null;
 }
+
+/** Production first, then staging: the order Monitor shows environments in (design-pass.md: production matters most). */
+export const SHOWN_ENVS: readonly MonitorEnv[] = ['production', 'staging'];
+
+/**
+ * An error's title as Sentry gives it ("ScoreFailed: code=X, attempt=1"), split into the exception's name and
+ * its message, for a short title over a long message. A title that does not start with a name (letters, dots,
+ * colons, optionally after a [Tag]) followed by ": " is all name.
+ */
+export function splitTitle(title: string): { name: string; message: string } {
+  const m = /^((?:\[[^\]\n]{1,40}\]\s*)?[A-Za-z_][\w.:]*):\s+([\s\S]+)$/.exec(title.trim());
+  return m ? { name: m[1], message: m[2] } : { name: title.trim(), message: '' };
+}
+
+/** Events per day over the 14 days Sentry counted, summed across the environments shown; [] when it sent none. */
+export function dailyEvents(issue: Pick<SentryIssue, 'envs'>): number[] {
+  const byDay = new Map<string, number>();
+  for (const e of Object.values(issue.envs)) for (const t of e?.trend ?? []) byDay.set(t.at.slice(0, 10), (byDay.get(t.at.slice(0, 10)) ?? 0) + t.count);
+  return [...byDay].sort(([a], [b]) => a.localeCompare(b)).map(([, n]) => n);
+}
+
+const DAY = 86_400_000;
+
+/**
+ * Why the releases where an issue first appeared are a weak lead to its cause (design-pass.md V9); none when
+ * they are worth reading first. The release live when an issue first happened is where it first happened, not
+ * necessarily where its cause shipped: an error that waits on traffic or data can first happen long after.
+ * - Production saw it before staging: code reaches production through staging, so it did not ship with it.
+ * - Its stack trace has no frame of the project's code: no change can be tied to it by file.
+ * - Nothing shipped then changed a file its stack trace names.
+ */
+/** `hasAppFrames`: null when there is no stack trace to judge by (no event, or a performance issue). */
+export function releaseDoubts(issue: Pick<SentryIssue, 'envs'>, chains: Pick<ReleaseChain, 'state' | 'shipped'>[], hasAppFrames: boolean | null): string[] {
+  const out: string[] = [];
+  const prod = Date.parse(issue.envs.production?.firstSeen ?? '');
+  const stg = Date.parse(issue.envs.staging?.firstSeen ?? '');
+  if (prod && stg && stg - prod >= DAY) {
+    const days = Math.round((stg - prod) / DAY);
+    out.push(`Production saw it ${days} day${days === 1 ? '' : 's'} before staging. Code reaches production through staging, so the release live when it first happened did not bring its cause.`);
+  }
+  const shipped = chains.flatMap((c) => (c.state === 'linked' ? c.shipped : []));
+  if (hasAppFrames === false) out.push('Its stack trace has no frame of your code, so no change can be tied to it by file.');
+  else if (hasAppFrames && shipped.length && !shipped.some((s) => s.touchesStack)) out.push('None of the changes shipped then touched a file its stack trace names.');
+  return out;
+}

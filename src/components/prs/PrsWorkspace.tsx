@@ -7,21 +7,24 @@
  * and Merge are its outward actions, each on the person's click. Below Mine, every other open pull request in
  * the repository, whoever opened it; one that is not Vactory's work opens read-only.
  */
-import { Flag, GitMerge, GitPullRequest, LoaderCircle, RefreshCw, SquarePen, Upload } from 'lucide-react';
+import { Check, GitPullRequest, LoaderCircle, RefreshCw, X } from 'lucide-react';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { canCommit, isBotSummary, isMerged, isNewComment, newestFirst, PHASE_LABEL, reviewStatus, type CommentUse, type OpenPr, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItemListed } from '../../../shared/work';
+import { isBotSummary, isMerged, isNewComment, newestFirst, PHASE_LABEL, prNextStep, reviewStatus, type CommentUse, type OpenPr, type AddressedReport, type CommitInfo, type PrActivity, type PrCheck, type PrComment, type PrCommentReply, type WorkGitSummary, type WorkItem, type WorkItemListed } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { useClock } from '../../lib/clock';
-import { relativeTime } from '../../lib/format';
+import { relativeTime, shortAge } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
-import { addressComments, type AppState, hiddenAuthors, resolveThread, learnFromComments, loadPrActivity, loadOpenPr, loadOpenPrs, loadWork, markPrSeen, newComments, openPrsHref, pollPrs, mergedHref, setAuthorHidden, setShowMerged, showList, toast, useStore } from '../../lib/store';
-import { byNewestStart, SessionLine } from '../SessionLine';
+import { addressComments, type AppState, goToSession, hiddenAuthors, upsertWorkItem, resolveThread, learnFromComments, loadPrActivity, loadOpenPr, loadOpenPrs, loadWork, markPrSeen, newComments, openPrsHref, pollPrs, mergedHref, setAuthorHidden, setShowMerged, showList, toast, useStore } from '../../lib/store';
 import { DetailBar, IndexEmpty, IndexGroup, IndexLoading, IndexMore, IndexOpening, IndexPage, IndexRow } from '../IndexPage';
+import { SelectionBar, Sheet } from '../Sheet';
 import { UncommittedFiles } from '../review/UncommittedFiles';
+import { NextStepText, useWorkChanges } from '../review/ReviewWorkspace';
+import { PrWork } from './PrWork';
+import { isWorking } from '../../../shared/session';
 import { TicketButton } from '../tickets/TicketPopup';
 import { WorkTicketStatus } from '../TicketStatus';
 import type { DraftComment, PrReview } from '../../../shared/prReview';
-import { Discussion } from './Discussion';
+import { Discussion, outcomeFor, type Feedback } from './Discussion';
 import { MergeCard, MergedCard } from './MergeCard';
 import { MonitorCard } from '../monitor/MonitorCard';
 import { FilesChanged, PrChecks, usePrReview, YourReview } from './ReviewOthers';
@@ -87,7 +90,7 @@ function usePrsList() {
   return { open, others, merged, latest, showMerged, shown: showMerged ? [...open, ...latest] : open };
 }
 
-const COLUMNS = { id: 'Number', title: 'Pull request', ticket: 'Ticket', review: 'Review', checks: 'Checks', comments: 'Comments', time: 'Opened' };
+const COLUMNS = { id: 'Number', title: 'Pull request', next: 'Next step', ticket: 'Ticket', checks: 'CI', time: 'Opened' };
 
 /** Every merged pull request, the most recent first, a page at a time. */
 function MergedPage({ page, merged }: { page: number; merged: WorkItemListed[] }) {
@@ -125,7 +128,7 @@ function MergedPage({ page, merged }: { page: number; merged: WorkItemListed[] }
   );
 }
 
-const MERGED_COLUMNS = { id: 'Number', title: 'Pull request', ticket: 'Ticket', review: 'Into', checks: '', comments: '', time: 'Merged' };
+const MERGED_COLUMNS = { id: 'Number', title: 'Pull request', next: 'Into', ticket: 'Ticket', checks: '', time: 'Merged' };
 
 function PrsIndex({ list: { open, others, merged, latest, showMerged } }: { list: ReturnType<typeof usePrsList> }) {
   const seeAll = useStore((s) => mergedHref(s));
@@ -220,11 +223,15 @@ function PrsIndex({ list: { open, others, merged, latest, showMerged } }: { list
   );
 }
 
-/** `into`: among merged ones only, where the outcome would say the same each time; the branch it went into instead. */
+/**
+ * One of Mine: its next step, written out (shared/work.ts prNextStep), its ticket, and CI in a mark. `into`:
+ * among merged ones only, where the outcome would say the same each time; the branch it went into instead.
+ */
 function PrRow({ item, into = false }: { item: WorkItemListed; into?: boolean }) {
   const activity = useStore((s) => s.prs.activity[item.id]);
   const error = useStore((s) => s.prs.errors[item.id]);
   const fresh = useStore((s) => (item.phase === 'pr' ? newComments(s, item).length : 0));
+  const working = useStore((s) => item.sessions.filter((x) => x.role !== 'improve' && s.statuses[x.sessionId] && (isWorking(s.statuses[x.sessionId].status) || s.statuses[x.sessionId].background)).length);
   const title = item.title || 'Untitled work';
   // When it was opened; for a merged one, when that was. A pull request can go back to Review and return.
   const at = item.history.findLast((h) => h.phase === item.phase)?.at ?? item.updatedAt;
@@ -232,48 +239,63 @@ function PrRow({ item, into = false }: { item: WorkItemListed; into?: boolean })
     <IndexRow list="prs" id={item.id} title={title}>
       <span className="c-id">{item.pr?.number ? `#${item.pr.number}` : null}</span>
       <span className="c-title">
-        {fresh ? <i className="status-dot blue" role="img" aria-label="New comments since you last looked" /> : null}
+        {fresh ? <i className="status-dot blue" role="img" aria-label={`${fresh} new comment${fresh === 1 ? '' : 's'} since you last looked`} /> : null}
         <b>{title}</b>
-        {activity?.unpushed && item.phase === 'pr' ? <span className="index-chip amber">{activity.unpushed} not pushed</span> : null}
+      </span>
+      <span className="c-next">
+        {item.phase === 'done' ? (
+          into ? (
+            item.pr?.base
+          ) : (
+            'Merged'
+          )
+        ) : !activity ? (
+          <span className="muted">{error ? 'Could not read it from GitHub' : 'Reading from GitHub…'}</span>
+        ) : (
+          <NextStepText step={prNextStep(activity, { uncommitted: 0, working, sent: (item.prComments?.used ?? []).filter((u) => u.purpose === 'address').map((u) => u.commentId) })} />
+        )}
       </span>
       <span className="c-ticket">{item.ticket?.identifier}</span>
-      {item.phase === 'done' ? (
-        <span className="c-outcome">{into ? item.pr?.base : 'Merged'}</span>
-      ) : !activity ? (
-        <span className="c-outcome">{error ? 'Could not read it from GitHub' : 'Reading from GitHub…'}</span>
-      ) : (
-        <>
-          <span className="c-review">
-            <Decision pr={activity.pr} />
-          </span>
-          <span className="c-checks">
-            <CheckSummary checks={activity.merge.checks} />
-          </span>
-          <span className="c-comments">
-            {activity.comments.length || null}
-            {fresh ? <span className="ov-blue">{fresh} new</span> : null}
-          </span>
-        </>
-      )}
+      <span className="c-checks">{activity && item.phase === 'pr' ? <CiMark checks={activity.merge.checks} /> : null}</span>
       <span className="c-time">{relativeTime(Date.parse(at))}</span>
     </IndexRow>
   );
 }
 
-function Decision({ pr }: { pr: PrActivity['pr'] }) {
-  if (pr.isDraft) return <>Draft</>;
-  return <ReviewState pr={pr} />;
-}
-
-/** The worst of the checks on the latest commit: what failed, else what still runs, else that they passed. */
-function CheckSummary({ checks }: { checks: PrCheck[] }) {
+/** The worst of the checks on the latest commit, as a mark with its words for screen readers and on hover. */
+function CiMark({ checks }: { checks: PrCheck[] }) {
   const n = (state: PrCheck['state']) => checks.filter((c) => c.state === state).length;
-  if (n('failed')) return <span className="ov-red">✗ {n('failed')} failed</span>;
-  if (n('running')) return <span>○ {n('running')} running</span>;
-  return n('passed') ? <span className="ov-green">✓ Passed</span> : null;
+  if (n('failed')) return <X size={14} className="ov-red" role="img" aria-label={`${n('failed')} failed`} />;
+  if (n('running')) return <LoaderCircle size={13} className="spin muted" role="img" aria-label={`${n('running')} running`} />;
+  return n('passed') ? <Check size={14} className="ov-green" role="img" aria-label="Passed" /> : null;
 }
 
 // ------------------------------------------------------------------ one pull request
+
+/**
+ * What became of the comments sent to PR sessions (V7): read when the page opens, when one of its PR sessions
+ * changes state (a turn ending is when it reports), and when comments are sent. `ask` asks a session that did
+ * not say to report, by message.
+ */
+function useAddressed(item: WorkItemListed) {
+  const projectId = useStore((s) => s.projectId);
+  const changed = useStore((s) => item.sessions.filter((x) => x.role === 'pr').map((x) => `${s.statuses[x.sessionId]?.status ?? ''}${s.statuses[x.sessionId]?.turnEndedAt ?? ''}`).join('|'));
+  const sent = item.prComments?.used.length ?? 0;
+  const [report, setReport] = useState<AddressedReport | null>(null);
+  useEffect(() => {
+    if (!sent) return setReport(null);
+    let alive = true;
+    void api<AddressedReport>(`/projects/${projectId}/work/${item.id}/pr/addressed`).then((r) => alive && setReport(r), () => {});
+    return () => {
+      alive = false;
+    };
+  }, [projectId, item.id, changed, sent]);
+  const ask = async (sessionId: string) => {
+    upsertWorkItem((await api<{ item: WorkItem }>(`/projects/${projectId}/work/${item.id}/pr/addressed`, { method: 'POST', body: { sessionId } })).item);
+    toast('Asked the session what became of each comment. It answers when its turn ends.', 'info', { label: 'Open', run: () => void goToSession(sessionId) });
+  };
+  return { report, ask };
+}
 
 /** The checkout's state now (uncommitted files, with what Commit needs), read again when a session's turn ends, the pull request is read, or on request. */
 function useWorkGit(item: WorkItemListed) {
@@ -299,6 +321,13 @@ function PrScreen({ item, bar }: { item: WorkItemListed; bar: ReactNode }) {
   // What was new when the person opened the pull request stays marked while they look at it.
   const [seenBefore] = useState(item.prComments?.seenAt);
   const [chosen, setChosen] = useState<string[]>([]);
+  /** The Address or Learn sheet, with the note it opens with. */
+  const [sheet, setSheet] = useState<{ kind: 'address' | 'learn'; notes: string; purpose?: 'merge-base' } | null>(null);
+  const [git, reloadGit] = useWorkGit(item);
+  const push = usePush(item);
+  const addressed = useAddressed(item);
+  // The branch's commits, to say what each request to Claude brought (V10).
+  const [changes] = useWorkChanges(item);
 
   // Read on opening, and again when a session's turn ends (commits change what is unpushed; GitHub is asked at most once a minute).
   useEffect(() => {
@@ -313,14 +342,15 @@ function PrScreen({ item, bar }: { item: WorkItemListed; bar: ReactNode }) {
     <>
       <main className="main">
         {bar}
-        <PrMain item={item} activity={activity} error={error} seenBefore={seenBefore} chosen={chosen} setChosen={setChosen} />
+        <PrMain item={item} activity={activity} error={error} seenBefore={seenBefore} chosen={chosen} setChosen={setChosen} git={git} reloadGit={reloadGit} push={push} addressed={addressed} onSheet={(kind) => setSheet({ kind, notes: '' })} />
       </main>
-      <PrPanel item={item} activity={activity} chosen={chosen} setChosen={setChosen} />
+      <PrPanel item={item} activity={activity} git={git} push={push} report={addressed.report} commits={changes?.commits ?? []} onAddress={(notes) => setSheet({ kind: 'address', notes, purpose: 'merge-base' })} />
+      {sheet ? <AddressSheet item={item} kind={sheet.kind} initial={sheet.notes} purpose={sheet.purpose} chosen={chosen} onClose={() => setSheet(null)} onDone={() => (setChosen([]), setSheet(null))} /> : null}
     </>
   );
 }
 
-function PrMain({ item, activity, error, seenBefore, chosen, setChosen }: { item: WorkItemListed; activity?: PrActivity; error?: string; seenBefore?: string; chosen: string[]; setChosen: (ids: string[]) => void }) {
+function PrMain({ item, activity, error, seenBefore, chosen, setChosen, git, reloadGit, push, addressed, onSheet }: { item: WorkItemListed; activity?: PrActivity; error?: string; seenBefore?: string; chosen: string[]; setChosen: (ids: string[]) => void; git: WorkGitSummary | null; reloadGit: () => void; push: PushState; addressed: ReturnType<typeof useAddressed>; onSheet: (kind: 'address' | 'learn') => void }) {
   const hidden = useStore(hiddenAuthors);
   const [refreshing, setRefreshing] = useState(false);
   const pr = item.pr!;
@@ -337,6 +367,33 @@ function PrMain({ item, activity, error, seenBefore, chosen, setChosen }: { item
   const isNewMessage = (m: { you: boolean; createdAt: string }) => !m.you && (!seenBefore || Date.parse(m.createdAt) > Date.parse(seenBefore));
   const add = (ids: string[]) => setChosen([...new Set([...chosen, ...ids])]);
   const unresolvedIds = unresolved.map((c) => c.id);
+  const outcomeOf = (c: PrComment) => outcomeFor(c, addressed.report);
+  // Fixed, pushed and still open on GitHub: ready to be resolved, all at once.
+  const fixedAndPushed = activity && activity.unpushed === 0 ? unresolved.filter((c) => outcomeOf(c)?.outcome === 'fixed') : [];
+  const [resolvingAll, setResolvingAll] = useState(false);
+  // The chosen ones that are open review threads: only a thread can be resolved on GitHub.
+  const resolvable = (activity?.comments ?? []).filter((c) => chosen.includes(c.id) && c.thread && !c.thread.resolved);
+  async function resolveChosen() {
+    setResolvingAll(true);
+    try {
+      for (const c of resolvable) await resolveThread(item.id, c.id, true);
+      setChosen(chosen.filter((x) => !resolvable.some((c) => c.id === x)));
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setResolvingAll(false);
+    }
+  }
+  async function resolveFixed() {
+    setResolvingAll(true);
+    try {
+      for (const c of fixedAndPushed) await resolveThread(item.id, c.id, true);
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    } finally {
+      setResolvingAll(false);
+    }
+  }
   const newIds = shown.filter((c) => isNewComment(c, seenBefore)).map((c) => c.id);
 
   return (
@@ -377,24 +434,71 @@ function PrMain({ item, activity, error, seenBefore, chosen, setChosen }: { item
           </p>
         ) : null}
 
-        {activity ? (
+        {item.phase === 'pr' && git && !git.checkedOutInstead && git.uncommitted.length ? (
+          <section className="card">
+            <UncommittedFiles item={item} git={git} reload={reloadGit} push={{ run: push.run, waiting: !!activity && activity.unpushed !== 0, busy: push.busy }} />
+          </section>
+        ) : null}
+        {push.refused ? (
+          <div className="pr-blocked push-refused">
+            <p>{push.refused}</p>
+          </div>
+        ) : null}
+
+        {activity && item.phase === 'pr' && unresolvedIds.length + newIds.length > 0 ? (
           <div className="prs-toolbar">
-            <span className="small">{chosen.length ? `${chosen.length} chosen` : 'Choose comments for Claude'}</span>
-            <button className="link" disabled={!unresolvedIds.length} onClick={() => add(unresolvedIds)}>
-              Select unresolved
-            </button>
-            <button className="link" disabled={!newIds.length} onClick={() => add(newIds)} title="Comments since you last looked">
-              Select new
-            </button>
-            {chosen.length ? (
-              <button className="link" onClick={() => setChosen([])}>
-                Clear
+            <span className="spacer" />
+            {fixedAndPushed.length ? (
+              <button className="secondary bordered tiny" disabled={resolvingAll} onClick={() => void resolveFixed()} title="Resolve on GitHub the threads Claude says it fixed, now that the fixes are pushed">
+                {resolvingAll ? <LoaderCircle size={11} className="spin" /> : <Check size={11} />} Resolve {fixedAndPushed.length} fixed
+              </button>
+            ) : null}
+            {unresolvedIds.length ? (
+              <button className="link" onClick={() => add(unresolvedIds)}>
+                Select all unresolved
+              </button>
+            ) : null}
+            {newIds.length ? (
+              <button className="link" onClick={() => add(newIds)} title="Comments since you last looked">
+                Select new
               </button>
             ) : null}
           </div>
         ) : null}
 
-        {activity ? <PrComments comments={activity.comments} isNew={isNewMessage} used={item.prComments?.used} chosen={chosen} setChosen={setChosen} onResolve={item.phase === 'pr' ? (c, resolved) => resolveThread(item.id, c.id, resolved) : undefined} /> : null}
+        {activity ? (
+          <PrComments
+            comments={activity.comments}
+            isNew={isNewMessage}
+            used={item.prComments?.used}
+            chosen={chosen}
+            setChosen={setChosen}
+            onResolve={item.phase === 'pr' ? (c, resolved) => resolveThread(item.id, c.id, resolved) : undefined}
+            feedback={{ report: addressed.report, unpushed: activity.unpushed, ask: addressed.ask, onPush: item.phase === 'pr' ? push.run : undefined }}
+          />
+        ) : null}
+        <SelectionBar count={chosen.length} noun={['comment chosen', 'comments chosen']} onClear={() => setChosen([])}>
+          <button className="link" onClick={() => onSheet('learn')} title="An observation in Improve, and Investigate with Claude (Plan mode) over the work, from the ticket to these comments">
+            Learn from these
+          </button>
+          <button
+            className="link"
+            onClick={() => newTicket({ source: { kind: 'comments', workItemId: item.id, commentIds: chosen }, from: `${chosen.length === 1 ? 'A comment' : `${chosen.length} comments`} on ${item.pr?.number ? `#${item.pr.number}` : 'the pull request'}` })}
+            title="A ticket of its own, for a follow-up that does not belong in this pull request"
+          >
+            Create ticket
+          </button>
+          {item.phase === 'pr' && resolvable.length ? (
+            <button className="link" disabled={resolvingAll} onClick={() => void resolveChosen()} title={resolvable.length < chosen.length ? `Resolves the ${resolvable.length} open threads on GitHub; the others are not threads` : 'Resolves them on GitHub'}>
+              {resolvingAll ? <LoaderCircle size={11} className="spin" /> : null} Resolve{resolvable.length < chosen.length ? ` ${resolvable.length}` : ''}
+            </button>
+          ) : null}
+          {item.phase === 'pr' ? (
+            <button className="primary tiny" onClick={() => onSheet('address')}>
+              Address…
+            </button>
+          ) : null}
+        </SelectionBar>
       </article>
     </div>
   );
@@ -417,13 +521,13 @@ function commentGroups(comments: PrComment[], hidden: string[]) {
  * A pull request's comments as discussions, in their groups; bots' summaries folded; and whose are hidden. With
  * `setChosen` (the pull request of a piece of work), each can be chosen for Claude.
  */
-function PrComments({ comments, isNew, used, chosen = [], setChosen, onResolve }: { comments: PrComment[]; isNew: (m: PrCommentReply) => boolean; used?: CommentUse[]; chosen?: string[]; setChosen?: (ids: string[]) => void; onResolve?: (c: PrComment, resolved: boolean) => Promise<void> }) {
+function PrComments({ comments, isNew, used, chosen = [], setChosen, onResolve, feedback }: { comments: PrComment[]; isNew: (m: PrCommentReply) => boolean; used?: CommentUse[]; chosen?: string[]; setChosen?: (ids: string[]) => void; onResolve?: (c: PrComment, resolved: boolean) => Promise<void>; feedback?: Feedback }) {
   const hidden = useStore(hiddenAuthors);
   const [summariesShown, setSummariesShown] = useState(false);
   const { shown, groups, summaries } = commentGroups(comments, hidden);
   const hiddenCounts = hidden.map((a) => [a, comments.filter((c) => c.author === a).length] as const).filter(([, n]) => n > 0);
   const card = (c: PrComment, folded = false) => (
-    <Discussion key={c.id} c={c} used={used} isNew={isNew} startFolded={folded} checked={chosen.includes(c.id)} onCheck={setChosen && ((on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id)))} onResolve={c.thread && onResolve ? (resolved) => onResolve(c, resolved) : undefined} />
+    <Discussion key={c.id} c={c} used={used} isNew={isNew} startFolded={folded} checked={chosen.includes(c.id)} onCheck={setChosen && ((on) => setChosen(on ? [...chosen, c.id] : chosen.filter((x) => x !== c.id)))} onResolve={c.thread && onResolve ? (resolved) => onResolve(c, resolved) : undefined} feedback={feedback} />
   );
   return (
     <>
@@ -462,91 +566,38 @@ function PrComments({ comments, isNew, used, chosen = [], setChosen, onResolve }
 
 // ------------------------------------------------------------------ what the person does with the comments
 
-function PrPanel({ item, activity, chosen, setChosen }: { item: WorkItemListed; activity?: PrActivity; chosen: string[]; setChosen: (ids: string[]) => void }) {
-  const [notes, setNotes] = useState('');
-  const [newSession, setNewSession] = useState(false);
-  const [busy, setBusy] = useState<'address' | 'learn' | null>(null);
+/** The rail: what stands between the pull request and Merge (with Push and Merge), then its sessions. */
+function PrPanel({ item, activity, git, push, report, commits, onAddress }: { item: WorkItemListed; activity?: PrActivity; git: WorkGitSummary | null; push: PushState; report: AddressedReport | null; commits: CommitInfo[]; onAddress: (notes: string) => void }) {
   const open = item.phase === 'pr';
-  const [git, reloadGit] = useWorkGit(item);
-
-  async function act(kind: 'address' | 'learn') {
-    setBusy(kind);
-    try {
-      if (kind === 'address') await addressComments(item.id, { comments: chosen, notes, newSession });
-      else await learnFromComments(item.id, { comments: chosen, notes });
-      setChosen([]);
-      setNotes('');
-    } catch (err) {
-      toast((err as Error).message, 'error');
-    } finally {
-      setBusy(null);
-    }
-  }
-
   return (
     <aside className="inspector" aria-label="The pull request">
       <div className="panel">
         {item.phase === 'done' && item.pr?.state === 'merged' ? <MergedCard item={item} /> : null}
-        <MonitorCard itemId={item.id} phase={item.phase} />
-        {open && activity ? <MergeCard item={item} activity={activity} git={git} /> : null}
+        {open && activity ? <MergeCard item={item} activity={activity} git={git} push={push} onAddress={onAddress} /> : null}
         {open && !activity ? (
           <section className="card">
-            <h3>Merge</h3>
-            <button className="primary wide" disabled>
-              <GitMerge size={13} /> Merge into {item.pr!.base}
-            </button>
-            <p className="small">Reading from GitHub…</p>
+            <h3>Before it can merge</h3>
+            <p className="small">
+              <LoaderCircle size={11} className="spin" /> Reading from GitHub…
+            </p>
           </section>
         ) : null}
-        <section className="card">
-          <h3>{chosen.length ? `${chosen.length} comment${chosen.length === 1 ? '' : 's'} chosen` : 'No comments chosen'}</h3>
-          <textarea className="field" rows={4} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes for Claude (optional)" aria-label="Notes for Claude" />
-          {open && item.sessions.some((s) => s.role === 'pr') ? (
-            <label className="check-line">
-              <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> In a new session
-            </label>
-          ) : null}
-          <div className="flex comment-actions">
-            <button className="secondary bordered tiny" disabled={!chosen.length || !!busy} onClick={() => void act('learn')} title="An observation in Improve, and Investigate with Claude (Plan mode) over the work, from the ticket to these comments">
-              {busy === 'learn' ? <LoaderCircle size={11} className="spin" /> : <Flag size={11} />} Learn from these
-            </button>
-            <button
-              className="secondary bordered tiny"
-              disabled={!chosen.length}
-              onClick={() => newTicket({ source: { kind: 'comments', workItemId: item.id, commentIds: chosen }, from: `${chosen.length === 1 ? 'A comment' : `${chosen.length} comments`} on ${item.pr?.number ? `#${item.pr.number}` : 'the pull request'}` })}
-              title="A ticket of its own, for a follow-up that does not belong in this pull request"
-            >
-              <SquarePen size={11} /> Create ticket
-            </button>
-            <span className="spacer" />
-            {open ? (
-              <button className="primary tiny" disabled={(!chosen.length && !notes.trim()) || !!busy} onClick={() => void act('address')}>
-                {busy === 'address' ? <LoaderCircle size={11} className="spin" /> : null} Address
-              </button>
-            ) : null}
-          </div>
-        </section>
-        {open ? <PushCard item={item} activity={activity} git={git} reloadGit={reloadGit} /> : null}
-        <PrSessions item={item} />
+        <PrWork item={item} report={report} comments={activity?.comments ?? []} commits={commits} />
+        <MonitorCard itemId={item.id} phase={item.phase} />
       </div>
     </aside>
   );
 }
 
-/** Push (M2): git push origin <branch>, on a click, never with force. There while the pull request is open, also when there is nothing to push, so that it can be found and says so. With uncommitted files, the same click commits the ones the person ticks. */
-function PushCard({ item, activity, git, reloadGit }: { item: WorkItemListed; activity?: PrActivity; git: WorkGitSummary | null; reloadGit: () => void }) {
+type PushState = ReturnType<typeof usePush>;
+
+/** Push (M2): git push origin <branch>, on a click, never with force. What git or GitHub refused is said where the person pushed. */
+function usePush(item: WorkItemListed) {
   const projectId = useStore((s) => s.projectId);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<string | null>(null);
-  const branch = item.pr!.branch;
-  // Null: the pull request is read, but not whether origin has every commit. Push then finds out.
-  const unpushed = activity?.unpushed;
-  // In the project's folder, uncommitted files belong to the work only while its branch is checked out.
-  const uncommitted = git && !git.checkedOutInstead ? git.uncommitted : [];
-  const waiting = !!activity && unpushed !== 0;
-  if (!activity && !uncommitted.length && !refused) return null;
-
-  async function push() {
+  const branch = item.pr?.branch;
+  async function run() {
     setBusy(true);
     setRefused(null);
     try {
@@ -560,45 +611,51 @@ function PushCard({ item, activity, git, reloadGit }: { item: WorkItemListed; ac
       void loadPrActivity(item.id);
     }
   }
-
-  return (
-    <section className="card">
-      <h3>Push</h3>
-      {unpushed ? (
-        <p className="small">
-          {unpushed} commit{unpushed === 1 ? '' : 's'} to push
-        </p>
-      ) : unpushed === 0 && !uncommitted.length ? (
-        <p className="small">Nothing to push</p>
-      ) : null}
-      {refused ? (
-        <div className="pr-blocked push-refused">
-          <p>{refused}</p>
-        </div>
-      ) : null}
-      {uncommitted.length ? <UncommittedFiles item={item} git={git!} reload={reloadGit} push={{ run: push, waiting, busy }} /> : null}
-      {uncommitted.some(canCommit) ? null : (
-        <>
-          <button className="primary wide" style={{ marginTop: 8 }} disabled={busy || !waiting} onClick={() => void push()} title={`git push origin ${branch}, never with force`}>
-            {busy ? <LoaderCircle size={13} className="spin" /> : <Upload size={13} />} Push
-          </button>
-        </>
-      )}
-    </section>
-  );
+  return { run, busy, refused };
 }
 
-function PrSessions({ item }: { item: WorkItemListed }) {
-  const learned = new Set((item.prComments?.used ?? []).filter((u) => u.purpose === 'learn').map((u) => u.sessionId));
-  const list = item.sessions.filter((s) => s.role === 'pr' || (s.role === 'improve' && learned.has(s.sessionId)));
+/** Address (the chosen comments, and a note, to the PR session) or Learn from these, in a sheet: the note is the person's, the comments go as GitHub has them. */
+/** `purpose`: merge-base when it was opened to bring the base branch in (V10), so the rail can say so. */
+function AddressSheet({ item, kind, initial, purpose, chosen, onClose, onDone }: { item: WorkItemListed; kind: 'address' | 'learn'; initial: string; purpose?: 'merge-base'; chosen: string[]; onClose: () => void; onDone: () => void }) {
+  const [notes, setNotes] = useState(initial);
+  const [newSession, setNewSession] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const n = chosen.length;
+  const what = n ? `${n} comment${n === 1 ? '' : 's'}` : 'a note';
+  async function go() {
+    setBusy(true);
+    try {
+      if (kind === 'address') await addressComments(item.id, { comments: chosen, notes, newSession, ...(purpose ? { purpose } : {}) });
+      else await learnFromComments(item.id, { comments: chosen, notes });
+      onDone();
+    } catch (err) {
+      toast((err as Error).message, 'error');
+      setBusy(false);
+    }
+  }
   return (
-    <section className="card">
-      <h3>Sessions</h3>
-      {list.length === 0 ? <p className="small">None yet.</p> : null}
-      {byNewestStart(list).map((l) => (
-        <SessionLine key={l.sessionId} sessionId={l.sessionId} label={l.role === 'pr' ? 'PR' : 'Learn'} createdAt={l.createdAt} />
-      ))}
-    </section>
+    <Sheet
+      title={kind === 'address' ? `Address ${what}` : `Learn from ${what}`}
+      subtitle={kind === 'address' ? 'The PR session gets the comments as GitHub has them, with your note first.' : 'An observation in Improve, investigated with Claude in Plan mode: where in the work this should have been caught.'}
+      onClose={onClose}
+      actions={
+        <>
+          <button className="secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button className="primary" disabled={busy || (kind === 'address' && !n && !notes.trim()) || (kind === 'learn' && !n)} onClick={() => void go()}>
+            {busy ? <LoaderCircle size={12} className="spin" /> : null} {kind === 'address' ? 'Address' : 'Learn'}
+          </button>
+        </>
+      }
+    >
+      <textarea className="field" rows={5} autoFocus value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={kind === 'address' ? 'Notes for Claude (optional)' : 'What do you want to understand? (optional)'} aria-label="Notes for Claude" />
+      {kind === 'address' && item.sessions.some((s) => s.role === 'pr') ? (
+        <label className="check-line">
+          <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> In a new session
+        </label>
+      ) : null}
+    </Sheet>
   );
 }
 
@@ -739,7 +796,12 @@ function OpenPrScreen({ number, bar }: { number: number; bar: ReactNode }) {
             <div className="review-meta">
               <span className={`tag ${state === 'merged' ? 'green' : state === 'closed' ? 'red' : ''}`}>{state === 'merged' ? 'Merged' : state === 'closed' ? 'Closed' : (pr?.isDraft ?? listed?.isDraft) ? 'Draft' : 'Open'}</span>
               {pr && state === 'open' && !pr.isDraft ? <ReviewState pr={pr} tag /> : null}
-              {author ? <span className="small">by {listed?.you ? 'you' : author}</span> : null}
+              {author ? (
+                <span className="small" title={listed?.createdAt ? `Opened ${new Date(listed.createdAt).toLocaleString()}` : undefined}>
+                  by {listed?.you ? 'you' : author}
+                  {listed?.createdAt ? `, ${shortAge(Date.parse(listed.createdAt))}` : ''}
+                </span>
+              ) : null}
               {url ? (
                 <a className="link" href={url} target="_blank" rel="noopener noreferrer">
                   On GitHub ↗

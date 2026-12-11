@@ -417,10 +417,11 @@ describe('Checks (Step 4)', () => {
     expect(reports).toEqual([{ checkId, finished: true, run: { state: 'finished', at: expect.any(String) }, excerpt: expect.stringContaining('Echo: /run-specs'), fixes: [] }]);
     expect(reports[0].excerpt).not.toContain('```fixes');
     expect(text).toContain('```fixes');
-    // The person decides.
-    expect((await call(`/projects/${projectId}/work/${item.id}/checks/${checkId}/verdict`, { method: 'POST', body: { result: 'passed' } })).body.checks[0].verdict).toMatchObject({ result: 'passed' });
-    expect((await call(`/projects/${projectId}/work/${item.id}/checks/${checkId}/verdict`, { method: 'POST', body: { result: 'maybe' } })).status).toBe(400);
-    expect((await call(`/projects/${projectId}/work/${item.id}/checks/nope/verdict`, { method: 'POST', body: { result: 'passed' } })).status).toBe(400);
+    // Its verdict follows from its fixes (design-pass.md V1): it proposes none, so it passed. Nothing sets or stores one.
+    const status = (await call(`/projects/${projectId}/review/status`)).body.find((s: any) => s.itemId === item.id);
+    expect(status.checks).toEqual([{ checkId, skill: 'run-specs', state: 'finished', fixes: { open: 0, total: 0 }, verdict: 'passed', stale: false }]);
+    expect((await call(`/projects/${projectId}/work/${item.id}/checks/${checkId}/verdict`, { method: 'POST', body: { result: 'passed' } })).status).toBe(404);
+    expect((await factory.work.get(projectId, item.id)).checks[0]).not.toHaveProperty('verdict');
   });
 
   it('F1–F5: a check proposes fixes; the ones chosen go, in the message as edited, to the work session; the work stays in Review', async () => {
@@ -583,7 +584,7 @@ describe('Findings and the improvement loop (Step 5)', () => {
     expect(prompt).toContain("What Claude was asked: Let's start work on Linear ticket ENG-43: Second ticket");
     expect(prompt).toContain('Changes against origin/staging:');
     expect(prompt).toContain('Skills that session used (observed): none observed');
-    expect(prompt).toContain(`Checks run in Review:\n- /run-specs: no verdict, session ${checkSession}`);
+    expect(prompt).toContain(`Checks run in Review (fixes counted by Vactory from each report's fix list):\n- /run-specs: nothing to fix, session ${checkSession}`);
     expect(prompt).toContain('Findings in Review:\n- [open] Empty search crashes\nnil.name in app/search.ts (from /run-specs)');
     expect(prompt).toContain('most likely originated');
     const obs = (await call(`/projects/${projectId}/improve`)).body.observations.find((o: any) => o.id === r.observation.id);

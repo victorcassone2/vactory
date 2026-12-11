@@ -3,19 +3,18 @@
  * the review's commit, read with local git (Files changed); the person's checks, run in a checkout of that
  * commit (Checks); and Your review: drafts, the text and the decision, posted only by Submit review (R1).
  */
-import { ExternalLink, FoldVertical, LoaderCircle, MessageSquarePlus, Pencil, UnfoldVertical, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, ExternalLink, FoldVertical, Info, LoaderCircle, MessageSquarePlus, Pencil, UnfoldVertical, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { EVENT_LABEL, placeLabel, prCheckIsStale, type CommentPlace, type DiffRow, type DraftComment, type PrChanges, type PrCheckReport, type PrReview, type Proposal, type ReviewEvent } from '../../../shared/prReview';
 import type { PrComment, PrRead } from '../../../shared/work';
 import { api, ApiError } from '../../lib/api';
 import { relativeTime } from '../../lib/format';
-import { loadOpenPr, loadOpenPrs, loadReviewSkills, openSessionTab, sessionHref, setSkillPref, toast, useStore } from '../../lib/store';
+import { loadOpenPr, loadOpenPrs, loadReviewSkills, openSessionTab, setSkillPref, toast, useStore } from '../../lib/store';
 import { DiffLines, LETTER, rangePlace, rowPlace } from '../DiffView';
 import { Markdown } from '../Markdown';
-import { StatusDot } from '../StatusDot';
-import { CheckRunDetail, checkRunLabel, ReportText, useCheckReports } from '../review/CheckRun';
-import { suggestCheck } from '../review/ReviewChecks';
-import { SkillButtons } from '../SkillChooser';
+import { CheckCard, RunCheckMenu, useCheckReports } from '../review/CheckRun';
+import { checkSkill, severityTone, suggestCheck } from '../review/ReviewChecks';
+import { MenuButton, Popover } from '../Sheet';
 import { EvidenceLabel } from '../viz/Evidence';
 import { Discussion } from './Discussion';
 
@@ -286,7 +285,10 @@ function PrFile({ rv, file, open, toggle, threads }: { rv: PrReviewState; file: 
 
 // ------------------------------------------------------------------ Checks
 
-/** R-D8's warning, then one button per skill; each check's report and what it proposes (R-D7). No verdicts here (R-D11). */
+/**
+ * R-D8's warning, then the checks: one card per check (the shared CheckCard), each with what it proposes. No
+ * verdicts here (R-D11). Run a check starts one (V3); nothing is posted from a check without a click (V4).
+ */
 export function PrChecks({ rv, onSummary }: { rv: PrReviewState; onSummary: (text: string) => void }) {
   const projectId = useStore((s) => s.projectId);
   const skills = useStore((s) => s.reviewSkillList);
@@ -304,8 +306,14 @@ export function PrChecks({ rv, onSummary }: { rv: PrReviewState; onSummary: (tex
     rv.setReview(r.review);
     toast(`/${skill} is checking the pull request in its own session.`, 'info', { label: 'Open', run: () => openSessionTab(r.sessionId) });
   };
+  const newest = [...checks].reverse();
+  const proposed = newest.reduce((n, x) => n + (reports[x.id]?.proposals?.length ?? 0), 0);
+  const lastRun = (skill: string) => {
+    const x = newest.find((k) => k.skill === skill);
+    return x ? relativeTime(Date.parse(x.startedAt)).toLowerCase() : undefined;
+  };
   return (
-    <>
+    <div className="review-checks">
       {c.warnings.length ? (
         <div className="notice warn-notice">
           <b>Before you run a check:</b>
@@ -314,68 +322,57 @@ export function PrChecks({ rv, onSummary }: { rv: PrReviewState; onSummary: (tex
           ))}
         </div>
       ) : null}
-      <SkillButtons
-        title="Checks"
-        intro={`Each starts its own Claude Code session in a checkout of ${short(c.head)} with no branch (.claude/worktrees/pr-…), in your default permission mode: their code runs there. Claude reports and proposes comments; nothing is posted from it.`}
-        skills={skills.map((s) => (s.source === 'yours' ? s : { ...s, description: `${s.description || 'Command'} · ${s.source === 'plugin' ? s.scopeLabel : 'reported by Claude Code'}` }))}
-        pref={pref}
-        suggest={suggestCheck}
-        suggestNote="Suggested because they mention verifying, reviewing, specs, tests or pull requests."
-        emptyHint="that verify or review a change."
-        onChoose={(names) => setSkillPref('reviewSkills', names)}
-        run={run}
-      >
-        {[...checks].reverse().map((x) => (
-          <PrCheckRow key={x.id} rv={rv} check={x} report={reports[x.id]} onSummary={onSummary} again={() => run(x.skill)} />
-        ))}
-      </SkillButtons>
-    </>
-  );
-}
-
-function PrCheckRow({ rv, check, report, onSummary, again }: { rv: PrReviewState; check: PrReview['checks'][number]; report?: PrCheckReport; onSummary: (text: string) => void; again: () => Promise<void> }) {
-  const p = checkRunLabel(report?.run);
-  const href = useStore((s) => sessionHref(s, check.sessionId));
-  const stale = !!rv.review && prCheckIsStale(check, rv.review);
-  return (
-    <div className="check-row">
-      <div className="flex">
-        <StatusDot tone={p.tone} />
-        <b>/{check.skill}</b>
-        <span className="small">
-          {p.label ? `${p.label} · ` : ''}
-          started {relativeTime(Date.parse(check.startedAt)).toLowerCase()} · on {short(check.code.head)}
-        </span>
+      <div className="checks-head">
+        <h2>Checks</h2>
+        {proposed ? <span className="small">{plural(proposed, 'comment')} proposed</span> : null}
         <span className="spacer" />
-        <a className="link" href={href} target="_blank" rel="noopener">
-          Open ↗
-        </a>
+        <RunCheckMenu skills={skills.map(checkSkill)} pref={pref} suggest={suggestCheck} lastRun={lastRun} onChoose={(names) => setSkillPref('reviewSkills', names)} run={run} primary={!checks.length} />
       </div>
-      {stale ? <p className="check-stale">Your review moved to another commit since this check</p> : null}
-      {report ? <CheckRunDetail run={report.run} excerpt={report.excerpt} sessionId={check.sessionId} stale={stale} again={again} /> : null}
-      {report?.finished && report.excerpt ? (
-        <>
-          <ReportText text={report.excerpt} />
-          <EvidenceLabel evidence="agent-reported" />
-        </>
-      ) : null}
-      {report?.finished && report.proposals === null ? <p className="small">No proposals: the reply has no valid review-comments block.</p> : null}
-      {!stale && report?.proposals?.length ? (
-        <div className="proposals">
-          <p className="small">{plural(report.proposals.length, 'proposed comment')}</p>
-          {report.proposals.map((x) => (
-            <ProposalCard key={x.key} rv={rv} checkId={check.id} proposal={x} onSummary={onSummary} />
-          ))}
-        </div>
-      ) : null}
+      <p className="small checks-safety">
+        <Info size={13} /> Checks run this pull request’s code on your Mac, in a checkout of {short(c.head)} with no branch, in your default permission mode. Nothing is posted to GitHub until you choose.
+      </p>
+      {newest.map((x) => (
+        <PrCheckCard key={x.id} rv={rv} check={x} report={reports[x.id]} onSummary={onSummary} again={() => run(x.skill)} />
+      ))}
     </div>
   );
 }
 
+/** What became of a check's proposals once none is left to decide on. */
+function handledText(handled: PrReview['proposals']): string {
+  const n = (outcome: PrReview['proposals'][number]['outcome']) => handled.filter((p) => p.outcome === outcome).length;
+  const parts = [n('drafted') ? `${n('drafted')} in your review` : '', n('posted') ? `${n('posted')} posted` : '', n('dismissed') ? `${n('dismissed')} dismissed` : ''].filter(Boolean);
+  return `${handled.length === 1 ? 'Its proposed comment is' : `All ${handled.length} of its proposed comments are`} dealt with: ${parts.join(', ')}.`;
+}
+
+function PrCheckCard({ rv, check, report, onSummary, again }: { rv: PrReviewState; check: PrReview['checks'][number]; report?: PrCheckReport; onSummary: (text: string) => void; again: () => Promise<void> }) {
+  const stale = !!rv.review && prCheckIsStale(check, rv.review);
+  const handled = (rv.review?.proposals ?? []).filter((p) => p.checkId === check.id);
+  return (
+    <CheckCard
+      skill={check.skill}
+      sessionId={check.sessionId}
+      startedAt={check.startedAt}
+      run={report?.run}
+      excerpt={report?.excerpt}
+      finished={!!report?.finished}
+      stale={stale}
+      staleText="Your review moved to another commit since this check"
+      meta={<> · on {short(check.code.head)}</>}
+      again={again}
+    >
+      {report?.finished && report.proposals === null ? <p className="check-card-note">This report has no proposed comments. Run it again to get them.</p> : null}
+      {report?.finished && report.proposals?.length === 0 ? <p className={`check-card-note ${handled.length ? '' : 'ov-green'}`}>{handled.length ? handledText(handled) : 'It proposes no comments.'}</p> : null}
+      {stale && report?.proposals?.length ? <p className="check-card-note">Its {plural(report.proposals.length, 'proposed comment')} were about an earlier commit. Run it again on this one.</p> : null}
+      {!stale && report?.proposals?.length ? report.proposals.map((x) => <ProposalCard key={x.key} rv={rv} checkId={check.id} proposal={x} onSummary={onSummary} />) : null}
+    </CheckCard>
+  );
+}
+
 /**
- * One proposed comment: where it goes, the short comment in a box to edit, the check's full explanation under
- * Details, and what to do with it: Comment now posts it on its line at once (GitHub's single comment), Add to
- * review keeps it as a draft for Submit review, Dismiss drops it. Nothing is posted without a click.
+ * One proposed comment (D4): where it goes, the short comment in a box to edit, the check's full explanation
+ * under Details. Add to review keeps it as a draft for Submit review; Dismiss drops it; Comment now, in ⋯,
+ * posts it on its line at once (GitHub's single comment). Nothing is posted without a click (V4).
  */
 function ProposalCard({ rv, checkId, proposal: x, onSummary }: { rv: PrReviewState; checkId: string; proposal: Proposal; onSummary: (text: string) => void }) {
   const [text, setText] = useState(x.body);
@@ -404,10 +401,10 @@ function ProposalCard({ rv, checkId, proposal: x, onSummary }: { rv: PrReviewSta
     }
   }
   return (
-    <div className="proposal-card">
-      <div className="flex">
-        {x.severity ? <span className={`tag ${/blocker|major|p0|p1/i.test(x.severity) ? 'red' : ''}`}>{x.severity}</span> : null}
-        <code className="proposal-where">{where}</code>
+    <div className="proposal-row">
+      <div className="fix-row-title">
+        {x.severity ? <span className={`pill ${severityTone(x.severity)}`}>{x.severity}</span> : null}
+        <code className="fix-where">{where}</code>
         <span className="spacer" />
         {x.details ? (
           <button className="link" onClick={() => setDetails(!details)} aria-expanded={details}>
@@ -422,24 +419,14 @@ function ProposalCard({ rv, checkId, proposal: x, onSummary }: { rv: PrReviewSta
       ) : null}
       <textarea className="field" rows={3} value={text} onChange={(e) => setText(e.target.value)} aria-label={`Comment on ${where}`} />
       <div className="flex comment-actions">
-        <button className="secondary tiny" disabled={!!busy} onClick={() => void act('dismiss')}>
+        <button className="link muted-link" disabled={!!busy} onClick={() => void act('dismiss')}>
           Dismiss
         </button>
         <span className="spacer" />
-        {x.on === 'review' ? (
-          <button className="secondary bordered tiny" disabled={!!busy || !text.trim()} onClick={() => void act('draft')}>
-            Add to your text
-          </button>
-        ) : (
-          <>
-            <button className="secondary bordered tiny" disabled={!!busy || !text.trim()} onClick={() => void act('draft')} title="A draft, sent with your other drafts by Submit review">
-              {busy === 'draft' ? <LoaderCircle size={11} className="spin" /> : null} Add to review
-            </button>
-            <button className="primary tiny" disabled={!!busy || !text.trim()} onClick={() => void act('post')} title={`Posts this comment on ${placeLabel(place)} on GitHub now`}>
-              {busy === 'post' ? <LoaderCircle size={11} className="spin" /> : null} Comment now
-            </button>
-          </>
-        )}
+        {x.on === 'review' ? null : <MenuButton icon label="More for this comment" items={[{ label: 'Comment now', hint: `Posts it on ${placeLabel(place)} on GitHub at once, on its own`, disabled: !!busy || !text.trim(), run: () => void act('post') }]} />}
+        <button className="secondary bordered tiny" disabled={!!busy || !text.trim()} onClick={() => void act('draft')} title={x.on === 'review' ? 'Into your review’s text, sent by Submit review' : 'A draft, sent with your other drafts by Submit review'}>
+          {busy === 'draft' || busy === 'post' ? <LoaderCircle size={11} className="spin" /> : null} {x.on === 'review' ? 'Add to your text' : 'Add to review'}
+        </button>
       </div>
     </div>
   );
@@ -457,6 +444,7 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
   const [busy, setBusy] = useState<'submit' | 'update' | 'done' | null>(null);
   const [ask, setAsk] = useState<{ kind: 'newer' | 'done'; text: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [historyShown, setHistoryShown] = useState(false);
   const c = rv.changes;
   const r = rv.review;
   const drafts = r?.drafts ?? [];
@@ -550,9 +538,11 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
   const needsText = event === 'REQUEST_CHANGES' || (event === 'COMMENT' && !drafts.length);
   return (
     <aside className="inspector" aria-label="Your review">
-      <div className="inspector-head">
+      <div className="inspector-head review-head">
         <h2>Your review</h2>
-        <p className="small">Drafts stay here until you submit. Submit review posts them, your text and your decision to GitHub in one request.</p>
+        <Popover className="icon-button" title="How your review works" label={<Info size={14} />}>
+          <p className="small popover-text">Drafts stay here until you submit. Submit review posts them, your text and your decision to GitHub in one request, with your login. Comments on a whole file go into your text, under the file’s name.</p>
+        </Popover>
       </div>
       <div className="panel">
         {!c ? (
@@ -560,14 +550,15 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
         ) : (
           <>
             <section className="card">
-              <h3>
-                On <code>{short(c.head)}</code>
-              </h3>
               {c.head === c.latest ? (
-                <p className="small">The pull request’s latest commit.</p>
+                <p className="small review-commit">
+                  <Check size={12} className="ov-green" /> On <code>{short(c.head)}</code>, the latest commit
+                </p>
               ) : (
                 <>
-                  <p className="small">{c.newer === null ? 'The author rewrote the pull request since.' : `${plural(c.newer, 'newer commit')} on GitHub.`}</p>
+                  <p className="small review-commit">
+                    On <code>{short(c.head)}</code>. {c.newer === null ? 'The author rewrote the pull request since.' : `${plural(c.newer, 'newer commit')} on GitHub.`}
+                  </p>
                   <button className="secondary bordered tiny" disabled={!!drafts.length || busy === 'update' || !open} title={drafts.length ? 'Your drafts’ lines belong to this commit: submit or delete them first. Without drafts, the review follows the latest commit by itself.' : 'Review the latest commit instead'} onClick={() => void update()}>
                     {busy === 'update' ? <LoaderCircle size={11} className="spin" /> : null} Update to latest
                   </button>
@@ -576,22 +567,33 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
             </section>
 
             <section className="card">
-              <h3>{drafts.length ? plural(drafts.length, 'draft') : 'No drafts'}</h3>
+              <h3>{drafts.length ? `${plural(drafts.length, 'comment')} to post` : 'No comments yet'}</h3>
               {drafts.length ? (
                 drafts.map((d) => (
-                  <button key={d.id} className="file-line" onClick={() => onGo(d)} title={d.body}>
-                    <span className="p">{placeLabel(d)}</span>
+                  <button key={d.id} className="draft-line" onClick={() => onGo(d)} title={d.body}>
+                    <code>{placeLabel(d)}</code>
+                    <span>{d.body.split('\n')[0]}</span>
                   </button>
                 ))
               ) : (
-                <p className="small">Use + on a line in Files changed, or make a draft from what a check proposes.</p>
+                <p className="small">Use + on a line in Files changed, or Add to review on what a check proposes.</p>
               )}
             </section>
 
             {open ? (
               <section className="card">
-                <div className="card-head">
-                  <h3>Submit</h3>
+                <h3>Decision</h3>
+                <div className="segmented" role="radiogroup" aria-label="Decision">
+                  {(['COMMENT', 'APPROVE', 'REQUEST_CHANGES'] as const).map((e) => (
+                    <button key={e} role="radio" aria-checked={event === e} className={event === e ? 'active' : ''} disabled={mine && e !== 'COMMENT'} title={mine && e !== 'COMMENT' ? 'GitHub does not let the author approve or request changes' : undefined} onClick={() => setEvent(e)}>
+                      {e === 'REQUEST_CHANGES' ? 'Changes' : EVENT_LABEL[e]}
+                    </button>
+                  ))}
+                </div>
+                <div className="card-head review-text-head">
+                  <label className="field-label" htmlFor={`review-text-${number}`}>
+                    {event === 'REQUEST_CHANGES' ? 'What has to change' : 'Overall comment'} {needsText ? null : <span className="muted">(optional)</span>}
+                  </label>
                   <button className="link" onClick={() => setPreview(!preview)}>
                     {preview ? 'Edit' : 'Preview'}
                   </button>
@@ -599,15 +601,8 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
                 {preview ? (
                   <div className="pr-preview">{summary.trim() ? <Markdown text={summary} /> : <p className="small">Nothing yet.</p>}</div>
                 ) : (
-                  <textarea className="field" rows={5} value={summary} onChange={(e) => setSummary(e.target.value)} onBlur={() => void saveSummary()} placeholder="Your review (Markdown)" aria-label="Your review’s text" />
+                  <textarea id={`review-text-${number}`} className="field" rows={4} value={summary} onChange={(e) => setSummary(e.target.value)} onBlur={() => void saveSummary()} placeholder="Markdown" />
                 )}
-                <div className="review-events" role="radiogroup" aria-label="Decision">
-                  {(['COMMENT', 'APPROVE', 'REQUEST_CHANGES'] as const).map((e) => (
-                    <label key={e} className={`check-line ${mine && e !== 'COMMENT' ? 'disabled' : ''}`} title={mine && e !== 'COMMENT' ? 'GitHub does not let the author approve or request changes' : undefined}>
-                      <input type="radio" name={`event-${number}`} checked={event === e} disabled={mine && e !== 'COMMENT'} onChange={() => setEvent(e)} /> {EVENT_LABEL[e]}
-                    </label>
-                  ))}
-                </div>
                 {problem ? <p className="form-error">{problem}</p> : null}
                 {ask?.kind === 'newer' ? (
                   <div className="notice">
@@ -630,7 +625,9 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
                     {busy === 'submit' ? <LoaderCircle size={12} className="spin" /> : null} Submit review{drafts.length ? ` · ${plural(drafts.length, 'comment')}` : ''}
                   </button>
                 )}
-                <p className="card-note">Posted to GitHub with your login, on {short(c.head)}. Comments on a whole file go into your text, under the file’s name.</p>
+                <p className="card-note">
+                  Posts {drafts.length ? `${plural(drafts.length, 'comment')} and ` : ''}your decision to GitHub, as you, on {short(c.head)}.
+                </p>
               </section>
             ) : (
               <p className="notice">The pull request is {read?.pr.state}: GitHub takes no review of it.</p>
@@ -638,8 +635,10 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
 
             {r?.submitted.length || r?.posted?.length ? (
               <section className="card">
-                <h3>Submitted from here</h3>
-                {[...r.submitted.map((x) => ({ at: x.at, url: x.url, label: `${EVENT_LABEL[x.event]} · ${plural(x.comments, 'comment')} · on ${short(x.commit)}` })), ...(r.posted ?? []).map((x) => ({ at: x.at, url: x.url, label: `Comment · ${placeLabel(x)}` }))]
+                <button className="index-group-head index-more" aria-expanded={historyShown} onClick={() => setHistoryShown(!historyShown)}>
+                  {historyShown ? <ChevronDown size={13} /> : <ChevronRight size={13} />} Submitted from here <span className="ov-count">{(r.submitted.length ?? 0) + (r.posted?.length ?? 0)}</span>
+                </button>
+                {historyShown ? [...r.submitted.map((x) => ({ at: x.at, url: x.url, label: `${EVENT_LABEL[x.event]} · ${plural(x.comments, 'comment')} · on ${short(x.commit)}` })), ...(r.posted ?? []).map((x) => ({ at: x.at, url: x.url, label: `Comment · ${placeLabel(x)}` }))]
                   .sort((a, b) => b.at.localeCompare(a.at))
                   .map((x) => (
                     <div key={x.at} className="flex small">
@@ -653,7 +652,7 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
                         </a>
                       ) : null}
                     </div>
-                  ))}
+                  )) : null}
               </section>
             ) : null}
 
@@ -674,8 +673,8 @@ export function YourReview({ number, rv, read, mine, summary, setSummary, onGo }
                     </div>
                   </div>
                 ) : (
-                  <button className="secondary bordered tiny" disabled={busy === 'done'} onClick={() => void done()} title="Removes the review’s worktree (never with --force) and its refs. What you submitted stays recorded.">
-                    {busy === 'done' ? <LoaderCircle size={11} className="spin" /> : null} Done reviewing
+                  <button className="link muted-link" disabled={busy === 'done'} onClick={() => void done()} title="Removes the review’s worktree (never with --force) and its refs. What you submitted stays recorded.">
+                    {busy === 'done' ? <LoaderCircle size={11} className="spin" /> : null} Done reviewing: remove its checkout
                   </button>
                 )}
               </section>

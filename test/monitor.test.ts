@@ -261,6 +261,12 @@ describe('the list (S1, S-D4)', () => {
     expect(asked.map((l) => l.query.environment)).toEqual([['staging'], ['production']]);
     expect(asked[0].query.query).toEqual(['is:unresolved issue.category:error level:[fatal,error,warning]']);
     expect(asked[0].query.project).toEqual(['11']);
+    // The trend column (design-pass.md D2, V6): Sentry's own per-day counts, from the same request.
+    expect(asked[0].query.groupStatsPeriod).toEqual(['14d']);
+    const trend = r.body.issues.find((i) => i.shortId === 'API-1A')!.envs.staging!.trend!;
+    expect(trend).toHaveLength(14);
+    expect(trend.at(-1)!.count).toBe(5);
+    expect(trend.slice(0, -1).every((d) => d.count === 0)).toBe(true);
   });
 
   it('Performance: Sentry’s performance categories, every level', async () => {

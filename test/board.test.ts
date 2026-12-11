@@ -195,12 +195,12 @@ describe('what stands in the way of a merge (B-D9)', () => {
     expect(code(activity({ pr: { state: 'merged' } }))).toBe('phase');
   });
 
-  it('asks about checks, requested changes, threads, and what is only here', () => {
+  it('asks about checks, requested changes, and what is only here; never about unresolved threads (V8)', () => {
     const check = (name: string, state: string) => ({ name, state, said: state });
     const thread = { id: 't', kind: 'thread', author: 'x', bot: true, you: false, createdAt: '', url: '', body: '', thread: { path: 'a', resolved: false, outdated: false, replies: [] } } as PrComment;
     const g = mergeGate(activity({ merge: { checks: [check('rspec', 'failed'), check('lint', 'running'), check('CodeRabbit', 'other'), check('migrations', 'passed')] }, comments: [review('bob', 'CHANGES_REQUESTED'), thread], unpushed: null }), { uncommitted: 1, working: 1 });
     expect(g.blocked).toBeNull();
-    expect(g.problems).toEqual(['Failed: rspec.', 'Still running: lint.', 'Changes requested by bob.', '1 unresolved thread.', 'Vactory cannot tell whether every commit here is on GitHub.', '1 uncommitted file here will not be in the merge.', '1 session of this work is still running.']);
+    expect(g.problems).toEqual(['Failed: rspec.', 'Still running: lint.', 'Changes requested by bob.', 'Vactory cannot tell whether every commit here is on GitHub.', '1 uncommitted file here will not be in the merge.', '1 session of this work is still running.']);
   });
 
   it('counts each reviewer’s latest decision; a later comment does not withdraw it', () => {

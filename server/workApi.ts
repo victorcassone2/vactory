@@ -3,15 +3,15 @@
  * A phase changes only here, by the person's action, or by what GitHub reports (I4). The ticket follows
  * the person's moves on the Linear board (shared/board.ts); what GitHub reports never moves it (B1).
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { BoardResult, BoardTarget } from '../shared/board';
-import { parseFixes, withoutFixes } from '../shared/fixes';
 import { deriveStatus, isWorking } from '../shared/session';
-import { canCommit, checkIsStale, closedByYou, inReview, mergeGate, withTicketLink, workSessionOf, type CheckReport, type Fix, type PrActivity, type ReviewSkill, type TicketMove, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
+import { canCommit, closedByYou, inReview, latestChecks, mergeGate, withTicketLink, workSessionOf, type AddressedReport, type PrActivity, type PrRun, type ReviewStatus, type ReviewSkill, type TicketMove, type WorkChanges, type WorkItem, type WorkItemListed } from '../shared/work';
+import { parseAddressed } from '../shared/fixes';
 import { requestCheckout } from './api';
 import type { ClaudeCodeAdapter } from './claude/adapter';
 import { runOnce } from './claude/runOnce';
@@ -25,9 +25,9 @@ import type { LinearClient } from './linearClient';
 import { branchVsOrigin } from './prActivity';
 import type { PullRequests } from './pullRequests';
 import type { ReviewStore } from './prReviews';
-import { hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, requireCheckout, reviewBranch, reviewFacts, reviewRefusal } from './review';
+import { checkOutcomes, checkReports, hasNoBranch, itemBase, itemCheckout, itemHead, itemRoot, NO_BRANCH, outcomeText, requireCheckout, reviewBranch, reviewFacts, reviewRefusal } from './review';
 import { kindOf, sessionKinds } from './sessionKinds';
-import { checkPrompt, clip, commitDraftPrompt, learnEvidence, addressPrompt, parseCommitDraft, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
+import { addressedReportPrompt, checkPrompt, clip, commitDraftPrompt, learnEvidence, addressPrompt, parseCommitDraft, parsePrDraft, prDraftPrompt, reflectPrompt, sendBackPrompt, type CheckContext } from './reviewPrompts';
 import type { MonitorStore } from './monitor';
 import type { SessionManager } from './sessions';
 import type { Project, Store } from './store';
@@ -76,7 +76,6 @@ function refuse(res: Response, code: string, error: string, extra: Record<string
 /** New sessions for an item work in its worktree (Claude Code reopens it by name), or the project's folder. */
 const inCheckout = (item: WorkItem) => (item.checkout.kind === 'worktree' ? { worktree: item.checkout.name } : {});
 /** A short, stable name for a check's fix: its place and problem. Its index can change when the check's session continues. */
-const fixKey = (f: Omit<Fix, 'key'>) => createHash('sha256').update(JSON.stringify([f.path ?? '', f.line ?? 0, f.problem])).digest('hex').slice(0, 12);
 
 /** Comment ids from the last read of a pull request (GitHub node ids). */
 const COMMENT_IDS = z.array(z.string().min(1).max(200)).max(100);
@@ -420,29 +419,28 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   /** What each check's session reported (Reported by Claude), and what its finished report proposes to fix (F4). */
   api.get('/projects/:projectId/work/:item/checks', async (req, res) => {
     const p = project(req);
-    const item = await work.get(p.id, itemParam(req));
-    const reports: CheckReport[] = await Promise.all(
-      item.checks.map(async (c) => {
-        const r = await manager.lastReply(p, c.sessionId);
-        const fixes = r.text && r.finished ? { fixes: parseFixes(r.text)?.map((f): Fix => ({ key: fixKey(f), ...f })) ?? null } : {};
-        return { checkId: c.id, finished: r.finished, run: r.run, ...(r.text ? { excerpt: clip(withoutFixes(r.text), 30_000) } : {}), ...fixes };
-      }),
-    );
-    res.json(reports);
+    res.json(await checkReports(p, await work.get(p.id, itemParam(req)), manager));
   });
 
-  /** The person's verdict on a check: passed, or found issues (Your decision). */
-  api.post('/projects/:projectId/work/:item/checks/:check/verdict', async (req, res) => {
+  /**
+   * Review's list: for each item in Review, its checkout's counts and how its checks came out (V1), which
+   * is what its next step is worked out from. One item's git failing does not fail the list.
+   */
+  api.get('/projects/:projectId/review/status', async (req, res) => {
     const p = project(req);
-    const checkId = String(req.params.check);
-    const { result, note } = body(z.object({ result: z.enum(['passed', 'issues']), note: z.string().trim().max(20_000).optional() }).strict(), req);
-    res.json(
-      await work.update(p.id, itemParam(req), (i) => {
-        const c = i.checks.find((x) => x.id === checkId);
-        if (!c) throw badRequest('No such check');
-        c.verdict = { result, at: new Date().toISOString(), ...(note ? { note } : {}) };
+    const items = (await work.list(p.id)).filter((i) => i.phase === 'review');
+    const out: ReviewStatus[] = await Promise.all(
+      items.map(async (i) => {
+        try {
+          const git = await gitOf(p, i, { tree: true });
+          const uncommitted = git.exists && !git.checkedOutInstead ? { uncommitted: git.uncommitted.length } : {};
+          return { itemId: i.id, ...uncommitted, ...(git.ahead !== undefined ? { ahead: git.ahead } : {}), checks: await checkOutcomes(p, { checks: latestChecks(i.checks) }, manager, git) };
+        } catch (err) {
+          return { itemId: i.id, checks: await checkOutcomes(p, { checks: latestChecks(i.checks) }, manager, undefined).catch(() => []), error: (err as Error).message };
+        }
       }),
     );
+    res.json(out);
   });
 
   /** Resolve a check's fix (it leaves the list), or reopen it. Only Vactory's record changes. */
@@ -543,7 +541,8 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     const sessions = await Promise.all(
       item.sessions.filter((s) => s.role !== 'improve').map(async (s) => ({ sessionId: s.sessionId, role: s.role, skill: s.skill, transcript: await manager.transcriptOf(p, s.sessionId) })),
     );
-    const sessionId = await manager.startWith(p, reflectPrompt(skill, item, sessions), 'plan');
+    const outcomes = await checkOutcomes(p, item, manager, undefined);
+    const sessionId = await manager.startWith(p, reflectPrompt(skill, item, sessions, outcomes.map(outcomeText)), 'plan');
     const updated = await work.update(p.id, id, (i) => i.sessions.push({ sessionId, role: 'improve', skill, createdAt: new Date().toISOString() }));
     await improve.linkSession(p.id, { sessionId, purpose: 'reflect-work', artifactIds: [], workItemId: id, startedIn: 'review' });
     res.json({ item: updated, sessionId });
@@ -660,10 +659,9 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
 
     const problems: string[] = [];
     if (!item.checks.length) problems.push('No checks were run.');
-    for (const c of item.checks) {
-      if (c.verdict?.result === 'issues') problems.push(`/${c.skill} found issues.`);
-      else if (!c.verdict) problems.push(`/${c.skill} has no verdict.`);
-      if (checkIsStale(c, git)) problems.push(`/${c.skill} checked older code.`);
+    for (const o of await checkOutcomes(p, { checks: latestChecks(item.checks) }, manager, git)) {
+      if (o.verdict !== 'passed') problems.push(`/${o.skill}: ${outcomeText({ ...o, stale: false })}.`);
+      if (o.stale) problems.push(`/${o.skill} checked older code.`);
     }
     if (problems.length && !input.confirm) return refuse(res, 'confirm', 'Some checks do not support this pull request.', { problems });
 
@@ -777,6 +775,14 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
     });
   }
 
+  /** Records what a PR session was asked to do (V10): what for, which comments (ids), and the note's first line only. */
+  function recordRun(projectId: string, id: string, run: { sessionId: string; kind: PrRun['kind']; comments: string[]; note?: string }) {
+    const note = run.note?.trim().split('\n')[0].slice(0, 160);
+    return work.update(projectId, id, (i) => {
+      (i.prRuns ??= []).push({ sessionId: run.sessionId, at: new Date().toISOString(), kind: run.kind, comments: [...new Set(run.comments)], ...(note ? { note } : {}) });
+    });
+  }
+
   api.get('/projects/:projectId/work/:item/pr/activity', async (req, res) => {
     const p = project(req);
     res.json(await activityOf(p, await work.get(p.id, itemParam(req)), req.query.refresh === '1'));
@@ -827,7 +833,7 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
   api.post('/projects/:projectId/work/:item/pr/address', async (req, res) => {
     const p = project(req);
     const id = itemParam(req);
-    const input = body(z.object({ comments: COMMENT_IDS, notes: z.string().max(20_000).default(''), newSession: z.boolean().default(false) }).strict(), req);
+    const input = body(z.object({ comments: COMMENT_IDS, notes: z.string().max(20_000).default(''), newSession: z.boolean().default(false), purpose: z.enum(['address', 'merge-base']).default('address') }).strict(), req);
     if (!input.comments.length && !input.notes.trim()) throw badRequest('Choose comments, or write what Claude should do.');
     const before = await work.get(p.id, id);
     if (before.phase !== 'pr') throw conflict('Comments are addressed while the pull request is open, in PRs.');
@@ -845,7 +851,43 @@ export function createWorkApi({ store, manager, work, tickets, linear, system, i
       sessionId = await manager.startWith(p, text, undefined, [], inCheckout(item));
       await work.addSession(p.id, id, { sessionId, role: 'pr' });
     }
+    await recordRun(p.id, id, { sessionId, kind: input.purpose, comments: input.comments, note: input.notes });
     res.json({ item: await recordUse(p.id, id, input.comments, { sessionId, purpose: 'address' }), sessionId });
+  });
+
+  /**
+   * What became of the comments sent to PR sessions (design-pass.md V7): each session's state now, and each
+   * comment's latest outcome as a session reported it in an `addressed` block (Reported by Claude), by link.
+   * A later report on a comment replaces an earlier one; a session that has not reported adds none.
+   */
+  api.get('/projects/:projectId/work/:item/pr/addressed', async (req, res) => {
+    const p = project(req);
+    const item = await work.get(p.id, itemParam(req));
+    const uses = (item.prComments?.used ?? []).filter((u) => u.purpose === 'address').sort((a, b) => a.at.localeCompare(b.at));
+    const ids = [...new Set(uses.map((u) => u.sessionId))];
+    const sessions: AddressedReport['sessions'] = [];
+    const outcomes: AddressedReport['outcomes'] = {};
+    for (const sessionId of ids) {
+      const r = await manager.lastReply(p, sessionId);
+      sessions.push({ sessionId, run: r.run });
+      const e = await manager.load(p, sessionId).catch(() => null);
+      for (const it of e?.state.items ?? []) if (it.kind === 'text' && !it.streaming) for (const o of parseAddressed(it.text) ?? []) outcomes[o.comment] = { ...o, sessionId };
+    }
+    res.json({ sessions, outcomes } satisfies AddressedReport);
+  });
+
+  /** Ask a PR session that was sent comments to say what became of each, in an `addressed` block. Only while it is not at work. */
+  api.post('/projects/:projectId/work/:item/pr/addressed', async (req, res) => {
+    const p = project(req);
+    const item = await work.get(p.id, itemParam(req));
+    const { sessionId } = body(z.object({ sessionId: z.string().regex(SESSION_ID_RE, 'Invalid session') }).strict(), req);
+    const ids = (item.prComments?.used ?? []).filter((u) => u.purpose === 'address' && u.sessionId === sessionId).map((u) => u.commentId);
+    if (!ids.length) throw badRequest('No comments were sent to that session.');
+    const { comments } = await chosenComments(p, item, [...new Set(ids)]);
+    await manager.load(p, sessionId);
+    if (isWorking(deriveStatus(manager.get(sessionId).state))) throw conflict('The session is still working: it reports when its turn ends.');
+    await manager.send(sessionId, addressedReportPrompt(comments.map((c) => c.url)));
+    res.json({ item: await recordRun(p.id, item.id, { sessionId, kind: 'report', comments: comments.map((c) => c.id) }), sessionId });
   });
 
   /**

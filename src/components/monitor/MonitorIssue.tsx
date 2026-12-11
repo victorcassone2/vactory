@@ -3,15 +3,15 @@
  * environment what shipped in the release where it first appeared (Inferred from releases and git, S3).
  * From here: link it to a ticket or work, create a ticket, start work, or learn from it (Improve).
  */
-import { Flag, LoaderCircle, RefreshCw, SquarePen, Trash2 } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
-import { ENV_LABEL, issueKind, MONITOR_ENVS, type MonitorLink, type ReleaseChain, type SentryIssueDetail } from '../../../shared/monitor';
+import { LoaderCircle, RefreshCw, SquarePen, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ENV_LABEL, issueKind, releaseDoubts, SHOWN_ENVS, splitTitle, type MonitorLink, type ReleaseChain, type SentryIssueDetail } from '../../../shared/monitor';
 import type { WorkItemListed } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
 import { learnFromIssues, linkIssue, loadIssue, startWorkOnIssue, ticketFromIssue, unlink } from '../../lib/monitor';
 import { goToObservation, loadWork, monitorHref, openInPrs, openTicket, openWork, toast, useStore } from '../../lib/store';
 import { DetailBar } from '../IndexPage';
-import { EnvCounts } from './MonitorWorkspace';
+import { MenuButton, Sheet } from '../Sheet';
 
 export function MonitorIssue({ id }: { id: string }) {
   const d = useStore((s) => s.monitor.details[id]);
@@ -58,6 +58,7 @@ const STATE_TEXT: Record<Exclude<ReleaseChain['state'], 'linked'>, string> = {
 function IssueMain({ d, refreshing, refresh }: { d: SentryIssueDetail; refreshing: boolean; refresh: () => void }) {
   const { issue: i, event: e } = d;
   const performance = i.category !== 'error';
+  const { name, message } = performance ? { name: `${issueKind(i)}${i.culprit ? ` in ${i.culprit}` : ''}`, message: '' } : splitTitle(i.title);
   const inApp = e?.frames.filter((f) => f.inApp) ?? [];
   const others = e?.frames.filter((f) => !f.inApp) ?? [];
   return (
@@ -71,20 +72,19 @@ function IssueMain({ d, refreshing, refresh }: { d: SentryIssueDetail; refreshin
           <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
         </button>
       </div>
-      <h1 className="ticket-title">{performance ? `${issueKind(i)}${i.culprit ? ` in ${i.culprit}` : ''}` : i.title}</h1>
-      <div className="review-meta">
-        <span className={`tag ${!performance && (i.level === 'error' || i.level === 'fatal') ? 'red' : !performance && i.level === 'warning' ? 'amber' : ''}`}>{performance ? 'Performance' : i.level}</span>
-        <span className="tag">
-          {i.status === 'ignored' ? 'archived' : i.status}
-          {i.substatus ? ` · ${i.substatus}` : ''}
+      <h1 className="ticket-title">{name}</h1>
+      {message ? <IssueMessage text={message} /> : null}
+      <div className="review-meta issue-meta">
+        {i.level === 'fatal' || i.level === 'warning' ? <span className={`pill ${i.level === 'fatal' ? 'red' : 'amber'}`}>{i.level === 'fatal' ? 'Fatal' : 'Warning'}</span> : null}
+        <span className="small">
+          {performance ? 'Performance' : i.level === 'error' ? 'Error' : ''}
+          {performance || i.level === 'error' ? ' · ' : ''}
+          {i.status === 'ignored' ? 'Archived' : i.status === 'resolved' ? 'Resolved' : 'Unresolved'}
+          {i.substatus ? `, ${i.substatus}` : ''}
         </span>
-        <EnvCounts issue={i} />
-        <a className="link" href={i.permalink} target="_blank" rel="noopener noreferrer">
-          Open in Sentry ↗
-        </a>
+        {!performance && i.culprit ? <code className="small">{i.culprit}</code> : null}
       </div>
-      {!performance && i.culprit ? <p className="small muted">{i.culprit}</p> : null}
-      <p className="small muted">Observed · Sentry, read {relativeTime(Date.parse(d.readAt))}</p>
+      <IssueActions d={d} />
 
       <HowOften issue={i} />
 
@@ -164,20 +164,51 @@ function IssueMain({ d, refreshing, refresh }: { d: SentryIssueDetail; refreshin
         )}
       </section>
 
-      <section className="review-section">
-        <h2>
-          What shipped where it first appeared <span className="tag-hyp small">Inferred from releases and git</span>
-        </h2>
-        <p className="small muted">The changes in the release where Sentry first saw it in each environment. A candidate, not a cause: a change can also surface something older.</p>
-        {d.chains.length ? d.chains.map((c) => <Chain key={c.env} c={c} repo={d.repoUrl} />) : <p className="small muted">Sentry named no environment Monitor reads.</p>}
-      </section>
+      <FirstAppeared d={d} hasAppFrames={!performance && e?.exception ? inApp.length > 0 : null} />
     </>
+  );
+}
+
+/**
+ * What shipped where it first appeared (Inferred from releases and git), led by whether that is worth reading
+ * (V9): when the timing or the stack trace says the release did not bring its cause, the section says why and
+ * folds the list; otherwise changes that touched its stack trace come first.
+ */
+function FirstAppeared({ d, hasAppFrames }: { d: SentryIssueDetail; hasAppFrames: boolean | null }) {
+  const doubts = releaseDoubts(d.issue, d.chains, hasAppFrames);
+  const [shown, setShown] = useState(false);
+  const count = d.chains.reduce((n, c) => n + c.shipped.length, 0);
+  const chains = [...d.chains].sort((a, b) => SHOWN_ENVS.indexOf(a.env) - SHOWN_ENVS.indexOf(b.env));
+  return (
+    <section className="review-section">
+      <h2>
+        What shipped where it first appeared <span className="tag-hyp small">Inferred from releases and git</span>
+      </h2>
+      {doubts.length ? (
+        <div className="banner-line first-appeared-doubt" role="note">
+          <span>
+            <b>Probably not where its cause shipped.</b> {doubts.join(' ')}
+          </span>
+        </div>
+      ) : (
+        <p className="small muted">The changes in the release where Sentry first saw it in each environment. A candidate, not a cause: a change can also bring an older problem to the surface.</p>
+      )}
+      {!d.chains.length ? (
+        <p className="small muted">Sentry named no environment Monitor reads.</p>
+      ) : doubts.length && !shown ? (
+        <button className="link" onClick={() => setShown(true)}>
+          Show what shipped anyway{count ? ` (${count})` : ''}
+        </button>
+      ) : (
+        chains.map((c) => <Chain key={c.env} c={c} repo={d.repoUrl} />)
+      )}
+    </section>
   );
 }
 
 /** Events per day over the last 14 days in each environment, as Sentry counted them, with the totals. */
 function HowOften({ issue }: { issue: SentryIssueDetail['issue'] }) {
-  const envs = MONITOR_ENVS.filter((e) => issue.envs[e]);
+  const envs = SHOWN_ENVS.filter((e) => issue.envs[e]);
   if (!envs.length) return null;
   return (
     <section className="review-section">
@@ -244,7 +275,7 @@ function Chain({ c, repo }: { c: ReleaseChain; repo?: string }) {
       {c.state !== 'linked' ? <p className="small muted">{STATE_TEXT[c.state]}</p> : !c.shipped.length ? <p className="small muted">git shows no change between the two releases.</p> : null}
       {c.shipped.length ? (
         <ul className="monitor-shipped">
-          {c.shipped.map((x) => {
+          {[...c.shipped].sort((a, b) => Number(b.touchesStack) - Number(a.touchesStack)).map((x) => {
             const item = items.find((i) => i.id === x.workItemId);
             return (
               <li key={x.sha}>
@@ -307,94 +338,189 @@ function LinkLine({ l, issueId }: { l: MonitorLink; issueId: string }) {
   );
 }
 
-function IssuePanel({ d }: { d: SentryIssueDetail }) {
-  const items = useStore((s) => s.work.items);
-  const [ticket, setTicket] = useState('');
-  const [addToTicket, setAddToTicket] = useState(false);
-  const [workId, setWorkId] = useState('');
-  const [notes, setNotes] = useState('');
-  const [inFolder, setInFolder] = useState(false);
-  const [learnNotes, setLearnNotes] = useState('');
-  const shippedWork = [...new Set(d.chains.flatMap((c) => c.shipped.map((x) => x.workItemId).filter((x): x is string => !!x)))];
-  const [confirmWork, setConfirmWork] = useState<string>('');
-  const [busy, setBusy] = useState<string | null>(null);
-  const id = d.issue.id;
-  const linkedTicket = d.links.find((l) => l.kind === 'ticket');
+/** A long message: two lines, then the rest on asking. */
+function IssueMessage({ text }: { text: string }) {
+  const [all, setAll] = useState(false);
+  const long = text.length > 180;
+  return (
+    <p className={`issue-message ${all || !long ? 'open' : ''}`}>
+      <code>{text}</code>
+      {long ? (
+        <button className="link" onClick={() => setAll(!all)}>
+          {all ? 'Less' : 'Full message'}
+        </button>
+      ) : null}
+    </p>
+  );
+}
 
-  async function act(kind: string, fn: () => Promise<unknown>) {
-    setBusy(kind);
+type IssueSheet = 'fix' | 'ticket' | 'work' | 'learn' | null;
+
+/**
+ * What to do about the issue, in the header (design-pass.md): Fix it… (work of its own, the obvious step), or,
+ * once it has work, opening that work; Create ticket; and the rest in More: link a ticket or work, learn from it.
+ */
+function IssueActions({ d }: { d: SentryIssueDetail }) {
+  const items = useStore((s) => s.work.items);
+  const [sheet, setSheet] = useState<IssueSheet>(null);
+  const [busy, setBusy] = useState(false);
+  const id = d.issue.id;
+  const work = d.links.map((l) => (l.kind === 'work' && l.workItemId ? items.find((i) => i.id === l.workItemId) : undefined)).find((i) => i && i.phase !== 'done');
+  const openWorkItem = (item: WorkItemListed) => (item.pr?.url ? openInPrs(item.id) : openWork(item));
+  return (
+    <div className="issue-actions">
+      {work ? (
+        <button className="primary tiny" onClick={() => openWorkItem(work)}>
+          Open its work
+        </button>
+      ) : (
+        <button className="primary tiny" onClick={() => setSheet('fix')}>
+          Fix it…
+        </button>
+      )}
+      <button
+        className="secondary bordered tiny"
+        disabled={busy}
+        onClick={() => (setBusy(true), void ticketFromIssue(id).catch((e: Error) => toast(e.message, 'error')).finally(() => setBusy(false)))}
+        title="The New ticket form, filled in from this issue: you edit it before anything reaches Linear"
+      >
+        {busy ? <LoaderCircle size={11} className="spin" /> : <SquarePen size={11} />} Create ticket
+      </button>
+      <MenuButton
+        label="More"
+        align="left"
+        items={[
+          ...(work ? [{ label: 'Fix it in new work…', run: () => setSheet('fix') }] : []),
+          { label: 'Link a ticket…', hint: 'This issue is about a ticket you already have', run: () => setSheet('ticket') },
+          { label: 'Link to work…', hint: 'Work in Vactory that deals with it', run: () => setSheet('work') },
+          { label: 'Learn from this…', hint: 'Where it should have been caught, investigated in Plan mode', run: () => setSheet('learn'), separated: true },
+        ]}
+      />
+      <span className="spacer" />
+      <a className="link" href={d.issue.permalink} target="_blank" rel="noopener noreferrer">
+        Open in Sentry ↗
+      </a>
+      {sheet === 'fix' ? <FixSheet d={d} onClose={() => setSheet(null)} /> : null}
+      {sheet === 'ticket' ? <LinkTicketSheet id={id} onClose={() => setSheet(null)} /> : null}
+      {sheet === 'work' ? <LinkWorkSheet id={id} onClose={() => setSheet(null)} /> : null}
+      {sheet === 'learn' ? <LearnSheet d={d} onClose={() => setSheet(null)} /> : null}
+    </div>
+  );
+}
+
+/** A sheet's two buttons, and what happens while the second works. */
+function useSheetAction(onClose: () => void) {
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
     try {
       await fn();
+      onClose();
     } catch (err) {
       toast((err as Error).message, 'error');
-    } finally {
-      setBusy(null);
+      setBusy(false);
     }
-  }
-  const spin = (kind: string, icon: ReactNode = null) => (busy === kind ? <LoaderCircle size={11} className="spin" /> : icon);
-  const linkable = (i: WorkItemListed) => i.phase !== 'done' || i.pr?.url;
+  };
+  const actions = (label: string, go: () => void, disabled = false) => (
+    <>
+      <button className="secondary" onClick={onClose}>
+        Cancel
+      </button>
+      <button className="primary" disabled={busy || disabled} onClick={go}>
+        {busy ? <LoaderCircle size={12} className="spin" /> : null} {label}
+      </button>
+    </>
+  );
+  return { run, actions };
+}
 
+function FixSheet({ d, onClose }: { d: SentryIssueDetail; onClose: () => void }) {
+  const [notes, setNotes] = useState('');
+  const [inFolder, setInFolder] = useState(false);
+  const { run, actions } = useSheetAction(onClose);
+  const linkedTicket = d.links.find((l) => l.kind === 'ticket');
   return (
-    <aside className="inspector" aria-label="The issue">
+    <Sheet title="Fix it" subtitle={linkedTicket ? `Work on ${linkedTicket.ticket!.identifier}, with this issue quoted.` : 'Work of its own, with this issue quoted. To work on a ticket instead, link it first (More › Link a ticket).'} onClose={onClose} actions={actions('Start work', () => void run(() => startWorkOnIssue(d.issue.id, { notes, checkout: inFolder ? 'main' : 'worktree' })))}>
+      <textarea className="field" rows={4} autoFocus value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes for Claude (optional)" aria-label="Notes for Claude" />
+      <fieldset className="send-to">
+        <legend className="field-label">Where</legend>
+        <label className="check-line">
+          <input type="radio" name="fix-where" checked={!inFolder} onChange={() => setInFolder(false)} /> A new worktree
+        </label>
+        <label className="check-line">
+          <input type="radio" name="fix-where" checked={inFolder} onChange={() => setInFolder(true)} /> The project’s folder
+        </label>
+      </fieldset>
+    </Sheet>
+  );
+}
+
+function LinkTicketSheet({ id, onClose }: { id: string; onClose: () => void }) {
+  const [ticket, setTicket] = useState('');
+  const [addToTicket, setAddToTicket] = useState(false);
+  const { run, actions } = useSheetAction(onClose);
+  const go = () => ticket.trim() && void run(() => linkIssue(id, { kind: 'ticket', ticket: ticket.trim(), addToTicket }));
+  return (
+    <Sheet title="Link a ticket" subtitle="Kept in Vactory, as the ticket's key. Vactory writes nothing to Sentry." onClose={onClose} actions={actions('Link', go, !ticket.trim())}>
+      <input className="field" autoFocus value={ticket} onChange={(e) => setTicket(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && go()} placeholder="The ticket, e.g. ENG-123" aria-label="Ticket to link" />
+      <label className="check-line">
+        <input type="checkbox" checked={addToTicket} onChange={(e) => setAddToTicket(e.target.checked)} /> Also add the Sentry link to the ticket in Linear
+      </label>
+    </Sheet>
+  );
+}
+
+function LinkWorkSheet({ id, onClose }: { id: string; onClose: () => void }) {
+  const items = useStore((s) => s.work.items);
+  const [workId, setWorkId] = useState('');
+  const { run, actions } = useSheetAction(onClose);
+  const linkable = (i: WorkItemListed) => i.phase !== 'done' || i.pr?.url;
+  return (
+    <Sheet title="Link to work" subtitle="Kept in Vactory, as ids. Vactory writes nothing to Sentry." onClose={onClose} actions={actions('Link', () => void run(() => linkIssue(id, { kind: 'work', workItemId: workId })), !workId)}>
+      <select className="field-select full" autoFocus value={workId} onChange={(e) => setWorkId(e.target.value)} aria-label="Work to link">
+        <option value="">Choose work…</option>
+        {items.filter(linkable).map((i) => (
+          <option key={i.id} value={i.id}>
+            {i.ticket ? `${i.ticket.identifier} · ` : ''}
+            {i.title || 'Untitled work'}
+            {i.pr?.number ? ` (#${i.pr.number})` : ''}
+          </option>
+        ))}
+      </select>
+    </Sheet>
+  );
+}
+
+function LearnSheet({ d, onClose }: { d: SentryIssueDetail; onClose: () => void }) {
+  const items = useStore((s) => s.work.items);
+  const [notes, setNotes] = useState('');
+  const shippedWork = [...new Set(d.chains.flatMap((c) => c.shipped.map((x) => x.workItemId).filter((x): x is string => !!x)))];
+  const [confirmWork, setConfirmWork] = useState('');
+  const { run, actions } = useSheetAction(onClose);
+  return (
+    <Sheet title="Learn from this" subtitle="An observation in Improve, investigated in Plan mode: where this should have been caught, and the smallest change that would catch it." onClose={onClose} actions={actions('Learn', () => void run(() => learnFromIssues([d.issue.id], notes, confirmWork || undefined)))}>
+      <textarea className="field" rows={4} autoFocus value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="What do you want to understand? (optional)" aria-label="Notes for the investigation" />
+      {shippedWork.length ? (
+        <select className="field-select full" value={confirmWork} onChange={(e) => setConfirmWork(e.target.value)} aria-label="Work to investigate with it">
+          <option value="">Not linked to work</option>
+          {shippedWork.map((w) => (
+            <option key={w} value={w}>
+              With {items.find((i) => i.id === w)?.title || 'Vactory work'} (inferred)
+            </option>
+          ))}
+        </select>
+      ) : null}
+    </Sheet>
+  );
+}
+
+/** The rail: what the issue is linked to in Vactory, and its facts as Sentry gave them. */
+function IssuePanel({ d }: { d: SentryIssueDetail }) {
+  const i = d.issue;
+  const id = i.id;
+  return (
+    <aside className="inspector" aria-label="About the issue">
       <div className="panel">
-        <section className="card">
-          <h3>Track it</h3>
-          <p className="small muted card-lead">{linkedTicket ? `Tracked in ${linkedTicket.ticket!.identifier}.` : 'A ticket in Linear about this issue, filled in from it for you to edit. Nothing starts.'}</p>
-          <div className="flex comment-actions">
-            <button className="primary tiny" disabled={!!busy} onClick={() => void act('ticket-draft', () => ticketFromIssue(id))} title="The New ticket form, filled in from this issue: you edit it before anything reaches Linear">
-              {spin('ticket-draft', <SquarePen size={11} />)} Create ticket
-            </button>
-          </div>
-          <div className="inline-row">
-            <input className="field" value={ticket} onChange={(e) => setTicket(e.target.value)} placeholder="Or link a ticket, e.g. ENG-123" aria-label="Ticket to link" onKeyDown={(e) => e.key === 'Enter' && ticket.trim() && void act('ticket', () => linkIssue(id, { kind: 'ticket', ticket: ticket.trim(), addToTicket }).then(() => setTicket('')))} />
-            <button className="secondary bordered tiny" disabled={!ticket.trim() || !!busy} onClick={() => void act('ticket', () => linkIssue(id, { kind: 'ticket', ticket: ticket.trim(), addToTicket }).then(() => setTicket('')))}>
-              {spin('ticket')} Link
-            </button>
-          </div>
-          {ticket.trim() ? (
-            <label className="check-line small">
-              <input type="checkbox" checked={addToTicket} onChange={(e) => setAddToTicket(e.target.checked)} /> Also add the Sentry link to the ticket in Linear
-            </label>
-          ) : null}
-        </section>
-
-        <section className="card">
-          <h3>Fix it</h3>
-          <p className="small muted card-lead">{linkedTicket ? `Work on ${linkedTicket.ticket!.identifier}, with this issue quoted.` : 'Work of its own, with this issue quoted. Link a ticket to work on that instead.'}</p>
-          <textarea className="field" rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes for Claude (optional)" aria-label="Notes for Claude" />
-          <label className="check-line">
-            <input type="checkbox" checked={inFolder} onChange={(e) => setInFolder(e.target.checked)} /> Work in the project’s folder instead
-          </label>
-          <div className="flex comment-actions">
-            <span className="spacer" />
-            <button className="primary tiny" disabled={!!busy} onClick={() => void act('start', () => startWorkOnIssue(id, { notes, checkout: inFolder ? 'main' : 'worktree' }))}>
-              {spin('start')} Start work
-            </button>
-          </div>
-        </section>
-
-        <section className="card">
-          <h3>Learn</h3>
-          <p className="small muted card-lead">An observation in Improve, investigated in Plan mode: where this should have been caught, and the smallest change that would catch it.</p>
-          <textarea className="field" rows={3} value={learnNotes} onChange={(e) => setLearnNotes(e.target.value)} placeholder="What do you want to understand? (optional)" aria-label="Notes for the investigation" />
-          {shippedWork.length ? (
-            <select className="field-select" value={confirmWork} onChange={(e) => setConfirmWork(e.target.value)} aria-label="Work to investigate with it">
-              <option value="">Not linked to work</option>
-              {shippedWork.map((w) => (
-                <option key={w} value={w}>
-                  With {items.find((i) => i.id === w)?.title || 'Vactory work'} (inferred)
-                </option>
-              ))}
-            </select>
-          ) : null}
-          <div className="flex comment-actions">
-            <span className="spacer" />
-            <button className="secondary bordered tiny" disabled={!!busy} onClick={() => void act('learn', () => learnFromIssues([id], learnNotes, confirmWork || undefined))}>
-              {spin('learn', <Flag size={11} />)} Learn from this
-            </button>
-          </div>
-        </section>
-
         <section className="card">
           <h3>Linked</h3>
           {d.links.length ? (
@@ -404,24 +530,35 @@ function IssuePanel({ d }: { d: SentryIssueDetail }) {
               ))}
             </ul>
           ) : (
-            <p className="small muted card-lead">Nothing yet.</p>
+            <p className="small muted card-lead">Nothing yet. Fix it and Create ticket link it for you.</p>
           )}
-          <div className="inline-row">
-            <select className="field-select" value={workId} onChange={(e) => setWorkId(e.target.value)} aria-label="Work to link">
-              <option value="">Work…</option>
-              {items.filter(linkable).map((i) => (
-                <option key={i.id} value={i.id}>
-                  {i.ticket ? `${i.ticket.identifier} · ` : ''}
-                  {i.title || 'Untitled work'}
-                  {i.pr?.number ? ` (#${i.pr.number})` : ''}
-                </option>
-              ))}
-            </select>
-            <button className="secondary bordered tiny" disabled={!workId || !!busy} onClick={() => void act('work-link', () => linkIssue(id, { kind: 'work', workItemId: workId }).then(() => setWorkId('')))}>
-              {spin('work-link')} Link
-            </button>
-          </div>
-          <p className="small muted card-note">Links are kept in Vactory, as ids. Vactory writes nothing to Sentry.</p>
+        </section>
+        <section className="card">
+          <h3>Details</h3>
+          <dl className="kv">
+            <div>
+              <dt>Level</dt>
+              <dd>{i.category !== 'error' ? 'Performance' : i.level}</dd>
+            </div>
+            <div>
+              <dt>Status</dt>
+              <dd>
+                {i.status === 'ignored' ? 'archived' : i.status}
+                {i.substatus ? `, ${i.substatus}` : ''}
+              </dd>
+            </div>
+            {SHOWN_ENVS.filter((e) => i.envs[e]).map((e) => (
+              <div key={e}>
+                <dt>{ENV_LABEL[e]}</dt>
+                <dd>{i.envs[e]!.count.toLocaleString()} in 90 days</dd>
+              </div>
+            ))}
+            <div>
+              <dt>Project</dt>
+              <dd>{i.project}</dd>
+            </div>
+          </dl>
+          <p className="small muted card-note">Observed · Sentry, read {relativeTime(Date.parse(d.readAt)).toLowerCase()}</p>
         </section>
       </div>
     </aside>

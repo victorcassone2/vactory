@@ -1,31 +1,38 @@
 /**
- * Review's Checks tab (docs/plans/review-fixes.md): run checks, read what each reported, and choose what to fix.
- * Each check lists the fixes its report proposes (F4); the person's own notes come after them. Ticked ones,
- * with the person's comments, make a message they can edit before it goes, as it is, to the work session (F1,
- * F2). The work stays in Review (F3).
+ * Review's Checks tab (docs/plans/review-fixes.md, design-pass.md): where the checks stand in a line, Run a
+ * check, one card per skill (its newest run; earlier runs folded) with the fixes its report proposes, and the
+ * person's notes in the same kind of rows. Ticked fixes and notes, with their comments, make one message the
+ * person sees and can edit in the Send sheet before it goes, as it is, to the work session (F1, F2). The work
+ * stays in Review (F3). A check's verdict follows from its fixes (V1): nothing here sets one.
  */
-import { Check as CheckIcon, Ellipsis, Flag, LoaderCircle, Plus, SquarePen } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
+import { LoaderCircle, Plus, RotateCw, TriangleAlert } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { fixMessage, type ChosenFix } from '../../../shared/fixes';
-import { checkIsStale, workSessionOf, type Check, type CheckReport, type Finding, type Fix, type WorkChanges, type WorkItemListed } from '../../../shared/work';
+import { checkIsStale, checkOutcome, latestChecks, workSessionOf, type Check, type CheckReport, type Finding, type Fix, type WorkChanges, type WorkItemListed } from '../../../shared/work';
 import { relativeTime } from '../../lib/format';
 import { newTicket } from '../../lib/newTicket';
-import { addFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, resolveFix, runCheck, sendFixes, sessionHref, setCheckVerdict, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { addFinding, goToObservation, goToSession, improveFromFinding, loadReviewSkills, presentStatus, resolveFix, runCheck, sendFixes, setFindingStatus, setSkillPref, toast, useStore } from '../../lib/store';
+import { IndexMore } from '../IndexPage';
 import { Markdown } from '../Markdown';
 import { CreatedTickets } from '../NewTicket';
-import { SkillButtons, type ChoosableSkill } from '../SkillChooser';
-import { StatusDot } from '../StatusDot';
-import { EvidenceLabel } from '../viz/Evidence';
-import { CheckRunDetail, checkRunLabel, ReportText, useCheckReports } from './CheckRun';
+import { MenuButton, SelectionBar, Sheet, type MenuItem } from '../Sheet';
+import type { ChoosableSkill } from '../SkillChooser';
+import { CheckCard, RunCheckMenu } from './CheckRun';
 
 /** Suggested as checks until the person chooses. */
 export const suggestCheck = (s: ChoosableSkill) => /\b(verify|verification|review|specs?|tests?|statechart|blast|interrogate|lint|pull requests?)\b/i.test(`${s.name} ${s.description}`);
+
+/** A skill as Run a check lists it: where a plugin's or a command's comes from goes in its hint. */
+export const checkSkill = (s: ChoosableSkill & { source?: string }) => (s.source === 'yours' ? s : { ...s, description: `${s.description || 'Command'} · ${s.source === 'plugin' ? s.scopeLabel : 'reported by Claude Code'}` });
+
+/** A severity's colour: red for what blocks, amber for what should be fixed, grey for the rest. Its words always show too. */
+export const severityTone = (severity: string) => (/blocker|critical|major|high|p0|p1/i.test(severity) ? 'red' : /p2|medium|minor/i.test(severity) ? 'amber' : '');
 
 /** What can be ticked: a check's fix, or one of the person's notes (a finding). */
 const fixId = (checkId: string, key: string) => `fix:${checkId}:${key}`;
 const noteId = (findingId: string) => `note:${findingId}`;
 
-/** What the ticking is about, kept while the tab is open: the choice, comments, notes, and the message once edited. */
+/** What is ticked and commented on, kept while the tab is open. */
 interface Choice {
   chosen: string[];
   comments: Record<string, string>;
@@ -35,14 +42,17 @@ interface Choice {
   editable: boolean;
 }
 
-export function ReviewChecks({ item, changes }: { item: WorkItemListed; changes: WorkChanges | null }) {
+type Picked = { id: string; fix: ChosenFix; ref: { checkId: string; key: string } | { findingId: string } };
+
+/** `reports`: the checks' reports as the work's page read them (its steps count from the same ones). */
+export function ReviewChecks({ item, changes, reports }: { item: WorkItemListed; changes: WorkChanges | null; reports: Record<string, CheckReport> }) {
   const projectId = useStore((s) => s.projectId);
   const skills = useStore((s) => s.reviewSkillList);
   const pref = useStore((s) => s.reviewSkills);
-  const reports = useCheckReports<CheckReport>(`/projects/${projectId}/work/${item.id}/checks`, item.checks);
   const [chosen, setChosen] = useState<string[]>([]);
   const [comments, setComments] = useState<Record<string, string>>({});
-  const composer = useRef<HTMLElement>(null);
+  const [sending, setSending] = useState(false);
+  const [earlierShown, setEarlierShown] = useState(false);
   useEffect(() => {
     void loadReviewSkills();
   }, [projectId]);
@@ -56,13 +66,20 @@ export function ReviewChecks({ item, changes }: { item: WorkItemListed; changes:
     toggle: (id, on) => setChosen((c) => (on ? [...c.filter((x) => x !== id), id] : c.filter((x) => x !== id))),
     comment: (id, text) => setComments((c) => ({ ...c, [id]: text })),
   };
-  const checks = useMemo(() => [...item.checks].reverse(), [item.checks]);
+  const latest = useMemo(() => latestChecks(item.checks), [item.checks]);
+  const earlier = useMemo(() => [...item.checks].filter((c) => !latest.includes(c)).sort((a, b) => b.startedAt.localeCompare(a.startedAt)), [item.checks, latest]);
   const notes = item.findings.filter((f) => !f.fixKey);
+  const staleOf = (c: Check) => checkIsStale(c, changes?.git);
+  const outcomes = latest.map((c) => checkOutcome(c, reports[c.id], staleOf(c)));
+  const stale = done ? [] : latest.filter(staleOf);
+  const openNotes = notes.filter((n) => n.status === 'open').length;
+  const withFixes = outcomes.filter((o) => o.fixes?.open);
+  const toDecide = withFixes.reduce((n, o) => n + o.fixes!.open, 0) + openNotes;
 
-  // What is ticked, in the order the page lists it; a fix no longer in its check's report is left out.
+  // What is ticked, in the order the page lists it; a fix no longer open, or no longer in its check's report, is left out.
   const picked = useMemo(() => {
-    const out: { id: string; fix: ChosenFix; ref: { checkId: string; key: string } | { findingId: string } }[] = [];
-    for (const c of checks)
+    const out: Picked[] = [];
+    for (const c of [...latest, ...earlier])
       for (const f of reports[c.id]?.fixes ?? []) {
         const id = fixId(c.id, f.key);
         if (chosen.includes(id) && !c.resolved?.some((r) => r.key === f.key)) out.push({ id, ref: { checkId: c.id, key: f.key }, fix: { from: `/${c.skill}`, problem: f.problem, fix: f.fix, severity: f.severity, path: f.path, line: f.line, comment: comments[id] } });
@@ -73,119 +90,96 @@ export function ReviewChecks({ item, changes }: { item: WorkItemListed; changes:
       if (chosen.includes(id) && n.status === 'open') out.push({ id, ref: { findingId: n.id }, fix: { from: check ? `/${check.skill}` : 'my review note', problem: n.text, path: n.file, comment: comments[id] } });
     }
     return out;
-  }, [checks, reports, notes, chosen, comments, item.checks]);
+  }, [latest, earlier, reports, notes, chosen, comments, item.checks]);
 
   const run = async (skill: string) => void (await runCheck(item.id, skill));
-  const rows = checks.map((c) => <CheckBlock key={c.id} item={item} check={c} report={reports[c.id]} stale={checkIsStale(c, changes?.git)} choice={choice} again={done ? undefined : () => run(c.skill)} />);
+  const lastRun = (skill: string) => {
+    const c = latest.find((x) => x.skill === skill);
+    return c ? relativeTime(Date.parse(c.startedAt)).toLowerCase() : undefined;
+  };
+  const card = (c: Check) => <ReviewCheckCard key={c.id} item={item} check={c} report={reports[c.id]} stale={staleOf(c)} choice={choice} again={done ? undefined : () => run(c.skill)} />;
+  const summary = !latest.length
+    ? ''
+    : toDecide
+      ? `${toDecide} to decide on: ${[...withFixes.map((o) => `${o.fixes!.open} from ${o.skill}`), ...(openNotes ? [`${openNotes} from your notes`] : [])].join(', ')}`
+      : outcomes.every((o) => o.verdict === 'passed')
+        ? 'Nothing left to fix'
+        : '';
 
   return (
     <div className="review-checks">
-      {done ? (
-        rows.length ? (
-          <section className="card">
-            <h3>Checks</h3>
-            {rows}
-          </section>
-        ) : null
-      ) : (
-        <SkillButtons
-          title="Checks"
-          intro="Each runs in its own Claude Code session in this work’s checkout, reports, and proposes fixes. You choose which fixes go to the work session."
-          skills={skills.map((s) => (s.source === 'yours' ? s : { ...s, description: `${s.description || 'Command'} · ${s.source === 'plugin' ? s.scopeLabel : 'reported by Claude Code'}` }))}
-          pref={pref}
-          suggest={suggestCheck}
-          emptyHint="that verify or review a change."
-          onChoose={(names) => setSkillPref('reviewSkills', names)}
-          run={run}
-        >
-          {rows}
-        </SkillButtons>
-      )}
-      <YourNotes item={item} notes={notes} changes={changes} choice={choice} />
-      {editable && picked.length ? (
-        <>
-          <Composer
-            ref={composer}
-            item={item}
-            picked={picked}
-            onSent={() => {
-              setChosen([]);
-              setComments({});
-            }}
-          />
-          <div className="fix-bar">
-            <span>
-              {picked.length} chosen to fix
-            </span>
-            <button className="link" onClick={() => composer.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
-              Review the message ↓
-            </button>
-          </div>
-        </>
+      {stale.length ? <StaleBanner count={stale.length} all={latest.length} run={() => Promise.all(stale.map((c) => runCheck(item.id, c.skill))).then(() => undefined)} /> : null}
+      <div className="checks-head">
+        <h2>Checks</h2>
+        {summary ? <span className="small">{summary}</span> : null}
+        <span className="spacer" />
+        {done ? null : <RunCheckMenu skills={skills.map(checkSkill)} pref={pref} suggest={suggestCheck} lastRun={lastRun} onChoose={(names) => setSkillPref('reviewSkills', names)} run={run} primary={!latest.length} />}
+      </div>
+      {!latest.length ? <p className="small checks-empty">{done ? 'No checks were run.' : 'No checks yet. Each runs in its own Claude Code session in this work’s checkout, reports what it found, and proposes fixes for you to choose from.'}</p> : null}
+      {latest.map(card)}
+      {earlier.length ? (
+        <section className="checks-earlier" aria-label="Earlier runs">
+          <IndexMore name="Earlier runs" count={earlier.length} open={earlierShown} toggle={() => setEarlierShown(!earlierShown)} title="Checks run again since: the newest run of each skill is the one that counts" />
+          {earlierShown ? earlier.map(card) : null}
+        </section>
       ) : null}
+      <YourNotes item={item} notes={notes} changes={changes} choice={choice} />
+      {editable ? (
+        <SelectionBar count={picked.length} noun={['chosen to fix', 'chosen to fix']} onClear={() => setChosen([])}>
+          <button className="primary tiny" onClick={() => setSending(true)}>
+            Send to {workSessionOf(item) ? 'work session' : 'a new session'}…
+          </button>
+        </SelectionBar>
+      ) : null}
+      {sending ? (
+        <SendSheet
+          item={item}
+          picked={picked}
+          onClose={() => setSending(false)}
+          onSent={() => {
+            setChosen([]);
+            setComments({});
+            setSending(false);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** Checks that ran on older code (I5), with the one way to bring them up to date. */
+function StaleBanner({ count, all, run }: { count: number; all: number; run: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const which = count < all ? `${count} of ${all} checks` : all === 1 ? 'This check' : all === 2 ? 'Both checks' : `All ${all} checks`;
+  const again = count === 1 ? 'Run it again' : count === 2 ? 'Run both again' : `Run ${count} again`;
+  return (
+    <div className="banner-line amber" role="status">
+      <TriangleAlert size={15} />
+      <span>
+        {which} ran before the latest changes to the code, so what {count === 1 ? 'it' : 'they'} found may be out of date.
+      </span>
+      <button className="secondary bordered tiny" disabled={busy} onClick={() => (setBusy(true), void run().catch((e: Error) => toast(e.message, 'error')).finally(() => setBusy(false)))}>
+        {busy ? <LoaderCircle size={12} className="spin" /> : <RotateCw size={12} />} {again}
+      </button>
     </div>
   );
 }
 
 // ------------------------------------------------------------------ a check
 
-function CheckBlock({ item, check, report, stale, choice, again }: { item: WorkItemListed; check: Check; report?: CheckReport; stale: boolean; choice: Choice; again?: () => Promise<void> }) {
-  const p = checkRunLabel(report?.run);
-  const href = useStore((s) => sessionHref(s, check.sessionId));
-  const verdict = check.verdict;
-  const decide = (result: 'passed' | 'issues') => void setCheckVerdict(item.id, check.id, result).catch((e: Error) => toast(e.message, 'error'));
+function ReviewCheckCard({ item, check, report, stale, choice, again }: { item: WorkItemListed; check: Check; report?: CheckReport; stale: boolean; choice: Choice; again?: () => Promise<void> }) {
   return (
-    <div className="check-row">
-      <div className="flex">
-        <StatusDot tone={p.tone} />
-        <b>/{check.skill}</b>
-        <span className="small">
-          {p.label ? `${p.label} · ` : ''}
-          started {relativeTime(Date.parse(check.startedAt)).toLowerCase()}
-        </span>
-        <span className="spacer" />
-        <a className="link" href={href} target="_blank" rel="noopener">
-          Open ↗
-        </a>
-      </div>
-      {stale ? <p className="check-stale">Code changed since this check</p> : null}
-      {report ? <CheckRunDetail run={report.run} excerpt={report.excerpt} sessionId={check.sessionId} stale={stale} again={again} /> : null}
-      {report?.finished && report.excerpt ? (
-        <>
-          <ReportText text={report.excerpt} />
-          <EvidenceLabel evidence="agent-reported" />
-        </>
-      ) : null}
-      {verdict ? (
-        <p className="small">
-          <span className={`tag ${verdict.result === 'passed' ? 'green' : 'red'}`}>{verdict.result === 'passed' ? 'Passed' : 'Found issues'}</span> <EvidenceLabel evidence="human" />{' '}
-          {item.phase !== 'done' ? (
-            <button className="link" onClick={() => decide(verdict.result === 'passed' ? 'issues' : 'passed')}>
-              Change
-            </button>
-          ) : null}
-        </p>
-      ) : report?.finished ? (
-        <div className="flex check-verdict">
-          <button className="secondary bordered tiny" onClick={() => decide('passed')}>
-            Passed
-          </button>
-          <button className="secondary bordered tiny" onClick={() => decide('issues')}>
-            Found issues
-          </button>
-          <EvidenceLabel evidence="human" />
-        </div>
-      ) : null}
+    <CheckCard skill={check.skill} sessionId={check.sessionId} startedAt={check.startedAt} run={report?.run} excerpt={report?.excerpt} finished={!!report?.finished} stale={stale} staleText="The code changed after this check: a commit, or an edit to a file." again={again}>
       {report?.finished ? (
         report.fixes === null || report.fixes === undefined ? (
-          <p className="small">No fixes listed: its reply has no fixes block{again ? '. Run it again to get them.' : '.'}</p>
+          <p className="check-card-note">This report has no fix list.{again ? ' Run it again to get one.' : ''}</p>
         ) : report.fixes.length === 0 ? (
-          <p className="small">It proposes nothing to fix.</p>
+          <p className="check-card-note ov-green">Nothing to fix.</p>
         ) : (
           <FixList item={item} check={check} fixes={report.fixes} choice={choice} />
         )
       ) : null}
-    </div>
+    </CheckCard>
   );
 }
 
@@ -195,31 +189,45 @@ function FixList({ item, check, fixes, choice }: { item: WorkItemListed; check: 
   const resolved = new Set((check.resolved ?? []).map((r) => r.key));
   const open = fixes.filter((f) => !resolved.has(f.key));
   const done = fixes.filter((f) => resolved.has(f.key));
+  const ids = open.map((f) => fixId(check.id, f.key));
+  const all = ids.length > 0 && ids.every((id) => choice.chosen.includes(id));
   return (
-    <div className="fixes">
-      {open.map((f) => (
-        <FixCard key={f.key} item={item} check={check} fix={f} choice={choice} />
-      ))}
-      {!open.length ? <p className="small">{done.length === 1 ? 'Its fix is resolved.' : `All ${done.length} of its fixes are resolved.`}</p> : null}
-      {done.length ? (
-        <>
-          <button className="link-button small" aria-expanded={showResolved} onClick={() => setShowResolved(!showResolved)}>
-            {showResolved ? 'Hide' : 'Show'} {done.length} resolved
+    <div className="fix-list">
+      <div className="fix-list-head">
+        <span>
+          {open.length} open{done.length ? ` · ${done.length} resolved` : ''}
+        </span>
+        {done.length ? (
+          <button className="link" aria-expanded={showResolved} onClick={() => setShowResolved(!showResolved)}>
+            {showResolved ? 'Hide resolved' : 'Show resolved'}
           </button>
-          {showResolved
-            ? done.map((f) => (
-                <div key={f.key} className="fix-resolved small">
-                  <span className="fix-resolved-text">
-                    {f.path ? <code>{`${f.path}${f.line ? `:${f.line}` : ''}`}</code> : null} {f.problem}
-                  </span>
-                  <button className="link" onClick={() => void resolveFix(item.id, check.id, f.key, false).catch((e: Error) => toast(e.message, 'error'))}>
-                    Reopen
-                  </button>
-                </div>
-              ))
-            : null}
-        </>
-      ) : null}
+        ) : null}
+        <span className="spacer" />
+        {choice.editable && open.length > 1 ? (
+          <button className="link" onClick={() => ids.forEach((id) => choice.toggle(id, !all))}>
+            {all ? 'Untick all' : 'Select all open'}
+          </button>
+        ) : null}
+      </div>
+      {open.map((f) => (
+        <FixRow key={f.key} item={item} check={check} fix={f} choice={choice} />
+      ))}
+      {!open.length ? <p className="check-card-note">{done.length === 1 ? 'Its fix is resolved.' : `All ${done.length} of its fixes are resolved.`}</p> : null}
+      {showResolved
+        ? done.map((f) => (
+            <div key={f.key} className="fix-row resolved">
+              <span className="fix-row-body">
+                <span className="fix-problem">{f.problem}</span>
+                {f.path ? <code className="fix-where">{`${f.path}${f.line ? `:${f.line}` : ''}`}</code> : null}
+              </span>
+              {item.phase !== 'done' ? (
+                <button className="link" onClick={() => void resolveFix(item.id, check.id, f.key, false).catch((e: Error) => toast(e.message, 'error'))}>
+                  Reopen
+                </button>
+              ) : null}
+            </div>
+          ))
+        : null}
     </div>
   );
 }
@@ -235,18 +243,14 @@ function SentLabel({ sent }: { sent?: { sessionId: string; at: string }[] }) {
   );
 }
 
-function FixCard({ item, check, fix, choice }: { item: WorkItemListed; check: Check; fix: Fix; choice: Choice }) {
+function FixRow({ item, check, fix, choice }: { item: WorkItemListed; check: Check; fix: Fix; choice: Choice }) {
   const id = fixId(check.id, fix.key);
   const ticked = choice.chosen.includes(id);
   const [details, setDetails] = useState(false);
-  const [commenting, setCommenting] = useState(false);
-  const [hidden, setHidden] = useState(false);
   const recorded = item.findings.find((f) => f.checkId === check.id && f.fixKey === fix.key);
   const sent = check.sent?.filter((s) => s.key === fix.key);
   const where = fix.path ? `${fix.path}${fix.line ? `:${fix.line}` : ''}` : null;
   const comment = choice.comments[id] ?? '';
-  // The comment goes with the fix, so its box shows while the fix is ticked, unless the person hid it (its text stays, and is sent).
-  const showComment = choice.editable && ticked && (commenting || (!!comment && !hidden));
 
   /** Making a ticket of it, or improving from it, records it as a finding first (once). */
   async function asFinding(): Promise<Finding> {
@@ -255,124 +259,59 @@ function FixCard({ item, check, fix, choice }: { item: WorkItemListed; check: Ch
     const saved = await addFinding(item.id, { text, source: 'check', checkId: check.id, fixKey: fix.key, ...(fix.path ? { file: fix.path } : {}) });
     return saved.findings.find((f) => f.checkId === check.id && f.fixKey === fix.key)!;
   }
+  const actions = useFindingActions(item, asFinding, fix.problem);
+  const menu: MenuItem[] = [
+    ...(item.phase !== 'done'
+      ? [
+          {
+            label: 'Resolve',
+            hint: 'Dealt with, or not worth doing: it leaves the list',
+            run: () => {
+              choice.toggle(id, false);
+              void resolveFix(item.id, check.id, fix.key, true).catch((e: Error) => toast(e.message, 'error'));
+            },
+          },
+        ]
+      : []),
+    ...actions.items(recorded),
+  ];
 
   return (
-    <div className={`fix-card ${ticked ? 'chosen' : ''}`}>
-      <label className="fix-head">
-        {choice.editable ? <input type="checkbox" checked={ticked} onChange={(e) => choice.toggle(id, e.target.checked)} aria-label="Fix this" /> : null}
-        <span className="fix-body">
-          <span className="flex">
-            {fix.severity ? <span className={`tag ${/blocker|major|p0|p1/i.test(fix.severity) ? 'red' : ''}`}>{fix.severity}</span> : null}
-            {where ? <code className="proposal-where">{where}</code> : null}
-          </span>
+    <div className={`fix-row ${ticked ? 'chosen' : ''}`}>
+      {choice.editable ? <input type="checkbox" className="fix-check" checked={ticked} onChange={(e) => choice.toggle(id, e.target.checked)} aria-label={`Fix: ${fix.problem}`} /> : null}
+      <div className="fix-row-body">
+        <span className="fix-row-title">
+          {fix.severity ? <span className={`pill ${severityTone(fix.severity)}`}>{fix.severity}</span> : null}
           <span className="fix-problem">{fix.problem}</span>
-          {fix.fix ? <span className="fix-fix">Fix: {fix.fix}</span> : null}
         </span>
-      </label>
-      {details && fix.details ? (
-        <div className="proposal-details">
-          <Markdown text={fix.details} />
-        </div>
-      ) : null}
-      {showComment ? (
-        <textarea className="field" rows={2} autoFocus={commenting && !comment} value={comment} onChange={(e) => choice.comment(id, e.target.value)} placeholder="Your comment for Claude, sent with this fix" aria-label="Your comment" />
-      ) : null}
-      <div className="flex finding-actions">
-        <SentLabel sent={sent} />
-        {recorded ? <CreatedTickets match={(s) => s.kind === 'finding' && s.workItemId === item.id && s.findingId === recorded.id} /> : null}
-        {comment && ticked && !showComment ? (
-          <button className="link" title="Your comment is kept and sent with this fix" onClick={() => (setHidden(false), setCommenting(true))}>
-            Your comment
-          </button>
+        {where ? <code className="fix-where">{where}</code> : null}
+        {fix.fix ? <span className="fix-fix">Fix: {fix.fix}</span> : null}
+        {details && fix.details ? (
+          <div className="proposal-details">
+            <Markdown text={fix.details} />
+          </div>
         ) : null}
-        <span className="spacer" />
+        {choice.editable && ticked ? <input className="field fix-comment" value={comment} onChange={(e) => choice.comment(id, e.target.value)} placeholder="Comment for Claude, sent with this fix (optional)" aria-label="Your comment" /> : null}
+        {sent?.length || recorded ? (
+          <span className="fix-row-meta">
+            <SentLabel sent={sent} />
+            {recorded ? <CreatedTickets match={(s) => s.kind === 'finding' && s.workItemId === item.id && s.findingId === recorded.id} /> : null}
+          </span>
+        ) : null}
+      </div>
+      <div className="fix-row-tools">
         {fix.details ? (
           <button className="link" onClick={() => setDetails(!details)} aria-expanded={details}>
             {details ? 'Hide details' : 'Details'}
           </button>
         ) : null}
-        {item.phase !== 'done' ? (
-          <button
-            className="link"
-            title="Dealt with, or not worth doing: it leaves the list (Show resolved brings it back)"
-            onClick={() => {
-              choice.toggle(id, false);
-              void resolveFix(item.id, check.id, fix.key, true).catch((e: Error) => toast(e.message, 'error'));
-            }}
-          >
-            <CheckIcon size={12} /> Resolve
-          </button>
-        ) : null}
-        <FixMenu
-          item={item}
-          finding={recorded}
-          asFinding={asFinding}
-          title={fix.problem}
-          comment={
-            choice.editable
-              ? showComment
-                ? { label: 'Hide comment', run: () => (setHidden(true), setCommenting(false)) }
-                : { label: comment ? 'Show comment' : 'Add comment', run: () => (setHidden(false), setCommenting(true), choice.toggle(id, true)) }
-              : null
-          }
-        />
+        {actions.busy ? <LoaderCircle size={13} className="spin" /> : <MenuButton icon label="More for this fix" items={menu} />}
       </div>
     </div>
   );
 }
 
-/** Create ticket and Improve the system, for a note or a check's fix (recorded as a finding when first used). */
-/** A fix's ⋯ menu: its comment for Claude, Create ticket, and Improve the system. */
-function FixMenu({ item, finding, asFinding, title, comment }: { item: WorkItemListed; finding?: Finding; asFinding: () => Promise<Finding>; title: string; comment: { label: string; run: () => void } | null }) {
-  const [open, setOpen] = useState(false);
-  const { busy, improve, ticket } = useFindingActions(item, asFinding, title);
-  const pick = (run: () => void) => () => (setOpen(false), run());
-  return (
-    <div className="menu-anchor">
-      <button className="icon-button" aria-label="More for this fix" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
-        {busy ? <LoaderCircle size={13} className="spin" /> : <Ellipsis size={14} />}
-      </button>
-      {open ? (
-        <ul className="menu" role="menu" onMouseLeave={() => setOpen(false)}>
-          {comment ? (
-            <li>
-              <button role="menuitem" onClick={pick(comment.run)}>
-                <span>{comment.label}</span>
-                <span className="menu-hint">Sent with this fix when it is ticked</span>
-              </button>
-            </li>
-          ) : null}
-          <li>
-            <button role="menuitem" onClick={pick(() => void ticket())}>
-              <span>
-                <SquarePen size={11} /> Create ticket
-              </span>
-              <span className="menu-hint">A ticket of its own, for something that does not belong in this pull request</span>
-            </button>
-          </li>
-          <li>
-            {finding?.observationId ? (
-              <button role="menuitem" onClick={pick(() => goToObservation(finding.observationId!))}>
-                <span>
-                  <Flag size={11} /> In Improve
-                </span>
-              </button>
-            ) : (
-              <button role="menuitem" disabled={busy} onClick={pick(() => void improve())}>
-                <span>
-                  <Flag size={11} /> Improve the system
-                </span>
-                <span className="menu-hint">An observation, investigated with Claude: where it originated</span>
-              </button>
-            )}
-          </li>
-        </ul>
-      ) : null}
-    </div>
-  );
-}
-
-/** Create ticket and Improve the system on a note or a check's fix (recorded as a finding when first used). */
+/** Create ticket and Improve the system on a note or a check's fix (recorded as a finding when first used), as menu items. */
 function useFindingActions(item: WorkItemListed, asFinding: () => Promise<Finding>, title: string) {
   const [busy, setBusy] = useState(false);
   async function improve() {
@@ -393,33 +332,14 @@ function useFindingActions(item: WorkItemListed, asFinding: () => Promise<Findin
       toast((err as Error).message, 'error');
     }
   }
-  return { busy, improve, ticket };
-}
-
-function FindingLinks({ item, finding, asFinding, title }: { item: WorkItemListed; finding?: Finding; asFinding: () => Promise<Finding>; title: string }) {
-  const { busy, improve, ticket } = useFindingActions(item, asFinding, title);
-  return (
-    <>
-      {finding ? <CreatedTickets match={(s) => s.kind === 'finding' && s.workItemId === item.id && s.findingId === finding.id} /> : null}
-      <button className="link" title="A ticket of its own, for something real that does not belong in this pull request" onClick={() => void ticket()}>
-        <SquarePen size={11} /> Create ticket
-      </button>
-      {finding?.observationId ? (
-        <button className="link" onClick={() => goToObservation(finding.observationId!)}>
-          <Flag size={11} /> In Improve
-        </button>
-      ) : (
-        <button className="link" disabled={busy} title="Record it as an observation about the production system, and investigate with Claude (plan mode) where it originated" onClick={() => void improve()}>
-          {busy ? <LoaderCircle size={11} className="spin" /> : <Flag size={11} />} Improve the system
-        </button>
-      )}
-    </>
-  );
+  const items = (finding?: Finding): MenuItem[] => [
+    { label: 'Create ticket', hint: 'A ticket of its own, for something that does not belong in this pull request', run: () => void ticket(), separated: true },
+    finding?.observationId ? { label: 'Open in Improve', run: () => goToObservation(finding.observationId!) } : { label: 'Improve the system', hint: 'An observation, investigated with Claude: where it came from', disabled: busy, run: () => void improve() },
+  ];
+  return { busy, items };
 }
 
 // ------------------------------------------------------------------ the person's notes
-
-const FINDING_STATUS: Record<Finding['status'], string> = { open: 'Open', addressed: 'Addressed', 'not-fixing': 'Not fixing' };
 
 function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; notes: Finding[]; changes: WorkChanges | null; choice: Choice }) {
   const [draft, setDraft] = useState<string | null>(null);
@@ -427,6 +347,7 @@ function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; not
   const [busy, setBusy] = useState(false);
   const done = item.phase === 'done';
   const files = changes?.files.map((f) => f.path) ?? [];
+  const open = notes.filter((f) => f.status === 'open').length;
 
   async function save() {
     if (draft === null) return;
@@ -444,18 +365,20 @@ function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; not
 
   if (done && !notes.length) return null;
   return (
-    <section className="card">
-      <div className="card-head">
-        <h3>Your notes{notes.length ? ` · ${notes.filter((f) => f.status === 'open').length} open` : ''}</h3>
+    <section className="check-card" aria-label="Your notes">
+      <div className="check-card-head">
+        <b className="check-card-name">Your notes</b>
+        {notes.length ? <span className="check-card-state">{open} open</span> : null}
+        <span className="spacer" />
         {done || draft !== null ? null : (
           <button className="link" onClick={() => setDraft('')}>
-            <Plus size={11} /> Add a note
+            <Plus size={12} /> Add a note
           </button>
         )}
       </div>
       {draft !== null ? (
         <div className="finding-form">
-          <textarea className="field" rows={4} autoFocus value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="What is wrong, and where?" aria-label="Your note" />
+          <textarea className="field" rows={3} autoFocus value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="What is wrong, and where?" aria-label="Your note" />
           {files.length ? (
             <select className="field-select" value={file} onChange={(e) => setFile(e.target.value)} aria-label="File">
               <option value="">No particular file</option>
@@ -477,7 +400,7 @@ function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; not
           </div>
         </div>
       ) : null}
-      {notes.length === 0 && draft === null ? <p className="small">Notes of your own to fix go here, with the checks’ fixes.</p> : null}
+      {notes.length === 0 && draft === null ? <p className="check-card-note">Notes of your own to fix go here, in the same list as the checks’ fixes.</p> : null}
       {[...notes].reverse().map((f) => (
         <NoteRow key={f.id} item={item} finding={f} choice={choice} />
       ))}
@@ -485,110 +408,150 @@ function YourNotes({ item, notes, changes, choice }: { item: WorkItemListed; not
   );
 }
 
+const STATUS_WORD: Record<Finding['status'], string> = { open: 'Open', addressed: 'Addressed', 'not-fixing': 'Not fixing' };
+
 function NoteRow({ item, finding, choice }: { item: WorkItemListed; finding: Finding; choice: Choice }) {
   const id = noteId(finding.id);
   const ticked = choice.chosen.includes(id);
   const check = finding.checkId ? item.checks.find((c) => c.id === finding.checkId) : undefined;
   const open = finding.status === 'open';
   const comment = choice.comments[id] ?? '';
+  const actions = useFindingActions(item, async () => finding, finding.text);
+  const status = (to: Finding['status']) => () => {
+    if (to !== 'open') choice.toggle(id, false);
+    void setFindingStatus(item.id, finding.id, to).catch((err: Error) => toast(err.message, 'error'));
+  };
+  const menu: MenuItem[] = [
+    ...(item.phase !== 'done'
+      ? open
+        ? [
+            { label: 'Mark addressed', run: status('addressed') },
+            { label: 'Mark not fixing', run: status('not-fixing') },
+          ]
+        : [{ label: 'Reopen', run: status('open') }]
+      : []),
+    ...actions.items(finding),
+  ];
   return (
-    <div className={`finding-row ${finding.status}`}>
-      <label className="fix-head">
-        {choice.editable && open ? <input type="checkbox" checked={ticked} onChange={(e) => choice.toggle(id, e.target.checked)} aria-label="Fix this" /> : null}
-        <span className="fix-body">
-          <span className="finding-text">{finding.text}</span>
-          <span className="small">
-            {check ? `From /${check.skill}` : 'Your note'}
-            {finding.file ? (
-              <>
-                {' '}
-                · <code>{finding.file}</code>
-              </>
-            ) : null}
-          </span>
+    <div className={`fix-row ${ticked ? 'chosen' : ''} ${open ? '' : 'resolved'}`}>
+      {choice.editable && open ? <input type="checkbox" className="fix-check" checked={ticked} onChange={(e) => choice.toggle(id, e.target.checked)} aria-label={`Fix: ${finding.text.slice(0, 80)}`} /> : null}
+      <div className="fix-row-body">
+        <span className="fix-row-title">
+          {open ? null : <span className="pill">{STATUS_WORD[finding.status]}</span>}
+          <span className="fix-problem">{finding.text}</span>
         </span>
-      </label>
-      {choice.editable && ticked ? <textarea className="field" rows={2} value={comment} onChange={(e) => choice.comment(id, e.target.value)} placeholder="Your comment for Claude, sent with this note" aria-label="Your comment" /> : null}
-      <div className="flex finding-actions">
-        <select className="mini-select" value={finding.status} disabled={item.phase === 'done'} aria-label="Status" onChange={(e) => void setFindingStatus(item.id, finding.id, e.target.value as Finding['status']).catch((err: Error) => toast(err.message, 'error'))}>
-          {Object.entries(FINDING_STATUS).map(([k, v]) => (
-            <option key={k} value={k}>
-              {v}
-            </option>
-          ))}
-        </select>
-        <SentLabel sent={finding.sent} />
-        <span className="spacer" />
-        <FindingLinks item={item} finding={finding} asFinding={async () => finding} title={finding.text} />
+        <span className="fix-row-meta small">
+          {check ? `From /${check.skill}` : 'Your note'}
+          {finding.file ? (
+            <>
+              {' · '}
+              <code>{finding.file}</code>
+            </>
+          ) : (
+            ' · no particular file'
+          )}
+          <SentLabel sent={finding.sent} />
+          <CreatedTickets match={(s) => s.kind === 'finding' && s.workItemId === item.id && s.findingId === finding.id} />
+        </span>
+        {choice.editable && ticked ? <input className="field fix-comment" value={comment} onChange={(e) => choice.comment(id, e.target.value)} placeholder="Comment for Claude, sent with this note (optional)" aria-label="Your comment" /> : null}
       </div>
+      <div className="fix-row-tools">{actions.busy ? <LoaderCircle size={13} className="spin" /> : <MenuButton icon label="More for this note" items={menu} />}</div>
     </div>
   );
 }
 
 // ------------------------------------------------------------------ the message
 
-type Picked = { id: string; fix: ChosenFix; ref: { checkId: string; key: string } | { findingId: string } };
-
 /**
- * Notes for Claude, and the message as it will be sent (F1): made from what is ticked until the person edits it;
- * then it is theirs, and Rebuild from the choice makes it again.
+ * The Send sheet (F1): the message made from what is ticked and its comments, in one field the person can
+ * edit. What they see is what the session gets; Reset makes it again from the choice. Where it goes: the work
+ * session, resumed, or a new follow-up session in the checkout (always, when the work has none).
  */
-function Composer({ item, picked, onSent, ref }: { item: WorkItemListed; picked: Picked[]; onSent: () => void; ref: Ref<HTMLElement> }) {
-  const [notes, setNotes] = useState('');
-  const [edited, setEdited] = useState<string | null>(null);
+function SendSheet({ item, picked, onClose, onSent }: { item: WorkItemListed; picked: Picked[]; onClose: () => void; onSent: () => void }) {
+  const made = useMemo(() => fixMessage({ item, notes: '', chosen: picked.map((p) => p.fix) }), [item, picked]);
+  const [text, setText] = useState(made);
   const [newSession, setNewSession] = useState(false);
   const [busy, setBusy] = useState(false);
-  const hasWorkSession = !!workSessionOf(item);
-  const made = useMemo(() => fixMessage({ item, notes, chosen: picked.map((p) => p.fix) }), [item, notes, picked]);
-  const text = edited ?? made;
+  const box = useRef<HTMLTextAreaElement>(null);
+  const work = workSessionOf(item);
+  const status = useStore((s) => (work ? s.statuses[work.sessionId] : undefined));
+  const toNew = newSession || !work;
+  useEffect(() => {
+    box.current?.setSelectionRange(0, 0);
+    box.current?.scrollTo(0, 0);
+  }, []);
 
   async function send() {
+    if (busy || !text.trim()) return;
     setBusy(true);
     try {
       await sendFixes(item.id, {
         text,
         fixes: picked.flatMap((p) => ('checkId' in p.ref ? [p.ref] : [])),
         findings: picked.flatMap((p) => ('findingId' in p.ref ? [p.ref.findingId] : [])),
-        newSession: newSession || !hasWorkSession,
+        newSession: toNew,
       });
-      setNotes('');
-      setEdited(null);
       onSent();
     } catch (err) {
       toast((err as Error).message, 'error');
-    } finally {
       setBusy(false);
     }
   }
 
   return (
-    <section className="card fix-composer" ref={ref}>
-      <h3>Fix {picked.length === 1 ? 'this' : `these ${picked.length}`}</h3>
-      <textarea className="field" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder={edited === null ? 'Notes for Claude, before the list (optional)' : 'You edited the message: change it there'} aria-label="Notes for Claude" disabled={edited !== null} />
-      <div className="flex fix-message-head">
-        <span className="small">The message, as it will be sent{edited !== null ? ' (edited)' : ''}</span>
-        <span className="spacer" />
-        {edited !== null ? (
-          <button className="link" onClick={() => setEdited(null)} title="Make it again from what is ticked, your comments and notes; your edits are lost">
-            Rebuild from the choice
+    <Sheet
+      wide
+      title={`Send ${picked.length} to ${toNew ? 'a new follow-up session' : 'the work session'}`}
+      subtitle="The session gets exactly this message. The work stays in Review."
+      onClose={onClose}
+      actions={
+        <>
+          <span className="small sheet-actions-note">Run the checks again when the session is done.</span>
+          <button className="secondary" onClick={onClose}>
+            Cancel
           </button>
-        ) : null}
-      </div>
-      <textarea className="field mono fix-message" rows={Math.min(24, Math.max(8, text.split('\n').length + 1))} value={text} onChange={(e) => setEdited(e.target.value)} aria-label="The message for the session" />
-      {hasWorkSession ? (
-        <label className="check-line">
-          <input type="checkbox" checked={newSession} onChange={(e) => setNewSession(e.target.checked)} /> In a new follow-up session instead
+          <button className="primary" disabled={busy || !text.trim()} onClick={() => void send()} title="⌘↩">
+            {busy ? <LoaderCircle size={12} className="spin" /> : null} Send
+          </button>
+        </>
+      }
+    >
+      <div className="flex between">
+        <label className="field-label" htmlFor="fix-message" style={{ margin: 0 }}>
+          Message
         </label>
+        {text !== made ? (
+          <button className="link" onClick={() => setText(made)} title="Make it again from what is ticked and your comments; your edits are lost">
+            Reset to the chosen fixes
+          </button>
+        ) : (
+          <span className="small">Edit anything: this is what is sent.</span>
+        )}
+      </div>
+      <textarea
+        ref={box}
+        id="fix-message"
+        className="field mono fix-message"
+        autoFocus
+        rows={Math.min(22, Math.max(8, text.split('\n').length + 1))}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => e.key === 'Enter' && e.metaKey && (e.preventDefault(), void send())}
+      />
+      {work ? (
+        <fieldset className="send-to">
+          <legend className="field-label">Send to</legend>
+          <label className="check-line">
+            <input type="radio" name="send-to" checked={!newSession} onChange={() => setNewSession(false)} /> The work session
+            <span className="small">{status ? ` · ${presentStatus(status.status, status.attention, status.background).label.toLowerCase()}` : ''}</span>
+          </label>
+          <label className="check-line">
+            <input type="radio" name="send-to" checked={newSession} onChange={() => setNewSession(true)} /> A new follow-up session
+          </label>
+        </fieldset>
       ) : (
         <p className="small">This work has no work session: a new follow-up session starts in its checkout.</p>
       )}
-      <div className="flex" style={{ marginTop: 10 }}>
-        <span className="small">The work stays in Review. Run the checks again when the session is done.</span>
-        <span className="spacer" />
-        <button className="primary tiny" disabled={busy || !text.trim()} onClick={() => void send()}>
-          {busy ? <LoaderCircle size={12} className="spin" /> : null} Send to the session
-        </button>
-      </div>
-    </section>
+    </Sheet>
   );
 }

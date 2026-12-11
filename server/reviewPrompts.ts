@@ -4,7 +4,7 @@
  * separate what was verified from what is inferred and say "unknown" rather than guess.
  */
 import type { ChangedFile } from '../shared/api';
-import { folderBranchNote } from '../shared/fixes';
+import { ADDRESSED_ASK, folderBranchNote } from '../shared/fixes';
 import type { CommitInfo, Finding, PrComment, WorkItem } from '../shared/work';
 
 export const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n…(truncated)` : s);
@@ -137,9 +137,9 @@ End with the comments you propose I make on the pull request, in one block, and 
  * Reflect on this work: the person's improvement skills, run on the item's sessions in plan mode. The
  * subject is how the work was done (the production system), not the code.
  */
-export function reflectPrompt(skill: string, item: WorkItem, sessions: { sessionId: string; role: string; skill?: string; transcript: string | null }[]): string {
+export function reflectPrompt(skill: string, item: WorkItem, sessions: { sessionId: string; role: string; skill?: string; transcript: string | null }[], outcomes: string[] = []): string {
   const list = sessions.map((s) => `- ${s.role}${s.skill ? ` /${s.skill}` : ''}: session ${s.sessionId}${s.transcript ? `, transcript ${s.transcript}` : ''}`).join('\n');
-  const checks = item.checks.map((c) => `- /${c.skill}: ${c.verdict ? (c.verdict.result === 'passed' ? 'passed' : 'found issues') : 'no verdict'} (my decision)`).join('\n');
+  const checks = item.checks.map((c, n) => `- /${c.skill}: ${outcomes[n] ?? 'not read'}`).join('\n');
   const findings = item.findings.map((f) => `- [${f.status}] ${clip(f.text.trim(), 600)}`).join('\n');
   return `/${skill} ${sessions.map((s) => s.sessionId).join(' ')}
 
@@ -147,7 +147,7 @@ Reflect on a finished piece of work: ${item.title || 'untitled'}${item.ticket ? 
 
 Its Claude Code sessions:
 ${list}
-${checks ? `\nChecks in Review:\n${checks}` : ''}${findings ? `\n\nFindings in Review:\n${findings}` : ''}
+${checks ? `\nChecks in Review (fixes counted by Vactory from each report's fix list):\n${checks}` : ''}${findings ? `\n\nFindings in Review:\n${findings}` : ''}
 
 Ground rules:
 - This session is in plan mode: propose changes; do not make them until I approve.
@@ -271,7 +271,15 @@ export function addressPrompt(item: WorkItem, number: number, comments: PrCommen
 Please:
 - Address what should be addressed${comments.length ? '; say which comments you think should not be addressed, and why' : ''}.
 - Commit your changes with a clear message.
-- Do not push, and do not reply, resolve threads or review on GitHub: Vactory pushes when I click Push, and I answer the reviewers.`;
+- Do not push, and do not reply, resolve threads or review on GitHub: Vactory pushes when I click Push, and I answer the reviewers.${comments.length ? `\n${ADDRESSED_ASK}` : ''}`;
+}
+
+/** Asked of a PR session that was sent comments and did not say what became of them (design-pass.md V7). */
+export function addressedReportPrompt(urls: string[]): string {
+  return `For the review comments I sent you in this session, tell me what became of each one. Do not change any code now.
+${urls.map((u) => `- ${u}`).join('\n')}
+
+${ADDRESSED_ASK.replace(/^- /, '').replace('one entry per comment above', 'one entry per comment listed here')}`;
 }
 
 /** Learn from comments: the observation's evidence, the comments quoted as in Address, each clipped to 1,000 characters (M-D10). */

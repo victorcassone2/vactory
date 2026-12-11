@@ -12,7 +12,7 @@ import type { KindFilter, Tier, TierBoard } from '../../shared/skills';
 import type { NewTicketDraft } from '../../shared/newTicketDraft';
 import type { CreatedTicket, LinearConnection, NewTicketOptions, TicketDetail, TicketList, TicketScope, TicketSessionLink, TicketSkill, TicketState, TicketSummary, TicketTeam } from '../../shared/tickets';
 import type { Attachment } from '../../shared/attachments';
-import { inReview, isNewComment, workSessionOf, type MergeMethod, type OpenPrList, type PrActivity, type PrRead, type ReviewSkill, type WorkItem, type WorkItemListed } from '../../shared/work';
+import { inReview, isNewComment, workSessionOf, type MergeMethod, type OpenPrList, type PrActivity, type PrRead, type ReviewSkill, type ReviewStatus, type WorkItem, type WorkItemListed } from '../../shared/work';
 import { api, ApiError, onStaleToken, wsUrl } from './api';
 import { loadMonitor, pollMonitor } from './monitor';
 import { EMPTY_MONITOR, type MonitorState } from './monitorState';
@@ -206,6 +206,8 @@ export interface AppState {
   improveSkills: string[] | null;
   /** Skills and commands that can run in Review, in this project. */
   reviewSkillList: ReviewSkill[];
+  /** Review's list: each item's checkout counts and how its checks came out (GET review/status), by item. */
+  reviewStatus: Record<string, ReviewStatus>;
   /** Work items: each piece of work in progress, from its sessions to its pull request. */
   work: {
     items: WorkItemListed[];
@@ -298,6 +300,7 @@ let state: AppState = {
   reviewSkills: null,
   improveSkills: null,
   reviewSkillList: [],
+  reviewStatus: {},
 };
 const listeners = new Set<() => void>();
 
@@ -712,6 +715,7 @@ export function selectProject(projectId: string) {
     // Tickets come from Linear, not the project; only the sessions started from them and the skills are per project.
     tickets: { ...s.tickets, links: [], skills: [], created: [] },
     work: { items: [], loaded: false, error: null, selected: null, showMerged: false, mergedPage: null, openNumber: null },
+    reviewStatus: {},
     openPrs: { list: null, groups: null, error: null, activity: {}, errors: {} },
     prs: { ...s.prs, activity: {}, errors: {} },
     monitor: { ...EMPTY_MONITOR(), tab: s.monitor.tab, filters: s.monitor.filters },
@@ -1436,8 +1440,12 @@ export async function resolveFix(itemId: string, checkId: string, key: string, r
   upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/checks/${checkId}/resolved`, { method: 'POST', body: { key, resolved } }));
 }
 
-export async function setCheckVerdict(itemId: string, checkId: string, result: 'passed' | 'issues', note?: string) {
-  upsertWorkItem(await api<WorkItem>(`/projects/${state.projectId}/work/${itemId}/checks/${checkId}/verdict`, { method: 'POST', body: { result, note } }));
+/** Review's list: what each item in Review needs next (shared/work.ts reviewNextStep), read from git and the checks' reports. */
+export async function loadReviewStatus() {
+  const projectId = state.projectId;
+  if (!projectId) return;
+  const list = await api<ReviewStatus[]>(`/projects/${projectId}/review/status`).catch(() => null);
+  if (list && state.projectId === projectId) setState({ reviewStatus: Object.fromEntries(list.map((x) => [x.itemId, x])) });
 }
 
 /** A finding: the person's note, or a check's fix recorded to make a ticket of it or improve from it (once per fix). */
@@ -1596,7 +1604,7 @@ export async function markPrSeen(itemId: string) {
 }
 
 /** Address: the chosen comments and notes go to the pull request's PR session (or a new one), which opens. */
-export async function addressComments(itemId: string, input: { comments: string[]; notes: string; newSession: boolean }) {
+export async function addressComments(itemId: string, input: { comments: string[]; notes: string; newSession: boolean; purpose?: 'address' | 'merge-base' }) {
   const r = await api<{ item: WorkItem; sessionId: string }>(`/projects/${state.projectId}/work/${itemId}/pr/address`, { method: 'POST', body: input });
   upsertWorkItem(r.item);
   await goToSession(r.sessionId);

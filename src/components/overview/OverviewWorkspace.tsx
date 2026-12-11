@@ -2,7 +2,6 @@ import {
   ArrowRight,
   ChevronRight,
   CircleCheck,
-  ClipboardCheck,
   Flag,
   GitMerge,
   GitPullRequest,
@@ -16,9 +15,10 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { TicketSummary } from '../../../shared/tickets';
-import { workSessionOf, type WorkItemListed } from '../../../shared/work';
+import { reviewNextStep, workSessionOf, type WorkItemListed } from '../../../shared/work';
 import { useClock } from '../../lib/clock';
 import { relativeTime } from '../../lib/format';
+import { useReviewStatus } from '../../lib/useReviewStatus';
 import {
   ACTIVITY_LABEL,
   activity,
@@ -27,7 +27,6 @@ import {
   dayLabel,
   kindLabel,
   nowGroups,
-  openFindings,
   prNews,
   sessionRows,
   type ActivityEntry,
@@ -83,6 +82,7 @@ export function OverviewWorkspace() {
   useEffect(() => {
     void loadOverview();
   }, [projectId]);
+  useReviewStatus();
 
   const rows = useMemo(() => sessionRows(projectId, statuses, listed ?? [], kinds), [projectId, statuses, listed, kinds]);
   const news = useMemo(() => prNews(items, prActivity, hidden), [items, prActivity, hidden]);
@@ -275,7 +275,6 @@ const ACTIVITY_ICON: Record<ActivityEntry['type'], LucideIcon> = {
   run: SquareTerminal,
   phase: ArrowRight,
   check: Play,
-  verdict: ClipboardCheck,
   finding: TriangleAlert,
   review: GitPullRequest,
   comments: MessageSquare,
@@ -437,20 +436,17 @@ function WaitingItemCard({ item }: { item: WorkItemListed }) {
   );
 }
 
+/** Work in Review: its next step first (shared/work.ts reviewNextStep), then how its checks came out. */
 function ReviewCard({ item }: { item: WorkItemListed }) {
-  const c = checkCounts(item);
-  const findings = openFindings(item);
+  const status = useStore((s) => s.reviewStatus[item.id]);
+  const next = reviewNextStep(item, status);
+  const c = checkCounts(item, status);
   return (
     <Card ticket={item.ticket?.identifier} title={item.title} onClick={() => openReview(item.id)}>
+      {next ? <span className={`ov-fact ${next.tone ? `ov-${next.tone}` : ''}`}>{next.label}</span> : null}
       {item.checks.length === 0 ? <span className="ov-fact muted">No checks yet</span> : null}
       {c.passed ? <span className="ov-fact ov-green">✓ {c.passed} passed</span> : null}
-      {c.issues ? <span className="ov-fact ov-amber">⚠ {c.issues} with issues</span> : null}
-      {c.pending ? <span className="ov-fact muted">○ {c.pending} without a verdict</span> : null}
-      {findings ? (
-        <span className="ov-fact ov-amber">
-          {findings} open finding{findings === 1 ? '' : 's'}
-        </span>
-      ) : null}
+      {c.issues ? <span className="ov-fact ov-amber">⚠ {c.issues} with open fixes</span> : null}
     </Card>
   );
 }

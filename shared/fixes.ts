@@ -88,3 +88,48 @@ ${list}
 
 When you are done, say what you changed for each point, and what you verified and how.`;
 }
+
+// ------------------------------------------------------------------ what became of review comments (design-pass.md V7)
+
+/** What a PR session says became of one review comment it was sent: fixed (in a commit), left as it is, or a question back. */
+export interface CommentOutcome {
+  /** The comment's link, as the list of comments in the message gave it. */
+  comment: string;
+  outcome: 'fixed' | 'not-changed' | 'question';
+  commit?: string;
+  note?: string;
+}
+
+const ADDRESSED = /```addressed[^\n]*\n([\s\S]*?)\n```/g;
+const OUTCOMES = ['fixed', 'not-changed', 'question'] as const;
+
+/** The last fenced `addressed` block of a reply, valid JSON only (null otherwise: nothing is guessed). Entries without a link or a known outcome are left out. */
+export function parseAddressed(reply: string): CommentOutcome[] | null {
+  const blocks = [...reply.matchAll(ADDRESSED)];
+  if (!blocks.length) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(blocks.at(-1)![1]);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(raw)) return null;
+  const out: CommentOutcome[] = [];
+  for (const x of raw.slice(0, 200)) {
+    if (!x || typeof x !== 'object') continue;
+    const o = x as Record<string, unknown>;
+    const comment = text(o.comment).slice(0, 500);
+    const outcome = OUTCOMES.find((k) => k === text(o.outcome));
+    if (!comment || !outcome) continue;
+    const commit = /^[0-9a-f]{7,40}$/i.test(text(o.commit)) ? text(o.commit).slice(0, 12) : '';
+    const note = text(o.note);
+    out.push({ comment, outcome, ...(commit ? { commit } : {}), ...(note ? { note: note.length > 600 ? `${note.slice(0, 600)}…` : note } : {}) });
+  }
+  return out;
+}
+
+/** The reply without its `addressed` block, for reading. */
+export const withoutAddressed = (reply: string) => reply.replace(ADDRESSED, '').trim();
+
+/** What to ask for at the end of a message that sends review comments to a session: one entry per comment, by its link. */
+export const ADDRESSED_ASK = `- End your reply with a fenced \`addressed\` block, so I can see what became of each comment: a JSON list with one entry per comment above, \`{"comment": "<its link from the list>", "outcome": "fixed" | "not-changed" | "question", "commit": "<the short hash of the commit with the fix, when fixed>", "note": "<one sentence: what you changed, or why not, or what you need to know>"}\`.`;

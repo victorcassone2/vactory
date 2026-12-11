@@ -43,17 +43,18 @@ function loadDraft(id: string): Draft {
 }
 
 /** The work's pull request; in Review, the form for a new one, also when the last one was closed without merging. */
-export function PullRequestCard({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
+/** `onCommit`: where Commit them goes, when files must be committed first (the Changes step). */
+export function PullRequestCard({ item, changes, reload, onCommit }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void; onCommit?: () => void }) {
   const wantsOne = item.phase === 'review' && !item.waiting && (!item.pr?.url || item.pr.state === 'closed');
   return (
     <>
       {item.pr?.url ? <OpenPullRequest item={item} /> : null}
-      {wantsOne ? <NewPullRequest item={item} changes={changes} reload={reload} /> : null}
+      {wantsOne ? <NewPullRequest item={item} changes={changes} reload={reload} onCommit={onCommit} /> : null}
     </>
   );
 }
 
-function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void }) {
+function NewPullRequest({ item, changes, reload, onCommit }: { item: WorkItemListed; changes: WorkChanges | null; reload: () => void; onCommit?: () => void }) {
   const projectId = useStore((s) => s.projectId);
   const [defaults, setDefaults] = useState<PrDefaults | null>(null);
   const [draft, setDraftState] = useState<Draft>(() => loadDraft(item.id));
@@ -135,7 +136,7 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
   // The description as it will be posted: the ticket's link first.
   const posted = withTicketLink(draft.body, item.ticket);
   return (
-    <section className="card">
+    <section className="card pr-form">
       <div className="card-head">
         <h3>{item.pr?.url ? 'New pull request' : 'Pull request'}</h3>
         <button className="link" disabled={drafting} onClick={() => void draftWithClaude()} title="One turn of Claude Code in Plan mode, saving no session">
@@ -195,15 +196,18 @@ function NewPullRequest({ item, changes, reload }: { item: WorkItemListed; chang
       <label className="check-line">
         <input type="checkbox" checked={asDraft} onChange={(e) => setAsDraft(e.target.checked)} /> Create as a draft
       </label>
-      {blocked && !committed ? <BlockedNote blocked={blocked} onConfirm={() => void createPr(true)} /> : null}
-      <button className="primary wide" style={{ marginTop: 10 }} disabled={creating || !draft.title.trim() || !branch.trim() || !base || !!reviewer.trim()} onClick={() => void createPr()}>
-        {creating ? <LoaderCircle size={14} className="spin" /> : <GitPullRequestArrow size={13} />} Create pull request
-      </button>
+      {blocked && !committed ? <BlockedNote blocked={blocked} onConfirm={() => void createPr(true)} onCommit={onCommit} /> : null}
+      <div className="pr-form-actions">
+        {(changes?.git.uncommitted.length ?? 0) > 0 ? <span className="small">{changes!.git.uncommitted.length} uncommitted file{changes!.git.uncommitted.length === 1 ? '' : 's'} will not be in it.</span> : null}
+        <button className="primary" disabled={creating || !draft.title.trim() || !branch.trim() || !base || !!reviewer.trim()} onClick={() => void createPr()}>
+          {creating ? <LoaderCircle size={14} className="spin" /> : <GitPullRequestArrow size={13} />} Create pull request
+        </button>
+      </div>
     </section>
   );
 }
 
-function BlockedNote({ blocked, onConfirm }: { blocked: Blocked; onConfirm: () => void }) {
+function BlockedNote({ blocked, onConfirm, onCommit }: { blocked: Blocked; onConfirm: () => void; onCommit?: () => void }) {
   return (
     <div className="pr-blocked">
       <p>{blocked.error}</p>
@@ -225,7 +229,7 @@ function BlockedNote({ blocked, onConfirm }: { blocked: Blocked; onConfirm: () =
       ) : null}
       {blocked.steps?.length ? <p className="small">Done before it stopped: {blocked.steps.join(' · ')}</p> : null}
       {blocked.code === 'uncommitted' ? (
-        <button className="secondary bordered tiny" onClick={() => document.getElementById(COMMIT_MESSAGE)?.focus()}>
+        <button className="secondary bordered tiny" onClick={() => (onCommit?.(), setTimeout(() => document.getElementById(COMMIT_MESSAGE)?.focus(), 50))}>
           Commit them
         </button>
       ) : null}
