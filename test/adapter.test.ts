@@ -137,6 +137,27 @@ describe('StreamJsonAdapter (against a protocol-faithful fake CLI)', () => {
     expect(find('result')?.subtype).toBe('error_during_execution');
   });
 
+  it('counts each turn’s tokens once, by model: what the totals grew by, and a resumed session’s first turn from its own calls', async () => {
+    const results = () => events.filter((e): e is Extract<SessionEvent, { t: 'result' }> => e.t === 'result');
+    const turn = { 'fake-model': { input: 10, cacheWrite: 200, cacheRead: 1000, output: 5 }, 'fake-small': { input: 40, cacheWrite: 0, cacheRead: 0, output: 3 } };
+    start().sendUserMessage('hello');
+    await waitFor(() => results().length === 1, 8000, 'first result');
+    proc.sendUserMessage('again');
+    await waitFor(() => results().length === 2, 8000, 'second result');
+    expect(results().map((r) => r.tokens)).toEqual([turn, turn]);
+    expect(results()[0].limits).toEqual([{ window: 'seven_day', utilization: 0.16, resetsAt: expect.stringMatching(/^\d{4}-/) }]);
+    await proc.stop();
+
+    // Resumed, Claude Code starts from the session's earlier totals (500k cache reads here): they were counted before.
+    events = [];
+    start(true).sendUserMessage('hello');
+    await waitFor(() => results().length === 1, 8000, 'first result after resume');
+    proc.sendUserMessage('again');
+    await waitFor(() => results().length === 2, 8000, 'second result after resume');
+    // The first turn: its messages (the background model's calls are not among them); then the growth again.
+    expect(results().map((r) => r.tokens)).toEqual([{ 'fake-model': turn['fake-model'] }, turn]);
+  });
+
   it('reports an unexpected exit with stderr, and cancels pending requests', async () => {
     start().sendUserMessage('CRASH');
     const exit = await waitFor(() => find('process', (p) => p.state === 'exited'));

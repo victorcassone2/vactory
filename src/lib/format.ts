@@ -76,11 +76,12 @@ export function describeToolInProgress(t: Pick<Tool, 'name' | 'input'>, root?: s
   return { verb: PRESENT[d.verb] ?? d.verb, target: d.target };
 }
 
-/** 950 → "950", 28178 → "28k", 1000000 → "1M", 1250000 → "1.3M". */
+/** 950 → "950", 28178 → "28k", 1000000 → "1M", 1250000 → "1.3M", 2400000000 → "2.4B". */
 export function formatTokens(n: number): string {
   if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
-  return `${Number((n / 1_000_000).toFixed(1))}M`;
+  if (n < 999_500) return `${Math.round(n / 1000)}k`;
+  if (n < 999_950_000) return `${Number((n / 1_000_000).toFixed(1))}M`;
+  return `${Number((n / 1_000_000_000).toFixed(1))}B`;
 }
 
 export const NEW_SESSION = 'New session';

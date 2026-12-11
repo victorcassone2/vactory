@@ -92,13 +92,25 @@ async function streamText(messageId, text, delayMs = 0) {
     out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: word } }, parent_tool_use_id: null });
     if (delayMs) await sleep(delayMs);
   }
-  out({ type: 'assistant', message: { id: messageId, content: [{ type: 'text', text }], usage: { input_tokens: 10, cache_creation_input_tokens: 200, cache_read_input_tokens: 1000, output_tokens: 5 } }, parent_tool_use_id: null });
+  out({ type: 'assistant', message: { id: messageId, model: 'fake-model', content: [{ type: 'text', text }], usage: { input_tokens: 10, cache_creation_input_tokens: 200, cache_read_input_tokens: 1000, output_tokens: 5 } }, parent_tool_use_id: null });
   return true;
 }
 
+// Like Claude Code 2.1.333, modelUsage counts up over the process: each turn adds the main model's calls and a
+// small background model's (each with its context window). A resumed session can start from the totals it had
+// before: Claude Code restores them when it was the last session to end in its folder; here, always.
+const TURN_USAGE = { 'fake-model': { inputTokens: 10, cacheReadInputTokens: 1000, cacheCreationInputTokens: 200, outputTokens: 5 }, 'fake-small': { inputTokens: 40, outputTokens: 3 } };
+const WINDOWS = { 'fake-model': 1000000, 'fake-small': 200000 };
+const modelUsage = flag('--resume') ? { 'fake-model': { inputTokens: 900, cacheReadInputTokens: 500000, cacheCreationInputTokens: 40000, outputTokens: 3000, contextWindow: 1000000 } } : {};
+
 function finish(subtype = 'success') {
-  // Like Claude Code: the main model plus a small background model, each with its context window.
-  const modelUsage = { 'fake-model': { inputTokens: 10, cacheReadInputTokens: 1000, cacheCreationInputTokens: 200, outputTokens: 5, contextWindow: 1000000 }, 'fake-small': { inputTokens: 40, outputTokens: 3, contextWindow: 200000 } };
+  for (const [model, u] of Object.entries(TURN_USAGE)) {
+    const t = (modelUsage[model] ??= { contextWindow: WINDOWS[model] });
+    for (const [k, v] of Object.entries(u)) t[k] = (t[k] ?? 0) + v;
+  }
+  // The plan's limits, as Claude Code reports them with a model call (resetsAt in seconds).
+  const resetsAt = Math.floor(Date.now() / 1000) + 3 * 86400;
+  out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt, rateLimitType: 'seven_day', unifiedWindows: { seven_day: { utilization: 0.16, resetsAt, status: 'allowed' } } }, session_id: sessionId });
   out({ type: 'result', subtype, is_error: subtype !== 'success', result: subtype === 'success' ? 'ok' : 'boom', session_id: sessionId, modelUsage });
   sys('session_state_changed', { state: 'idle' });
 }

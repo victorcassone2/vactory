@@ -19,6 +19,7 @@ import { Preferences, type Project, type Store } from './store';
 import type { TicketStore } from './tickets';
 import type { WorkStore } from './work';
 import type { ReviewStore } from './prReviews';
+import type { UsageStore } from './usage';
 import type { ViewedSessions } from './viewedSessions';
 import { NOT_REVIEWED, reviewBranch, reviewFacts, reviewRefusal } from './review';
 import { newWorktreeCheckout, sessionWorktreeName } from './worktrees';
@@ -31,6 +32,7 @@ export interface ApiDeps {
   tickets: TicketStore;
   reviews: ReviewStore;
   viewed: ViewedSessions;
+  usage: UsageStore;
   claudeVersion: string | null;
   claudeAuth: { loggedIn: boolean; method?: string } | null;
 }
@@ -70,7 +72,7 @@ export async function requestCheckout(manager: SessionManager, project: Project,
   return { kind: 'worktree', path, name: checkoutName(path), exists, ...(!exists && (await manager.transcriptOf(project, String(session))) ? { removed: true } : {}) };
 }
 
-export function createApi({ store, manager, improve, work, tickets, reviews, viewed, claudeVersion, claudeAuth }: ApiDeps): Router {
+export function createApi({ store, manager, improve, work, tickets, reviews, viewed, usage, claudeVersion, claudeAuth }: ApiDeps): Router {
   const api = Router();
   const existingCheckout = async (project: Project, session: unknown) => {
     const c = await requestCheckout(manager, project, session);
@@ -87,6 +89,11 @@ export function createApi({ store, manager, improve, work, tickets, reviews, vie
   api.get('/linear', async (req, res) => {
     if (!linearDetected || req.query.refresh) linearDetected = detectLinear(store.listProjects().map((p) => p.path));
     res.json({ detected: await linearDetected });
+  });
+
+  /** The tokens Vactory's runs used in the last 7 days, and the plan limits Claude Code last reported. */
+  api.get('/usage', (_req, res) => {
+    res.json(usage.report());
   });
 
   api.put('/preferences', async (req, res) => {

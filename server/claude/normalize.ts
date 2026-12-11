@@ -4,6 +4,7 @@
  */
 import type { AttachmentMeta } from '../../shared/attachments';
 import type { SessionEvent } from '../../shared/session';
+import { addCounts, totalTokens, ZERO, type PlanLimit, type TokenCounts, type TokensByModel } from '../../shared/usage';
 
 export const MAX_RESULT_CHARS = 50_000;
 
@@ -92,6 +93,48 @@ export function usageEvent(u: any, ts: string): SessionEvent | null {
   const input = n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens);
   if (!input) return null;
   return { t: 'usage', context: input + n(u.output_tokens), output: n(u.output_tokens), ts };
+}
+
+const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+
+/** One model call's tokens, from a message's usage (Messages API names). */
+export function messageCounts(u: any): TokenCounts {
+  return { input: count(u?.input_tokens), cacheWrite: count(u?.cache_creation_input_tokens), cacheRead: count(u?.cache_read_input_tokens), output: count(u?.output_tokens) };
+}
+
+/** Model ids without Claude Code's context marker: "claude-opus-5-5[1m]" → "claude-opus-5-5". */
+export function modelId(id: string): string {
+  return id.replace(/\[[^\]]*\]$/, '');
+}
+
+/** A result's modelUsage: the tokens of every model this process has used so far, as counts. null if it has none. */
+export function modelTotals(modelUsage: unknown): TokensByModel | null {
+  if (!modelUsage || typeof modelUsage !== 'object') return null;
+  const out: TokensByModel = {};
+  for (const [id, u] of Object.entries(modelUsage as Record<string, any>)) {
+    const c = { input: count(u?.inputTokens), cacheWrite: count(u?.cacheCreationInputTokens), cacheRead: count(u?.cacheReadInputTokens), output: count(u?.outputTokens) };
+    out[modelId(id)] = out[modelId(id)] ? addCounts(out[modelId(id)], c) : c;
+  }
+  return out;
+}
+
+/** What grew from `before` to `after`, by model; models that did not grow are left out. */
+export function tokensSince(after: TokensByModel, before: TokensByModel): TokensByModel {
+  const out: TokensByModel = {};
+  for (const [id, a] of Object.entries(after)) {
+    const b = before[id] ?? ZERO;
+    const d = { input: Math.max(0, a.input - b.input), cacheWrite: Math.max(0, a.cacheWrite - b.cacheWrite), cacheRead: Math.max(0, a.cacheRead - b.cacheRead), output: Math.max(0, a.output - b.output) };
+    if (totalTokens(d)) out[id] = d;
+  }
+  return out;
+}
+
+/** The plan limits in a rate_limit_event: each window with its share used and when it resets. */
+export function planLimits(info: any): PlanLimit[] {
+  const windows: Record<string, any> = info?.unifiedWindows && typeof info.unifiedWindows === 'object' ? info.unifiedWindows : typeof info?.rateLimitType === 'string' ? { [info.rateLimitType]: info } : {};
+  return Object.entries(windows)
+    .filter(([, w]) => typeof w?.utilization === 'number' && Number.isFinite(w.utilization) && typeof w?.resetsAt === 'number' && Number.isFinite(w.resetsAt))
+    .map(([window, w]) => ({ window, utilization: w.utilization, resetsAt: new Date(w.resetsAt * 1000).toISOString() }));
 }
 
 /**

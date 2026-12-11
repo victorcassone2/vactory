@@ -30,7 +30,8 @@ import {
   type StartOptions,
 } from './adapter';
 import { SESSION_ID_RE } from './transcripts';
-import { mainContextWindow, normalizeAssistantContent, normalizeUserContent, usageEvent } from './normalize';
+import { addCounts, ZERO, type PlanLimit, type TokensByModel } from '../../shared/usage';
+import { mainContextWindow, messageCounts, modelId, modelTotals, normalizeAssistantContent, normalizeUserContent, planLimits, tokensSince, usageEvent } from './normalize';
 
 /**
  * Environment variables that a parent Claude Code session sets for its own
@@ -150,6 +151,15 @@ class StreamJsonProcess implements ClaudeCodeProcess {
   private queries = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private currentMessageId: string | null = null;
   outputAt?: number;
+  /**
+   * Tokens by model as of the last result: Claude Code's modelUsage counts up over the process, so a turn's
+   * tokens are what grew since. null until that is known (see turnTokens).
+   */
+  private totals: TokensByModel | null = null;
+  /** The model calls since the last result, main conversation and sub-agents: message id → model and usage. */
+  private calls = new Map<string, { model: string; usage: unknown }>();
+  /** The plan limits Claude Code last reported, by window. */
+  private limits = new Map<string, PlanLimit>();
 
   constructor(claudePath: string, private readonly o: StartOptions, private readonly emit: (e: SessionEvent) => void) {
     const args = buildArgs(o);
@@ -351,7 +361,9 @@ class StreamJsonProcess implements ClaudeCodeProcess {
         return;
       }
       case 'assistant': {
-        for (const e of normalizeAssistantContent(m.message ?? {}, ts, m.parent_tool_use_id ?? null)) this.emit(e);
+        const msg = m.message ?? {};
+        if (typeof msg.id === 'string' && typeof msg.model === 'string' && msg.model !== '<synthetic>' && msg.usage) this.calls.set(msg.id, { model: msg.model, usage: msg.usage });
+        for (const e of normalizeAssistantContent(msg, ts, m.parent_tool_use_id ?? null)) this.emit(e);
         const usage = m.parent_tool_use_id ? null : usageEvent(m.message?.usage, ts); // a sub-agent's calls have their own context
         if (usage) this.emit(usage);
         return;
@@ -367,9 +379,12 @@ class StreamJsonProcess implements ClaudeCodeProcess {
           text: m.is_error ? clip(m.result ?? m.errors, 4000) : undefined,
           ts,
           contextWindow: mainContextWindow(m.modelUsage),
+          ...this.turnTokens(m.modelUsage),
+          ...(this.limits.size ? { limits: [...this.limits.values()] } : {}),
         });
         return;
       case 'rate_limit_event': {
+        for (const l of planLimits(m.rate_limit_info)) this.limits.set(l.window, l);
         const status = m.rate_limit_info?.status;
         if (status && status !== 'allowed') {
           this.emit(activity({ kind: 'retry', label: `Usage limit status: ${status}`, detail: clip(m.rate_limit_info), level: 'warning' }));
@@ -379,6 +394,29 @@ class StreamJsonProcess implements ClaudeCodeProcess {
       default:
         return; // keep_alive and future message types
     }
+  }
+
+  /**
+   * The tokens of the turn a result ends, by model. modelUsage counts from the process's start, so after the
+   * first result a turn is what grew since the last. A new session starts from nothing. A resumed one may not:
+   * Claude Code then restores the session's earlier totals, but only if it was the last session to end in its
+   * folder (seen with 2.1.333), so its first turn is counted from its messages instead, whose output counts are
+   * those at the start of each message. A result without modelUsage counts nothing; the next one includes it.
+   */
+  private turnTokens(modelUsage: unknown): { tokens?: TokensByModel } {
+    const now = modelTotals(modelUsage);
+    if (!now) return {};
+    let tokens: TokensByModel;
+    if (this.totals) tokens = tokensSince(now, this.totals);
+    else if (!this.o.resume && this.o.forkFrom === undefined) tokens = tokensSince(now, {});
+    else {
+      const calls: TokensByModel = {};
+      for (const { model, usage } of this.calls.values()) calls[modelId(model)] = addCounts(calls[modelId(model)] ?? ZERO, messageCounts(usage));
+      tokens = tokensSince(calls, {});
+    }
+    this.totals = now;
+    this.calls.clear();
+    return Object.keys(tokens).length ? { tokens } : {};
   }
 
   private onSystem(m: Json, ts: string) {

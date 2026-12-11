@@ -30,6 +30,7 @@ import { createSkillsApi } from './skillsApi';
 import { Store, type Preferences } from './store';
 import { createSystemApi, makeInvestigator, SystemService } from './systemApi';
 import { TicketStore } from './tickets';
+import { UsageStore } from './usage';
 import { createTicketsApi } from './ticketsApi';
 import { WorkStore } from './work';
 import { workItemContext } from './review';
@@ -95,6 +96,19 @@ export function withChosenModel(adapter: ClaudeCodeAdapter, prefs: () => Pick<Pr
   };
 }
 
+/** Every turn of every Claude Code process Vactory starts adds its tokens to the usage figures in Settings. */
+export function withUsageRecorded(adapter: ClaudeCodeAdapter, usage: UsageStore): ClaudeCodeAdapter {
+  return {
+    name: adapter.name,
+    start(options, onEvent) {
+      return adapter.start(options, (e) => {
+        if (e.t === 'result' && (e.tokens || e.limits)) void usage.record(e.tokens ?? {}, e.limits);
+        onEvent(e);
+      });
+    },
+  };
+}
+
 export async function createFactory(o: FactoryOptions) {
   const token = randomBytes(32).toString('base64url');
   const nonce = randomBytes(16).toString('base64url');
@@ -111,7 +125,9 @@ export async function createFactory(o: FactoryOptions) {
     await Promise.all(store.listProjects().flatMap((p) => [work.followTitles(p.id, titles), tickets.followTitles(p.id, titles)]));
   };
   const system = new SystemService();
-  const adapter = withChosenModel(o.adapter ?? new StreamJsonAdapter(), () => store.getPreferences());
+  const usage = new UsageStore(o.home);
+  await usage.load();
+  const adapter = withUsageRecorded(withChosenModel(o.adapter ?? new StreamJsonAdapter(), () => store.getPreferences()), usage);
   const manager: SessionManager = new SessionManager(adapter, {
     eventsDir: o.eventsDir,
     factoryHome: o.home,
@@ -165,7 +181,7 @@ export async function createFactory(o: FactoryOptions) {
     createWorkApi({ store, manager, work, tickets, linear, system, improve, investigate, github, prs, adapter, afterMerge, reviews, monitor: monitorStore }),
     monitor.router,
     createPrReviewApi({ store, manager, github, prs, work, reviews, system }),
-    createApi({ store, manager, improve, work, tickets, reviews, viewed: new ViewedSessions(o.home), claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
+    createApi({ store, manager, improve, work, tickets, reviews, viewed: new ViewedSessions(o.home), usage, claudeVersion: await claudeVersion(), claudeAuth: await claudeAuth() }),
     // An unknown API request must fail as JSON, never fall through to the page below (an HTML 200
     // reads as an empty success, e.g. when a newer page talks to a server that has not been restarted).
     (_req: express.Request, res: express.Response) => res.status(404).json({ error: 'This Vactory server does not know that request. If Vactory was updated, restart it.' }),

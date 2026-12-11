@@ -8,6 +8,7 @@
  */
 import type { AttachmentMeta } from './attachments';
 import { applyVizEvent, needsHuman, type ComponentMap, type VizEvent } from './protocol';
+import type { PlanLimit, TokensByModel } from './usage';
 
 export type SessionStatus =
   | 'idle'
@@ -131,7 +132,11 @@ export type SessionEvent =
   | { t: 'permission_denied'; toolUseId: string; message: string }
   | { t: 'interrupted'; ts: string } // Claude Code confirmed the turn was interrupted
   | { t: 'interrupt_requested'; ts: string }
-  | { t: 'result'; subtype: string; isError: boolean; text?: string; ts: string; contextWindow?: number }
+  /**
+   * A turn ended. tokens: what the turn's model calls used, by model (sub-agents and Claude Code's own background
+   * calls too), for Vactory's usage figures. limits: the plan limits Claude Code last reported in this process.
+   */
+  | { t: 'result'; subtype: string; isError: boolean; text?: string; ts: string; contextWindow?: number; tokens?: TokensByModel; limits?: PlanLimit[] }
   /** Everything Claude Code is running in the background right now (its full list, replaced each time). */
   | { t: 'background_tasks'; tasks: BackgroundTask[] }
   /** Token counts Claude Code reported for one model call in the main conversation. */

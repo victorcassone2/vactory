@@ -18,6 +18,7 @@ import {
   useStore,
   type AppState,
 } from '../lib/store';
+import { TokenUsage } from './TokenUsage';
 import { MODES } from './Composer';
 import { SessionBar } from './SessionBar';
 
@@ -185,10 +186,6 @@ function SettingsSheet() {
             ))}
           </select>
         </label>
-        <p className="sheet-hint">
-          Used whenever Vactory starts or resumes Claude Code for a session, unless you pick a mode for that session in the composer. It applies only to Vactory: your Claude Code settings and terminal
-          sessions are not changed. Bypassing permissions is never offered.
-        </p>
         <label className="setting">
           <span className="setting-label">Model</span>
           <select className="field-select" value={model ?? ''} onChange={(e) => choose('model', e.target.value)}>
@@ -211,11 +208,8 @@ function SettingsSheet() {
             ))}
           </select>
         </label>
-        <p className="sheet-hint">
-          For every Claude Code run Vactory starts: sessions, checks, and the drafts of titles, descriptions and commit messages. Each model is its latest version. A session whose Claude Code process is
-          running keeps its model and effort until the process stops (Stop Claude Code process in the session’s menu, or a restart of Vactory); its next message starts it with these. Your Claude Code settings
-          and terminal sessions are not changed.
-        </p>
+        <p className="sheet-hint">Applies to what Vactory starts next, not to your terminal.</p>
+        <TokenUsage />
         <LinearSetting />
         <LinearConnectionSetting close={close} />
         <div className="sheet-actions">
@@ -281,26 +275,23 @@ function LinearSetting() {
           </button>
         </div>
       ) : null}
-      <p className="sheet-hint">
-        {linear
-          ? `${linear.teams
-              .map((t) => `${t}-123`)
-              .slice(0, 3)
-              .join(', ')}${linear.teams.length > 3 ? ', …' : ''} in replies link to linear.app/${linear.workspace}. `
-          : mode === 'auto'
-            ? 'No Linear links were found in your recent sessions yet. '
-            : mode === 'off'
-              ? 'Issue keys are shown as plain text. '
+      {mode === 'off' ? null : (
+        <p className="sheet-hint">
+          {linear
+            ? `${linear.teams
+                .map((t) => `${t}-123`)
+                .slice(0, 3)
+                .join(', ')}${linear.teams.length > 3 ? ', …' : ''} link to linear.app/${linear.workspace}. `
+            : mode === 'auto'
+              ? 'None found in your recent sessions yet. '
               : ''}
-        {mode === 'auto' ? (
-          <>
-            Found in Linear links in your recent Claude Code sessions, read locally without contacting Linear.{' '}
+          {mode === 'auto' ? (
             <button className="link" onClick={() => void loadLinear(true)}>
               Look again
             </button>
-          </>
-        ) : null}
-      </p>
+          ) : null}
+        </p>
+      )}
     </div>
   );
 }
@@ -337,13 +328,12 @@ function LinearConnectionSetting({ close }: { close: () => void }) {
       </div>
       <p className="sheet-hint">
         {connected
-          ? `Connected to ${conn.organization?.name ?? 'Linear'} as ${conn.viewer?.name ?? 'you'}. `
+          ? `Connected to ${conn.organization?.name ?? 'Linear'} as ${conn.viewer?.name ?? 'you'}.`
           : conn?.status === 'rejected'
-            ? 'Linear no longer accepts the saved API key. '
+            ? 'Linear no longer accepts the saved API key.'
             : conn?.status === 'unreachable'
-              ? `${conn.error ?? 'Linear could not be reached.'} `
-              : 'Not connected. '}
-        Tickets under Work read and update your Linear tickets with a personal API key, kept in your macOS login keychain. Disconnect removes it.
+              ? (conn.error ?? 'Linear could not be reached.')
+              : 'Not connected.'}
       </p>
     </div>
   );

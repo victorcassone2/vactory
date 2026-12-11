@@ -2518,6 +2518,101 @@ button.file-line:hover:not(:disabled) .p {
   font-size: 11px;
   color: var(--muted);
 }
+/* Settings › Tokens used by Vactory: a column a day (the day the line under it is about in full blue), then a bar per model. */
+.usage-total {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.usage-total span,
+.usage-figure span {
+  font-weight: 400;
+  color: var(--muted);
+}
+.usage-chart {
+  display: flex;
+  margin-top: 12px;
+  border-radius: 6px;
+}
+.usage-chart:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 4px;
+}
+.usage-day {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.usage-plot {
+  width: 100%;
+  height: 56px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  border-bottom: 1px solid var(--line);
+}
+.usage-bar {
+  width: 22px;
+  border-radius: 4px 4px 0 0;
+  background: color-mix(in srgb, var(--blue) 40%, var(--paper));
+}
+.usage-day.shown .usage-bar {
+  background: var(--blue);
+}
+.usage-day-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+.usage-day.shown .usage-day-label {
+  color: var(--ink);
+}
+.usage-day.uncounted .usage-day-label {
+  color: var(--faint);
+}
+.usage-readout {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.usage-readout strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.usage-models {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12px;
+}
+.usage-models li {
+  display: contents;
+}
+.usage-track {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--fill);
+  overflow: hidden;
+}
+.usage-track span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--blue);
+}
+.usage-figure {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.usage .sheet-hint {
+  margin-top: 10px;
+}
 .sheet-or {
   text-align: center;
   font-size: 11px;
